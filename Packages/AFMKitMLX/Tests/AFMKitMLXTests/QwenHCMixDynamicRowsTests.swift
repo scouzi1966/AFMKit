@@ -6,6 +6,42 @@ import MLXLMCommon
 import XCTest
 
 final class QwenHCMixDynamicRowsTests: XCTestCase {
+    func testCommunitySingletonProjectionsMatchMLX() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let hidden = 2048, columns = hidden * 4, rank = 256
+        func projection(_ rows: Int, _ width: Int, _ seed: UInt32) -> QuantizedLinear {
+            var state = seed
+            let values: [Float] = (0..<(rows * width)).map { _ in
+                state = state &* 1664525 &+ 1013904223
+                return Float(Int32(bitPattern: state)) / Float(Int32.max) / 32
+            }
+            return QuantizedLinear(weight: MLXArray(values).asType(.bfloat16).reshaped(rows, width),
+                bias: nil, groupSize: 64, bits: 4)
+        }
+        let down = projection(rank, columns, 11)
+        let up = projection(columns, rank, 22)
+        let inject = projection(4, columns, 33)
+        let index = MLXArray(0..<columns).asType(.float32)
+        for frequency: Float in [0.013, 0.171, 0.77, 1.41] {
+            let x = sin(index * frequency).asType(.bfloat16).reshaped(1, 1, columns)
+            let actual = try XCTUnwrap(Qwen4ExpHyperConnectionFusion.decodeProjections(
+                x, down: down, up: up, inject: inject))
+            let projected = up(silu(down(x) / Float(4)))
+            let expected = (sigmoid(projected).reshaped(1, 1, 4, hidden)
+                * x.reshaped(1, 1, 4, hidden)).mean(axis: -2)
+            let gates = 2 * sigmoid(inject(x) / Float(4))
+            XCTAssertEqual(actual.0.shape, expected.shape)
+            XCTAssertEqual(actual.1.shape, gates.shape)
+            XCTAssertTrue(arrayEqual(actual.0, expected).item(Bool.self), "mix at \(frequency)")
+            XCTAssertTrue(arrayEqual(actual.1, gates).item(Bool.self), "gate at \(frequency)")
+        }
+        let pair = MLXArray.zeros([1, 2, columns], dtype: .bfloat16)
+        XCTAssertNil(Qwen4ExpHyperConnectionFusion.decodeProjections(
+            pair, down: down, up: up, inject: inject))
+        XCTAssertNil(Qwen4ExpHyperConnectionFusion.decodeProjections(
+            index.reshaped(1, 1, columns), down: down, up: up, inject: inject))
+    }
+
     func testQwen4SingletonNormUsesOnlyEagerPath() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let hidden = 2048, streams = 4

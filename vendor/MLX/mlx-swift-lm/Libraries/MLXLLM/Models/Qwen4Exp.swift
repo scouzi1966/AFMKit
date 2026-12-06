@@ -499,6 +499,12 @@ final class Qwen4ExpGatedResidual: Module {
         residual: MLXArray,
         verificationPolicy: MTPVerificationPolicy?
     ) -> (MLXArray, MLXArray, MLXArray) {
+        if verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
+           let (mixed, gates) = Qwen4ExpHyperConnectionFusion.decodeProjections(
+               normalized, down: inputMixWeightDown, up: inputMixWeightUp, inject: blockInjectWeight)
+        {
+            return (mixed, residual, gates)
+        }
         let down = qwen4ExpVerificationLinear(
             inputMixWeightDown, normalized, verificationPolicy: verificationPolicy,
             role: .hyperConnection)

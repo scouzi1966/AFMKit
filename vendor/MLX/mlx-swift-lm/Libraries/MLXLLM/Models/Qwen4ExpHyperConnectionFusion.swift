@@ -364,6 +364,115 @@ enum Qwen4ExpHyperConnectionFusion {
             result[1].reshaped(input.shape))
     }
 
+    // Qwen4-35B community checkpoint. Match the per-lane grouping in MLX's
+    // affine qmv_fast (down, 16 values) and qmv (inject/up, 8 values).
+    // Arithmetic adapted from Apple's MLX quantized.h (MIT, 2023–2024).
+    private static let decodeBanks = MLXFast.metalKernel(
+        name: "qwen4_decode_banks",
+        inputNames: ["x", "dw", "ds", "db", "iw", "isc", "ib", "table"],
+        outputNames: ["activated", "gates"],
+        source: """
+            const uint row = thread_position_in_grid.x / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const bool inj = row >= 256;
+            const uint r = inj ? row - 256 : row;
+            const uint width = inj ? 8 : 16;
+            const device ushort* bankWords = (const device ushort*)(inj ? iw : dw);
+            float result = 0.0f;
+            for (uint k = lane * width; k < 8192; k += 32 * width) {
+                float sum = 0.0f, dot = 0.0f;
+                for (uint j = 0; j < width; j += 4) {
+                    const uint p = k + j;
+                    const ushort w = bankWords[r * 2048 + p / 4];
+                    const float a = float(x[p]), b = float(x[p+1]);
+                    const float c = float(x[p+2]), d = float(x[p+3]);
+                    sum += x[p] + x[p+1] + x[p+2] + x[p+3];
+                    dot += a * (w & 15) + (b / 16.0f) * (w & 240)
+                        + (c / 256.0f) * (w & 3840) + (d / 4096.0f) * (w & 61440);
+                }
+                const uint g = r * 128 + k / 64;
+                result += float(inj ? isc[g] : ds[g]) * dot + sum * float(inj ? ib[g] : db[g]);
+            }
+            result = simd_sum(result);
+            if (lane == 0) {
+                const T v = T(float(T(result)) * 0.25f);
+                const T s = table[as_type<ushort>(v)];
+                if (inj) gates[r] = T(2.0f * float(s));
+                else activated[r] = T(float(v) * float(s));
+            }
+        """)
+
+    private static let decodeUpMix = MLXFast.metalKernel(
+        name: "qwen4_decode_up_mix",
+        inputNames: ["x", "active", "uw", "us", "ub", "table"],
+        outputNames: ["mixed"],
+        source: """
+            const uint column = thread_position_in_grid.x / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const uint k = lane * 8;
+            const device ushort* bankWords = (const device ushort*)uw;
+            T total = T(0);
+            for (uint stream = 0; stream < 4; ++stream) {
+                const uint row = stream * 2048 + column;
+                float sum = 0.0f, dot = 0.0f;
+                for (uint j = 0; j < 8; j += 4) {
+                    const uint p = k + j;
+                    const ushort w = bankWords[row * 64 + p / 4];
+                    const float a = float(active[p]), b = float(active[p+1]);
+                    const float c = float(active[p+2]), d = float(active[p+3]);
+                    sum += active[p] + active[p+1] + active[p+2] + active[p+3];
+                    dot += a * (w & 15) + (b / 16.0f) * (w & 240)
+                        + (c / 256.0f) * (w & 3840) + (d / 4096.0f) * (w & 61440);
+                }
+                const uint g = row * 4 + k / 64;
+                const T up = T(simd_sum(float(us[g]) * dot + sum * float(ub[g])));
+                if (lane == 0) {
+                    const T product = T(float(x[row]) * float(table[as_type<ushort>(up)]));
+                    total = T(float(total) + float(product));
+                }
+            }
+            if (lane == 0) mixed[column] = T(float(total) * 0.25f);
+        """)
+
+    private static let decodeProjectionEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_HC_DECODE"] != "0"
+
+    // Only the community four-stream, rank-256 affine layout is qualified.
+    // Use the original packed tensors and keep the two QMV lane widths distinct.
+    // The BF16 sums must round before accumulating into float, as in MLX.
+    static func decodeProjections(
+        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?
+    ) -> (MLXArray, MLXArray)? {
+        guard enabled, prefillMixEnabled, decodeProjectionEnabled,
+              x.ndim == 3, x.dim(1) == 1, x.dim(0) == 1, x.dim(2) == 8192,
+              x.dtype == .bfloat16,
+              Device.defaultDevice().deviceType == .gpu,
+              let d = down as? QuantizedLinear, let u = up as? QuantizedLinear,
+              let i = inject as? QuantizedLinear, d.shape == (256, 8192),
+              u.shape == (8192, 256), i.shape == (4, 8192)
+        else { return nil }
+        for layer in [d, u, i] {
+            guard type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
+                  layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
+                  layer.weight.dtype == .uint32, layer.scales.dtype == .bfloat16,
+                  layer.biases?.dtype == .bfloat16,
+                  layer.weight.shape == [layer.shape.0, layer.shape.1 / 8],
+                  layer.scales.shape == [layer.shape.0, layer.shape.1 / 64],
+                  layer.biases?.shape == layer.scales.shape
+            else { return nil }
+        }
+        let banks = decodeBanks(
+            [x, d.weight, d.scales, d.biases!, i.weight, i.scales, i.biases!, sigmoidTableBF16],
+            template: [("T", x.dtype)], grid: (260 * 32, 1, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[1, 1, 256], [1, 1, 4]],
+            outputDTypes: [x.dtype, x.dtype], cacheConfiguration: true)
+        let mixed = decodeUpMix(
+            [x, banks[0], u.weight, u.scales, u.biases!, sigmoidTableBF16],
+            template: [("T", x.dtype)], grid: (2048 * 32, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        return (mixed, banks[1])
+    }
+
     static func mixGroupedPrefill(
         up: MLXArray,
         normalized: MLXArray,
