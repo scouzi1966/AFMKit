@@ -284,6 +284,14 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
                 }
             }
         }
+        let patch = "patch_embed.proj.weight"
+        let v = config.visionConfig
+        if let w = visionWeights[patch], w.ndim == 2,
+           w.shape == [v.hiddenSize, v.inChannels * v.temporalPatchSize * v.patchSize * v.patchSize] {
+            // Restore raw Conv3D axes before the shared sanitizer moves channels last.
+            visionWeights[patch] = w.reshaped(
+                [v.hiddenSize, v.inChannels, v.temporalPatchSize, v.patchSize, v.patchSize])
+        }
         for (key, value) in visionModel.sanitize(weights: visionWeights) {
             result["vision_tower.\(key)"] = value
         }

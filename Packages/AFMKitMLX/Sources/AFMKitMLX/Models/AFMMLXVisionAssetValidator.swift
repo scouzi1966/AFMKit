@@ -664,6 +664,19 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
                 return false
             }
             guard hasQuantizedRepresentation else {
+                // Qwen4 community exports flatten the raw C,T,H,W kernel.
+                if config["model_type"] as? String == "qwen4_moe",
+                   weightName == "vision_tower.patch_embed.proj.weight",
+                   metadata.shape.count == 2 {
+                    guard ["BF16", "F16", "F32"].contains(metadata.dtype),
+                          logicalShape.count == 5,
+                          let area = multiplied(logicalShape[2], by: logicalShape[3]),
+                          let volume = multiplied(area, by: logicalShape[1]),
+                          let width = multiplied(volume, by: logicalShape[4]),
+                          metadata.shape == [logicalShape[0], width]
+                    else { return false }
+                    continue
+                }
                 guard matchesUnquantizedQwenShape(
                     metadata.shape,
                     logicalShape: logicalShape,
@@ -863,8 +876,7 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
               let header = try? handle.read(upToCount: Int(headerSize)),
               header.count == Int(headerSize),
               let object = try? JSONSerialization.jsonObject(with: header) as? [String: Any],
-              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let fileSize = (attributes[.size] as? NSNumber)?.uint64Value
+              let fileSize = try? handle.seekToEnd()
         else { return nil }
         let payloadStart = UInt64(8) + headerSize
         guard payloadStart <= fileSize else { return nil }
