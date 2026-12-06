@@ -5,6 +5,24 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testPrefillSubmissionsStaySeparateFromDecodeAndVerification() {
+        for width in [128, 352, 1024] {
+            XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+                shape: [1, width, 8192], layerCount: 40, policy: nil, enabled: true), 4)
+        }
+        for shape in [[], [1, 128], [1, 1, 8192], [1, 127, 8192], [2, 128, 8192], [1, 128, 4096]] {
+            XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+                shape: shape, layerCount: 40, policy: nil, enabled: true), 0)
+        }
+        let prompt = [1, 1024, 8192]
+        XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+            shape: prompt, layerCount: 40, policy: .batched, enabled: true), 0)
+        XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+            shape: prompt, layerCount: 40, policy: nil, enabled: false), 0)
+        XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+            shape: prompt, layerCount: 48, policy: nil, enabled: true), 0)
+    }
+
     func testCommunityByteSelectionPreservesBlockOrderAndTies() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         for count in [513, 1112, 1113, 2048] {

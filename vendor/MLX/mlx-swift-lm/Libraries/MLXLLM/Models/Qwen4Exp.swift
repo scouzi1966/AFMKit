@@ -334,6 +334,16 @@ func qwen4ExpCanFuseVerificationHC(
         && input.dtype == .bfloat16
 }
 
+/// Submit groups of complete layers while Swift builds the rest of the prompt.
+/// Limit this to the tested 35B stream layout and ordinary single-request prefill.
+func qwen4ExpPrefillDispatchStride(
+    shape: [Int], layerCount: Int, policy: MTPVerificationPolicy?, enabled: Bool
+) -> Int {
+    guard enabled, policy == nil, layerCount == 40, shape.count == 3,
+          shape[0] == 1, shape[1] >= 128, shape[2] == 8192 else { return 0 }
+    return 4
+}
+
 /// Scheduling-only selection. Preserve the existing singleton control and
 /// bound the separate shared experiment to the owner's qualified geometry.
 func qwen4ExpVerificationDispatchStride(
@@ -6071,6 +6081,9 @@ private final class Qwen4ExpModelInner: Module {
     private static let deferInterLayerHyperConnectionWritePrefill =
         ProcessInfo.processInfo.environment["AFM_QWEN_PREFILL_DEFER_HC"] != "0"
 
+    private static let prefillAsyncLadderEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PREFILL_ASYNC_LADDER"] != "0"
+
     /// Decode-side submission ladder. A completed layer prefix is
     /// handed to MLX while Swift continues constructing the rest of the token
     /// graph, allowing CPU graph construction and GPU execution to overlap.
@@ -6202,6 +6215,10 @@ private final class Qwen4ExpModelInner: Module {
         let useDecodeAsyncLadder = decodeAsyncLadderStride > 0
             && verificationPolicy == nil
             && hidden.dim(1) == 1
+        let prefillStride = hidden.dim(1) >= 128 ? qwen4ExpPrefillDispatchStride(
+            shape: hidden.shape, layerCount: layers.count, policy: verificationPolicy,
+            enabled: Self.prefillAsyncLadderEnabled && hidden.dtype == .bfloat16
+                && !CompiledDecodeTrace.isActive) : 0
         let verifyStride = qwen4ExpVerificationDispatchStride(
             batchSize: hidden.dim(0), width: hidden.dim(1), policy: verificationPolicy,
             singletonStride: verificationLadderOverride ?? Self.verificationAsyncLadderStride,
@@ -6260,8 +6277,8 @@ private final class Qwen4ExpModelInner: Module {
                 && (index + 1).isMultiple(of: decodeAsyncLadderStride)
             let dispatchVerify = useVerifyAsyncLadder
                 && (index + 1).isMultiple(of: verifyStride)
-            if index + 1 < layers.count, dispatchDecode || dispatchVerify
-            {
+            let dispatchPrefill = prefillStride > 0 && (index + 1).isMultiple(of: prefillStride)
+            if index + 1 < layers.count, dispatchDecode || dispatchVerify || dispatchPrefill {
                 if dispatchVerify {
                     deferredPLE?.flush()
                     hostProfiler?.lap(.pleFill)

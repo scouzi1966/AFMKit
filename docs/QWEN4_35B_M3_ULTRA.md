@@ -111,6 +111,37 @@ In an earlier screen, `--prefill-step-size 4096` increased prefill from
 2,533 to 2,742 tokens/s but changed all three long completions. The
 default and explicit CLI override behavior remain unchanged.
 
+## Overlapping prefill with graph construction
+
+AFM submits the intermediate stream or its pending residual components
+after every four layers, allowing Metal to begin work while Swift builds
+the next group. The default applies to single-request BF16 prefill with
+40 layers, an 8,192-wide stream and at least 128 tokens in the current
+chunk. Decode, compiled traces and MTP verification retain their previous
+schedules. The CLI prefill step and prompt boundaries are unchanged.
+
+For the control, start the same binary with
+`AFM_QWEN4_PREFILL_ASYNC_LADDER=0`. Leave the earlier optimizations on.
+The measurements below use the same M3 Ultra and request generator.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,506.02 | 111.01 |
+| 1,698–1,699 | Overlap | 2,546.58 | 111.15 |
+| 4,448–4,449 | Control | 2,520.90 | 102.54 |
+| 4,448–4,449 | Overlap | 2,603.00 | 102.86 |
+| 4,448–4,449 | Overlap repeat | 2,600.32 | 102.95 |
+| 4,448–4,449 | Overlap with `--vlm` | 2,605.34 | 102.49 |
+| 8,848–8,849 | Control | 2,448.60 | 100.17 |
+| 8,848–8,849 | Overlap | 2,511.31 | 100.63 |
+
+The middle prompt gained 3.3% in prefill. Decode differences were under
+0.5% at each length. All 56 selected tests passed. The visible output
+hashes matched each paired control across the warm-up, all long requests
+and four additional prompts. A separate image request identified a blue
+circle on the left and a red square on the right. The vision row above
+measures text requests with the tower loaded.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.
