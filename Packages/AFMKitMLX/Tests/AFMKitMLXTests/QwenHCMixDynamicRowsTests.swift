@@ -25,7 +25,11 @@ final class QwenHCMixDynamicRowsTests: XCTestCase {
         for frequency: Float in [0.013, 0.171, 0.77, 1.41] {
             let x = sin(index * frequency).asType(.bfloat16).reshaped(1, 1, columns)
             let actual = try XCTUnwrap(Qwen4ExpHyperConnectionFusion.decodeProjections(
-                x, down: down, up: up, inject: inject))
+                x, down: down, up: up, inject: inject, parallelForTesting: true))
+            let original = try XCTUnwrap(Qwen4ExpHyperConnectionFusion.decodeProjections(
+                x, down: down, up: up, inject: inject, parallelForTesting: false))
+            XCTAssertTrue(arrayEqual(actual.0, original.0).item(Bool.self))
+            XCTAssertTrue(arrayEqual(actual.1, original.1).item(Bool.self))
             let projected = up(silu(down(x) / Float(4)))
             let expected = (sigmoid(projected).reshaped(1, 1, 4, hidden)
                 * x.reshaped(1, 1, 4, hidden)).mean(axis: -2)

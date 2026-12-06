@@ -402,6 +402,63 @@ enum Qwen4ExpHyperConnectionFusion {
             }
         """)
 
+    // One 512-thread group per row. Each lane writes one partial for down
+    // and two for injection. Only the first SIMD group folds those partials,
+    // in the same order as the original 32-lane QMV. A tree reduction across
+    // the whole threadgroup would change the FP32 accumulation order.
+    private static let parallelBanks = MLXFast.metalKernel(
+        name: "qwen4_parallel_decode_banks",
+        inputNames: ["x", "dw", "ds", "db", "iw", "isc", "ib", "table"],
+        outputNames: ["activated", "gates"],
+        source: """
+            const uint row = threadgroup_position_in_grid.x;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const bool inj = row >= 256;
+            const uint r = inj ? row - 256 : row;
+            threadgroup float partials[1024];
+            if (inj) {
+                \(bankPartials(width: 8, weights: "iw", scales: "isc", biases: "ib"))
+            } else {
+                \(bankPartials(width: 16, weights: "dw", scales: "ds", biases: "db"))
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid >= 32) return;
+            float result = 0.0f;
+            for (uint t = lane; t < (inj ? 1024u : 512u); t += 32) result += partials[t];
+            result = simd_sum(result);
+            if (lane == 0) {
+                const T v = T(float(T(result)) * 0.25f);
+                const T s = table[as_type<ushort>(v)];
+                if (inj) gates[r] = T(2.0f * float(s));
+                else activated[r] = T(float(v) * float(s));
+            }
+        """)
+
+    // Generate both branches with literal widths so Metal can unroll the
+    // packed dot products and keep the weights in separate address ranges.
+    private static func bankPartials(
+        width: Int, weights: String, scales: String, biases: String
+    ) -> String {
+        """
+        const device ushort* bankWords = (const device ushort*)\(weights);
+        for (uint k = tid * \(width); k < 8192; k += 512 * \(width)) {
+            float sum = 0.0f, dot = 0.0f;
+            for (uint j = 0; j < \(width); j += 4) {
+                const uint p = k + j;
+                const ushort w = bankWords[r * 2048 + p / 4];
+                const float a = float(x[p]), b = float(x[p+1]);
+                const float c = float(x[p+2]), d = float(x[p+3]);
+                sum += x[p] + x[p+1] + x[p+2] + x[p+3];
+                dot += a * (w & 15) + (b / 16.0f) * (w & 240)
+                    + (c / 256.0f) * (w & 3840) + (d / 4096.0f) * (w & 61440);
+            }
+            const uint g = r * 128 + k / 64;
+            partials[k / \(width)] = float(\(scales)[g]) * dot + sum * float(\(biases)[g]);
+        }
+        """
+    }
+
     private static let decodeUpMix = MLXFast.metalKernel(
         name: "qwen4_decode_up_mix",
         inputNames: ["x", "active", "uw", "us", "ub", "table"],
@@ -434,6 +491,8 @@ enum Qwen4ExpHyperConnectionFusion {
             if (lane == 0) mixed[column] = T(float(total) * 0.25f);
         """)
 
+    private static let parallelBanksEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PARALLEL_HC"] != "0"
     private static let decodeProjectionEnabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_HC_DECODE"] != "0"
 
@@ -441,7 +500,8 @@ enum Qwen4ExpHyperConnectionFusion {
     // Use the original packed tensors and keep the two QMV lane widths distinct.
     // The BF16 sums must round before accumulating into float, as in MLX.
     static func decodeProjections(
-        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?
+        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?,
+        parallelForTesting: Bool? = nil
     ) -> (MLXArray, MLXArray)? {
         guard enabled, prefillMixEnabled, decodeProjectionEnabled,
               x.ndim == 3, x.dim(1) == 1, x.dim(0) == 1, x.dim(2) == 8192,
@@ -461,9 +521,11 @@ enum Qwen4ExpHyperConnectionFusion {
                   layer.biases?.shape == layer.scales.shape
             else { return nil }
         }
-        let banks = decodeBanks(
+        let parallel = parallelForTesting ?? parallelBanksEnabled
+        let banks = (parallel ? parallelBanks : decodeBanks)(
             [x, d.weight, d.scales, d.biases!, i.weight, i.scales, i.biases!, sigmoidTableBF16],
-            template: [("T", x.dtype)], grid: (260 * 32, 1, 1), threadGroup: (64, 1, 1),
+            template: [("T", x.dtype)],
+            grid: (260 * (parallel ? 512 : 32), 1, 1), threadGroup: (parallel ? 512 : 64, 1, 1),
             outputShapes: [[1, 1, 256], [1, 1, 4]],
             outputDTypes: [x.dtype, x.dtype], cacheConfiguration: true)
         let mixed = decodeUpMix(

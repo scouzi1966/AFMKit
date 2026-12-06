@@ -142,6 +142,41 @@ and four additional prompts. A separate image request identified a blue
 circle on the left and a red square on the right. The vision row above
 measures text requests with the tower loaded.
 
+## Parallel hyper-connection decode
+
+The 256 down-projection rows and four injection rows each span 8,192
+inputs. The new kernel assigns a 512-thread group to each row. It stores
+FP32 partials in threadgroup memory, then uses the first 32 threads to
+accumulate them in the previous lane order. This preserves the different
+16-value and eight-value dot products for down and injection.
+
+On the same M3 Ultra, start the server with `AFM_QWEN4_PARALLEL_HC=0`
+for the previous kernel. Leave prefill overlap and the other optimizations
+enabled. The server rates below are medians of three uncached requests per
+configuration after warm-up, without MTP.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,555.06 | 111.07 |
+| 1,698–1,699 | Parallel | 2,568.14 | 129.88 |
+| 4,448–4,449 | Control | 2,603.80 | 103.03 |
+| 4,448–4,449 | Parallel | 2,601.13 | 118.47 |
+| 4,448–4,449 | Parallel repeat | 2,605.08 | 118.53 |
+| 4,448–4,449 | Parallel with `--vlm` | 2,603.39 | 118.35 |
+| 8,848–8,849 | Control | 2,512.83 | 100.51 |
+| 8,848–8,849 | Parallel | 2,511.70 | 115.81 |
+
+At the middle length decode improved 15.0%. Client streaming medians
+rose from 102.64 to 118.02 tokens/s. All 56 selected tests passed,
+including equality checks for the mix and injection gates against the
+previous kernel and native MLX. All sampled text hashes matched their
+paired controls. The vision row uses text with the tower loaded. A
+separate image request identified both colored shapes in order.
+
+A separate experiment co-scheduled the shared expert with the eight
+routed experts. The best variant reached 103.66 tokens/s against 103.00
+with the previous projection kernel. This experiment was dropped.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.
