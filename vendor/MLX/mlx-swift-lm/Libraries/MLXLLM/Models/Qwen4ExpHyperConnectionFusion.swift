@@ -276,6 +276,14 @@ enum Qwen4ExpHyperConnectionFusion {
 
         let hcCount = input.dim(-1) / groupSize
         let rows = input.size / input.dim(-1)
+        // Qwen4-35B eager decode uses a four-stream BF16 reduction. The
+        // compiled layer tail rounds differently, so keep its traced graph.
+        if rows == 1, groupSize == 2048, hcCount == 4, input.dtype == .bfloat16,
+           normWeight.shape == [input.dim(-1)], !CompiledDecodeTrace.isActive {
+            return normalizeQuantizedRows(
+                input: input, normWeight: normWeight, hcCount: hcCount,
+                hiddenSize: groupSize, epsilon: epsilon).normalized
+        }
         let threadCount = prefillReferenceNormGeometryEnabled
             ? groupSize / 4 : 256
         guard rows >= 128,
@@ -375,7 +383,10 @@ enum Qwen4ExpHyperConnectionFusion {
 
         let hcCount = up.dim(-1) / groupSize
         let rows = up.size / up.dim(-1)
-        guard rows >= 128, rows <= 8_447,
+        // The four-stream Qwen4-35B decode shape can reuse the BF16 lookup
+        // and reduction. Keep short verification blocks on native MLX.
+        let singleton = rows == 1 && groupSize == 2048 && hcCount == 4
+        guard (rows >= 128 || singleton), rows <= 8_447,
               hcCount > 1, hcCount <= 8
         else { return nil }
 
