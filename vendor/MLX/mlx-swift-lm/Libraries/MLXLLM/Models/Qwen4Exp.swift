@@ -13,6 +13,13 @@ import MLXFast
 import MLXLMCommon
 import MLXNN
 
+// Read diagnostic switches once, outside the per-layer decode loop.
+private enum QwenDecodeDiagnostics {
+    static let attention = ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_ATTN"] == "all"
+    static let attentionHost = ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_ATTN_HOST"] == "all"
+    static let qsa = ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_QSA"] == "1"
+}
+
 // MARK: - Configuration
 
 public struct Qwen4ExpTextConfiguration: Decodable, Sendable {
@@ -1695,7 +1702,7 @@ enum Qwen4ExpQSASelection {
 private final class Qwen4ExpAttentionProfiler {
     static func make(sequenceLength: Int) -> Qwen4ExpAttentionProfiler? {
         guard sequenceLength == 1,
-              ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_ATTN"] == "all"
+              QwenDecodeDiagnostics.attention
         else { return nil }
         _ = Stream.gpu.commandBufferProfileSinceReport()
         return Qwen4ExpAttentionProfiler()
@@ -1741,9 +1748,7 @@ private final class Qwen4ExpAttentionHostProfiler {
 
     static func make(sequenceLength: Int) -> Qwen4ExpAttentionHostProfiler? {
         guard sequenceLength == 1,
-              ProcessInfo.processInfo.environment[
-                  "AFM_QWEN_PROFILE_ATTN_HOST"
-              ] == "all"
+              QwenDecodeDiagnostics.attentionHost
         else { return nil }
         return Qwen4ExpAttentionHostProfiler()
     }
@@ -2541,7 +2546,7 @@ final class Qwen4ExpQSAIndexer: Module {
             previousOffset: previousOffset,
             totalLength: totalLength)
 
-        if ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_QSA"] == "1" {
+        if QwenDecodeDiagnostics.qsa {
             print(
                 "[qwen4-qsa-prof] route-candidate "
                     + "batch=\(batch) S=\(length) kv=\(totalLength) "
@@ -4427,6 +4432,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     let contextLength: Int
     let headSizes: MLXArray
     let headOffsets: MLXArray
+    let perHeadTables: Bool
     let hostHeadSizes: [Int64]
     let hostHeadOffsets: [Int64]
     private(set) var hostMultipliers: [Int64]
@@ -4456,6 +4462,7 @@ final class Qwen4ExpNGramEmbedding: Module {
         // each a virtual address range of equal width so the existing gather
         // can select a shard by division. Hashing still uses each prime size.
         let perHead = config.modelType == "qwen4_moe_text"
+        perHeadTables = perHead
         let stride = sizes.max() ?? 0
         if perHead {
             offsets = sizes.indices.map { $0 * stride }
@@ -4670,6 +4677,15 @@ final class Qwen4ExpNGramEmbedding: Module {
         let allNgramIDs = concatenated(blocks, axis: -1)
         let outputStart = allNgramIDs.dim(1) - ids.dim(1)
         let ngramIDs = allNgramIDs[0..., outputStart...]
+        if perHeadTables, let table = ngramEmbedding, table.selectiveLookupEnabled {
+            // Head h always addresses shard h. Remove its virtual base on device,
+            // preserving batch and sequence axes without a host read or scatter.
+            let local = (ngramIDs - headOffsets).asType(.int32)
+            let rows = table.shards.enumerated().map { index, shard in
+                shard(local[.ellipsis, index])
+            }
+            return concatenated(rows, axis: -1)
+        }
         return ngramEmbedding!(ngramIDs).flattened(start: -2)
     }
 

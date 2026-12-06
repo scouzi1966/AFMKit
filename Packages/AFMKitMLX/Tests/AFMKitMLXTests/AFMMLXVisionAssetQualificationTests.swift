@@ -470,7 +470,16 @@ final class AFMMLXVisionAssetQualificationTests: XCTestCase {
             try rewriteVisionShard(in: directory, metadata: [
                 "vision_tower.patch_embed.proj.weight": ("BF16", [32, width])
             ])
-            XCTAssertEqual(try qualify(directory).isAssetUsable, width == 24)
+            let assets = try qualify(directory)
+            XCTAssertEqual(assets.isAssetUsable, width == 24)
+            let architecture = AFMMLXModelArchitecturePreflight(
+                modelID: "community", modelType: "qwen4_moe", canonicalModelType: "qwen4_moe",
+                isVisionConfiguration: true, requiresVisionModelFactory: false)
+            XCTAssertEqual(AFMMLXModelFactoryPolicy.initialFactory(
+                forceVLM: false, architecture: architecture, visionQualification: assets), .llm)
+            XCTAssertEqual(AFMMLXModelFactoryPolicy.initialFactory(
+                forceVLM: true, architecture: architecture, visionQualification: assets),
+                width == 24 ? .vlm : .llm)
         }
     }
 
