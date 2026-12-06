@@ -180,7 +180,7 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
 
         return topLevelType.hasPrefix("qwen3_5")
             || topLevelType.hasPrefix("qwen3_6")
-            || topLevelType == "qwen4_exp"
+            || topLevelType == "qwen4_exp" || topLevelType == "qwen4_moe"
             || textType.hasPrefix("qwen3_5")
             || textType.hasPrefix("qwen3_6")
             || textType == "qwen4_exp_text"
@@ -419,8 +419,22 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
         } + unquantized
     }()
 
+    static func validQwen4Sidecar(_ url: URL, base: URL) -> Bool {
+        guard let data = try? Data(contentsOf: base.appendingPathComponent("config.json")),
+              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let expected = embeddedQwenNextMTPExpectedTensors(config: config, rawSidecar: true),
+              let header = safeTensorHeader(at: url), hasSaneOffsets(header),
+              header.tensors.count == expected.count else { return false }
+        return header.tensors.allSatisfy { tensor in
+            guard tensor.name.hasPrefix("mtp."),
+                  let requirement = expected[String(tensor.name.dropFirst(4))]
+            else { return false }
+            return tensor.dtype == requirement.0 && tensor.shape == requirement.1
+        }
+    }
+
     static func embeddedQwenNextMTPExpectedTensors(
-        config: [String: Any], nativeLayout: Bool = false
+        config: [String: Any], nativeLayout: Bool = false, rawSidecar: Bool = false
     ) -> [String: (AFMSafetensorHeader.DType, [Int])]? {
         let text = config["text_config"] as? [String: Any] ?? config
         let quantization = config["quantization"] as? [String: Any]
@@ -450,6 +464,16 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
         let hcWidth = hidden * hcCount
         var expected = [String: (AFMSafetensorHeader.DType, [Int])]()
         func affine(_ base: String, output: Int, input: Int, leading: [Int] = []) {
+            if rawSidecar {
+                if base.hasSuffix("switch_mlp.gate_proj") {
+                    expected["layers.0.mlp.experts.gate_up_proj"] = (.bfloat16, leading + [2 * output, input])
+                } else if base.hasSuffix("switch_mlp.down_proj") {
+                    expected["layers.0.mlp.experts.down_proj"] = (.bfloat16, leading + [output, input])
+                } else if !base.hasSuffix("switch_mlp.up_proj") {
+                    expected[base + ".weight"] = (.bfloat16, leading + [output, input])
+                }
+                return
+            }
             if nativeLayout,
                !base.contains(".switch_mlp."),
                !base.contains(".input_mix_weight_"),
@@ -511,7 +535,7 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
                 affine(base + ".block_inject_weight", output: hcCount, input: hcWidth)
             }
         }
-        guard nativeLayout || Set(expected.keys) == Set(embeddedQwenNextMTPRequiredSuffixes) else {
+        guard rawSidecar || nativeLayout || Set(expected.keys) == Set(embeddedQwenNextMTPRequiredSuffixes) else {
             return nil
         }
         return expected

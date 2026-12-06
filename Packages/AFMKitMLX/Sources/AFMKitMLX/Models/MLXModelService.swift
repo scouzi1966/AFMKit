@@ -2326,6 +2326,14 @@ public final class MLXModelService:
             )
         }
 
+        if mtpEnabled, modelArchitecture.canonicalModelType == "qwen4_moe",
+           let path = resolvedMTPSidecar,
+           !AFMMLXSpeculativeModelCompatibility.validQwen4Sidecar(
+               URL(fileURLWithPath: path), base: directory) {
+            throw MLXServiceError.loadFailed(
+                "Qwen4 requires a matching native BF16 mtp.* head. Check --mtp-model.")
+        }
+
         var config = Self.modelConfiguration(
             directory: directory,
             qwenNGramTableURL: nil,
@@ -2630,9 +2638,17 @@ public final class MLXModelService:
                                     generator: .qwenNext(generator)
                                 )
                             case .qwenNextVision:
-                                throw MLXServiceError.loadFailed(
-                                    "Qwen Next vision MTP is embedded and must not resolve a sidecar"
-                                )
+                                guard let qwen = context.model as? Qwen4ExpVL else {
+                                    throw MLXServiceError.loadFailed("Expected a Qwen Next vision container")
+                                }
+                                let generator = try qwen.makeSidecarMTPGenerator(
+                                    path: sidecar, depth: mtpDepth, groupSize: quantization.groupSize,
+                                    bits: AFMMLXMTPRuntimePolicy.qwenNextMTPHeadBits(
+                                        configuredBits: quantization.bits),
+                                    mode: quantization.mode,
+                                    verificationPolicy: AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy())
+                                print("[MTP] Qwen vision sidecar enabled for text only, depth \(mtpDepth)")
+                                return MTPGeneratorBinding(modelID: modelID, generator: .qwenNext(generator))
                             case .glmEmbedded:
                                 throw MLXServiceError.loadFailed(
                                     "GLM embedded MTP must not resolve a sidecar"
@@ -2970,7 +2986,7 @@ public final class MLXModelService:
             let qwenReplayMiB = min(4096, max(0,
                 Int(qwenReplayEnvironment["AFM_QWEN_MTP_REPLAY_MIB"] ?? "0") ?? 0))
             if self.enablePrefixCaching && mtpEnabled
-                && modelArchitecture.canonicalModelType == "qwen4_exp"
+                && ["qwen4_exp", "qwen4_moe"].contains(modelArchitecture.canonicalModelType)
                 && qwenReplayMiB > 0
             {
                 // The serial Codex/tool prompt commonly exceeds the scheduler's

@@ -93,6 +93,17 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
             verificationPolicy: verificationPolicy)
     }
 
+    /// Bind the sidecar to this container's text trunk. Media stays on VLM decode.
+    public func makeSidecarMTPGenerator(
+        path: String, depth: Int, groupSize: Int, bits: Int, mode: QuantizationMode,
+        verificationPolicy: MTPVerificationPolicy
+    ) throws -> Qwen4ExpMTPGenerator {
+        let head = try languageModel.loadMTPHead(
+            sidecarPath: path, groupSize: groupSize, bits: bits, mode: mode)
+        return Qwen4ExpMTPGenerator(
+            model: languageModel, head: head, depth: depth, verificationPolicy: verificationPolicy)
+    }
+
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {
         languageModel.newCache(parameters: parameters)
     }
