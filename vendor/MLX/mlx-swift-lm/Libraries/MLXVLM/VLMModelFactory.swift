@@ -103,6 +103,7 @@ public enum VLMTypeRegistry {
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "qwen3_5": create(Qwen3_5MoEVLConfiguration.self, Qwen3_5MoEVL.init),
         "qwen3_5_moe": create(Qwen3_5MoEVLConfiguration.self, Qwen3_5MoEVL.init),
+        "qwen4_moe": create(Qwen4ExpVLConfiguration.self, Qwen4ExpVL.init),
         "qwen4_exp": create(Qwen4ExpVLConfiguration.self, Qwen4ExpVL.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
         "glm5_next": create(GLM5NextVLConfiguration.self, GLM5NextVLModel.init),
@@ -354,7 +355,7 @@ public final class VLMModelFactory: ModelFactory {
         // parallel scheduling. This may briefly block a cooperative thread pool thread,
         // but the config file is small and model loading is not a high-concurrency path.
         async let tokenizerTask = loadTokenizer(configuration: configuration, hub: hub)
-        async let processorConfigTask = loadProcessorConfig(from: modelDirectory)
+        async let processorConfigTask = loadProcessorConfig(from: modelDirectory, modelType: baseConfig.modelType)
 
         try loadWeights(
             modelDirectory: modelDirectory, model: model,
@@ -411,7 +412,7 @@ private struct ProcessorConfigError: Error {
 /// Loads processor configuration, preferring preprocessor_config.json over processor_config.json.
 /// Marked async to enable parallel scheduling via async let, though the underlying I/O is synchronous.
 /// Throws ProcessorConfigError wrapping any underlying error with the filename.
-private func loadProcessorConfig(from modelDirectory: URL) async throws -> (
+private func loadProcessorConfig(from modelDirectory: URL, modelType: String) async throws -> (
     Data, BaseProcessorConfiguration
 ) {
     let processorConfigURL = modelDirectory.appending(component: "processor_config.json")
@@ -422,6 +423,9 @@ private func loadProcessorConfig(from modelDirectory: URL) async throws -> (
         : processorConfigURL
     do {
         let data = try Data(contentsOf: url)
+        if modelType == "qwen4_moe" {
+            return (data, BaseProcessorConfiguration(processorClass: "Qwen3VLProcessor"))
+        }
         let config = try JSONDecoder().decode(BaseProcessorConfiguration.self, from: data)
         return (data, config)
     } catch {

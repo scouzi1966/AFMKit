@@ -24,6 +24,7 @@ public final class SelectiveShardedEmbedding: Module {
         rows: Int,
         dimensions: Int,
         parts: Int,
+        shardSizes: [Int]? = nil,
         selectiveLookupLimit: Int = 32,
         selectiveLookupEnabled: Bool? = nil
     ) {
@@ -35,8 +36,10 @@ public final class SelectiveShardedEmbedding: Module {
         self.selectiveLookupEnabled = selectiveLookupEnabled
             ?? (ProcessInfo.processInfo.environment[
                 "MLXLM_DISABLE_SELECTIVE_SHARDED_EMBEDDING"] != "1")
-        self._shards.wrappedValue = (0 ..< parts).map { _ in
-            Embedding(embeddingCount: rows / parts, dimensions: dimensions)
+        let sizes = shardSizes ?? Array(repeating: rows / parts, count: parts)
+        precondition(sizes.count == parts && sizes.allSatisfy { $0 > 0 && $0 <= rows / parts })
+        self._shards.wrappedValue = sizes.map { size in
+            Embedding(embeddingCount: size, dimensions: dimensions)
         }
     }
 

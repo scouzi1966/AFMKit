@@ -72,6 +72,7 @@ public struct AFMMLXVisionAssetQualification: Hashable, Sendable {
         "qwen3_5",
         "qwen3_5_moe",
         "qwen4_exp",
+        "qwen4_moe",
     ]
 
     private static let strictConditionalVisionModelTypes: Set<String> =

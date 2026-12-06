@@ -33,7 +33,7 @@ public struct AFMMLXRuntimeAdapter: Sendable {
         // Qwen Next owns aspect-ratio and pixel-budget selection in its processor.
         // Pre-resizing to 1024 upscales small images before that selection and
         // changes both their vision positions and the prefill workload.
-        if modelType == "qwen4_exp" { return .init() }
+        if modelType == "qwen4_exp" || modelType == "qwen4_moe" { return .init() }
         return .init(resize: .init(width: imageProcessingSize, height: imageProcessingSize))
     }
 

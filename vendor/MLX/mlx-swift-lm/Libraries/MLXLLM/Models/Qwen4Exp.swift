@@ -4452,6 +4452,14 @@ final class Qwen4ExpNGramEmbedding: Module {
         }
         let padded = ((total + config.ngramVocabularyDivisor - 1) / config.ngramVocabularyDivisor)
             * config.ngramVocabularyDivisor
+        // mlx-community serializes one unpadded table per hash head. Give
+        // each a virtual address range of equal width so the existing gather
+        // can select a shard by division. Hashing still uses each prime size.
+        let perHead = config.modelType == "qwen4_moe_text"
+        let stride = sizes.max() ?? 0
+        if perHead {
+            offsets = sizes.indices.map { $0 * stride }
+        }
         hostHeadSizes = sizes.map(Int64.init)
         hostHeadOffsets = offsets.map(Int64.init)
         headSizes = MLXArray(sizes)
@@ -4466,9 +4474,10 @@ final class Qwen4ExpNGramEmbedding: Module {
         hostMultipliers = multipliers
         _layerMultipliers.wrappedValue = MLXArray(multipliers)
         _ngramEmbedding.wrappedValue = SelectiveShardedEmbedding(
-            rows: padded,
+            rows: perHead ? stride * heads : padded,
             dimensions: config.pleEmbedDim / heads,
-            parts: config.splitNgramParts)
+            parts: perHead ? heads : config.splitNgramParts,
+            shardSizes: perHead ? sizes : nil)
     }
 
     func applyCheckpointMultipliers(_ multipliers: MLXArray) {
@@ -7530,6 +7539,25 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
                     of: ".ple.ple_embedding.ngram_embedding.shard_",
                     with: ".ple.ple_embedding.ngram_embedding.shards.")
             }
+            if configuration.modelType == "qwen4_moe_text" {
+                let table = ".ple.ple_embedding.ngram_embedding."
+                if let range = key.range(of: table),
+                   key[range.upperBound...].first?.isNumber == true {
+                    key.insert(contentsOf: "shards.", at: range.upperBound)
+                }
+                // mlx-lm appends the four injection rows to the down
+                // projection. Keep packed weights and affine metadata aligned.
+                if key.contains("_hyper_connection.input_mix_weight_down."),
+                   value.ndim == 2,
+                   value.dim(0) == configuration.hcLowRank + configuration.hcCount {
+                    let split = configuration.hcLowRank
+                    result[key] = value[0 ..< split]
+                    let inject = key.replacingOccurrences(
+                        of: ".input_mix_weight_down.", with: ".block_inject_weight.")
+                    result[inject] = value[split...]
+                    continue
+                }
+            }
             result[key] = !nativeShardedLayout
                 && zeroCenteredNormSuffixes.contains(where: key.hasSuffix) ? value - 1 : value
         }
@@ -7538,6 +7566,13 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
         // authoritative three-value tensor once during model loading. The
         // deterministic initializer remains only a fallback for synthetic
         // models that do not load checkpoint weights.
+        if configuration.modelType == "qwen4_moe_text" {
+            // mlx-lm omits the deterministic hash constants from the index.
+            for (layer, values) in zip(configuration.pleLayerIDs, model.hostNGramMultipliers) {
+                let key = "model.layers.\(layer - 1).ple.ple_embedding.layer_multipliers"
+                if result[key] == nil { result[key] = MLXArray(values) }
+            }
+        }
         model.applyCheckpointMultipliers(result)
         if configuration.tieWordEmbeddings { result["lm_head.weight"] = nil }
         return result

@@ -49,6 +49,8 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
     func testSupportedAndBlockedModelTypes() {
         XCTAssertTrue(AFMMLXModelArchitecture.isSupported("qwen3.5"))
         XCTAssertTrue(AFMMLXModelArchitecture.isSupported("qwen4_exp"))
+        XCTAssertTrue(AFMMLXModelArchitecture.isSupported("qwen4_moe"))
+        XCTAssertTrue(AFMMLXModelArchitecture.isDualModeModelType("qwen4_moe"))
         XCTAssertTrue(AFMMLXModelArchitecture.isSupported("qwen3_vl"))
         XCTAssertTrue(AFMMLXModelArchitecture.isSupported("deepseek_v4"))
         XCTAssertTrue(AFMMLXModelArchitecture.isSupported("glm5_next"))

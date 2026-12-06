@@ -5739,7 +5739,7 @@ public final class MLXModelService:
         // All share Qwen3VLProcessor; do not duplicate its restored metadata
         // in generic fallback text. Both XML and JSON dialects are covered.
         switch canonicalModelType {
-        case "qwen4_exp", "qwen3_5", "qwen3_5_moe", "qwen3_vl":
+        case "qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe", "qwen3_vl":
             return usesModelOwnedToolTemplate(parser: parser)
         default:
             return false
@@ -8450,7 +8450,7 @@ public final class MLXModelService:
         let promptModelType = withStateLock {
             currentModelArchitecture?.canonicalModelType
         }
-        if !hasSystemMessage, promptModelType != "qwen4_exp" {
+        if !hasSystemMessage, promptModelType != "qwen4_exp", promptModelType != "qwen4_moe" {
             chatMessages.insert(.system("You are a helpful assistant!"), at: 0)
         }
 

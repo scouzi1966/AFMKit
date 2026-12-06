@@ -273,7 +273,7 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
         // Native MLX checkpoints use vision_tower.; HF/converted overlays
         // also use model.visual. Preserve those weights rather than silently
         // leaving the vision tower at its randomly initialized parameters.
-        let visionPrefixes = ["vision_tower.", "model.visual.", "visual."]
+        let visionPrefixes = ["vision_tower.", "model.vision_tower.", "model.visual.", "visual."]
         var visionWeights = [String: MLXArray]()
         for prefix in visionPrefixes {
             for (key, value) in weights where key.hasPrefix(prefix) {
