@@ -2832,6 +2832,18 @@ public final class MLXModelService:
                             print("[\(ts())] [ResponseTemplate] Detected Muse response channels — routing to=self to reasoning_content and to=user to content")
                         }
                     }
+                    if modelType == "qwen4_moe",
+                       let template = try? String(
+                        contentsOf: modelDir.appendingPathComponent("chat_template.jinja"),
+                        encoding: .utf8),
+                       template.contains("for call in message.get('tool_calls')") {
+                        // swift-jinja reserves call. Rename only the loop variable
+                        // and its references, preserving the model's prompt text.
+                        self.builtinChatTemplate = template
+                            .replacingOccurrences(of: "for call in message.get", with: "for entry in message.get")
+                            .replacingOccurrences(of: "if call is mapping and call.get", with: "if entry is mapping and entry.get")
+                            .replacingOccurrences(of: "[call.id | string]", with: "[entry.id | string]")
+                    }
                     if modelType == "glm5_next" || modelType == "glm5_next_text" {
                         self.builtinChatTemplate = Self.swiftJinjaCompatibleGLM5NextTemplate(
                             directory: modelDir)
