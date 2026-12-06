@@ -45,6 +45,8 @@ enum Qwen4ExpQSAVerifyRadixSelection {
     // 1,061 blocks and across the complete 8K-64K production context curve.
     // This path is deterministic and is part of the default Qwen Next runtime.
     static let enabled = true
+    private static let byteDigitsEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_BYTE_RADIX"] != "0"
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_exp_qsa_verify_radix_select",
@@ -54,7 +56,7 @@ enum Qwen4ExpQSAVerifyRadixSelection {
             constexpr uint TGN   = (uint)TGS;
             constexpr uint SIMDW = 32u;
             constexpr uint NSIMD = TGN / SIMDW;
-            constexpr uint BINS  = 2048u;
+            constexpr uint BINS  = BYTE_PASS ? 256u : 2048u;
             constexpr uint KTOP  = (uint)K;
             constexpr int  SENTINEL = 2147483647;
 
@@ -90,8 +92,8 @@ enum Qwen4ExpQSAVerifyRadixSelection {
             uint T = 0u;
             uint need_eq = 0u;
 
-            for (uint lv = 0u; lv < 3u; ++lv) {
-              const uint width = (lv == 2u) ? 10u : 11u;
+            for (uint lv = 0u; lv < (BYTE_PASS ? 4u : 3u); ++lv) {
+              const uint width = BYTE_PASS ? 8u : ((lv == 2u) ? 10u : 11u);
               const uint nbins = 1u << width;
               const uint shift = 32u - fixed - width;
               // Clamped: at level 0 nothing is fixed and `32u - fixed` would be an
@@ -226,7 +228,7 @@ enum Qwen4ExpQSAVerifyRadixSelection {
 
     static func call(
         scores: MLXArray, visibleBlockCounts: [Int], topK: Int,
-        forceEnabledForTesting: Bool = false
+        decodeByteDigits: Bool = false, forceEnabledForTesting: Bool = false
     ) -> MLXArray? {
         guard enabled || forceEnabledForTesting,
               Device.defaultDevice().deviceType == .gpu,
@@ -248,10 +250,13 @@ enum Qwen4ExpQSAVerifyRadixSelection {
         } else {
             wideThreadGroupWidth
         }
+        // One short decode row benefits from scanning 256 bins in four
+        // passes. Prefill and verification retain the wider 11/11/10 digits.
+        let bytePass = byteDigitsEnabled && decodeByteDigits && rows == 1
         let bounds = MLXArray(visibleBlockCounts.map(Int32.init))
         return kernel(
             [scores, bounds],
-            template: [("TGS", threadGroupWidth), ("K", topK)],
+            template: [("TGS", threadGroupWidth), ("K", topK), ("BYTE_PASS", bytePass)],
             grid: (threadGroupWidth, rows, 1),
             threadGroup: (threadGroupWidth, 1, 1),
             outputShapes: [[1, scores.dim(1), topK]],
@@ -275,7 +280,7 @@ enum Qwen4ExpQSAVerifyRadixSelection {
         let bounds = minimum(maximum(visibleBlockCounts, MLXArray(Int32(0))),
                              MLXArray(Int32(scores.dim(2))))
         return kernel([scores, bounds],
-            template: [("TGS", narrowThreadGroupWidth), ("K", topK)],
+            template: [("TGS", narrowThreadGroupWidth), ("K", topK), ("BYTE_PASS", false)],
             grid: (narrowThreadGroupWidth, scores.dim(1), 1),
             threadGroup: (narrowThreadGroupWidth, 1, 1),
             outputShapes: [[1, scores.dim(1), topK]], outputDTypes: [.int32],
@@ -803,11 +808,10 @@ enum Qwen4ExpQSADecodeAttention {
             && dtype == .bfloat16
     }
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_exp_qsa_decode_attention_256",
-        inputNames: ["queries", "keys", "values", "scale", "blocks"],
-        outputNames: ["output"],
-        source: """
+    // Preserve the original 32 strided softmax chains per head. In the split
+    // path, dispatch each chain independently so the 16 query heads can use
+    // more than 16 GPU threadgroups. Both paths process keys in the same order.
+    private static let attentionSource = """
             constexpr int dimension = 256;
             constexpr int simd_groups = 32;
             constexpr int values_per_lane = dimension / 32;
@@ -815,7 +819,7 @@ enum Qwen4ExpQSADecodeAttention {
             const int query_head = int(threadgroup_position_in_grid.x);
             const int batch = int(threadgroup_position_in_grid.z);
             const ushort lane = ushort(thread_index_in_simdgroup);
-            const ushort simd_group = ushort(simdgroup_index_in_threadgroup);
+            const ushort simd_group = ushort(thread_position_in_grid.y);
 
             const int query_heads = queries_shape[1];
             const int key_heads = keys_shape[1];
@@ -887,6 +891,30 @@ enum Qwen4ExpQSADecodeAttention {
                 }
             }
 
+        """
+
+    private static let partialKernel = MLXFast.metalKernel(
+        name: "qwen4_exp_qsa_decode_partial_256",
+        inputNames: ["queries", "keys", "values", "scale", "blocks"],
+        outputNames: ["output"],
+        source: attentionSource + """
+            const uint base = (batch * query_heads + query_head) * 32 * 258;
+            if (lane == 0) {
+                output[base + simd_group] = maximum;
+                output[base + 32 + simd_group] = exponential_sum;
+            }
+            for (int e = 0; e < values_per_lane; ++e) {
+                output[base + 64 + simd_group * dimension + lane * values_per_lane + e]
+                    = output_fragment[e];
+            }
+        """,
+        ensureRowContiguous: false)
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_exp_qsa_decode_attention_256",
+        inputNames: ["queries", "keys", "values", "scale", "blocks"],
+        outputNames: ["output"],
+        source: attentionSource + """
             threadgroup float partial_outputs[32 * 32];
             threadgroup float partial_maxima[32];
             threadgroup float partial_sums[32];
@@ -928,13 +956,37 @@ enum Qwen4ExpQSADecodeAttention {
         """,
         ensureRowContiguous: false)
 
+    private static let splitEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SPLIT_QSA"] != "0"
+
+    // Per head: 32 maxima, 32 exponential sums, then 32 x 256 unrounded
+    // output values. Each SIMD reduction reads the same lanes as the
+    // threadgroup-memory transpose in the original single-pass kernel.
+    private static let mergeKernel = MLXFast.metalKernel(
+        name: "qwen4_qsa_reduce_chains",
+        inputNames: ["parts"], outputNames: ["result"],
+        source: """
+            const uint head = thread_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const uint column = thread_position_in_grid.x / 32;
+            const device float* p = parts + head * 32 * 258;
+            const float m = p[lane];
+            const float factor = metal::fast::exp(m - metal::simd_max(m));
+            const float denom = metal::simd_sum(p[32 + lane] * factor);
+            for (uint e = 0; e < 8; ++e) {
+                const float v = metal::simd_sum(p[64 + lane * 256 + column * 8 + e] * factor);
+                if (lane == 0) result[head * 256 + column * 8 + e] = T(denom == 0.0f ? v : v / denom);
+            }
+        """)
+
     static func call(
         queries: MLXArray,
         keys: MLXArray,
         values: MLXArray,
         scale: Float,
         selectedBlocks: MLXArray,
-        compressionRatio: Int
+        compressionRatio: Int,
+        splitForTesting: Bool? = nil
     ) -> MLXArray? {
         guard enabled,
               Device.defaultDevice().deviceType == .gpu,
@@ -962,7 +1014,11 @@ enum Qwen4ExpQSADecodeAttention {
         else { return nil }
 
         let scaleArray = MLXArray([scale])
-        return kernel(
+        let split = (splitForTesting ?? splitEnabled)
+            && queries.dim(0) == 1 && queries.dim(1) == 16
+            && keys.dim(1) == 2 && compressionRatio == 4 && selectedBlocks.dim(2) == 512
+        let run = split ? partialKernel : kernel
+        let partials = run(
             [queries, keys, values, scaleArray, selectedBlocks],
             template: [
                 ("T", queries.dtype),
@@ -972,7 +1028,14 @@ enum Qwen4ExpQSADecodeAttention {
                 queries.dim(1) * SIMDWidth,
                 SIMDGroups,
                 queries.dim(0)),
-            threadGroup: (SIMDWidth, SIMDGroups, 1),
+            threadGroup: (SIMDWidth, split ? 1 : SIMDGroups, 1),
+            outputShapes: [split ? [16, 32 * 258] : queries.shape],
+            outputDTypes: [split ? .float32 : queries.dtype],
+            cacheConfiguration: true)[0]
+        guard split else { return partials }
+        return mergeKernel(
+            [partials], template: [("T", queries.dtype)],
+            grid: (1024, 16, 1), threadGroup: (128, 1, 1),
             outputShapes: [queries.shape],
             outputDTypes: [queries.dtype],
             cacheConfiguration: true)[0]

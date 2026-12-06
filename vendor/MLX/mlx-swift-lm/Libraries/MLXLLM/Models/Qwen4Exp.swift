@@ -2158,6 +2158,7 @@ final class Qwen4ExpQSAIndexer: Module {
     private(set) var compiledVerificationPipelineCalls = 0
     private(set) var compiledVerificationPipelineTraces = 0
 
+    private let useDecodeByteDigits: Bool
     let heads: Int
     let kvHeads: Int
     let headDim: Int
@@ -2269,6 +2270,8 @@ final class Qwen4ExpQSAIndexer: Module {
     }()
 
     init(_ config: Qwen4ExpTextConfiguration) {
+        useDecodeByteDigits = config.hiddenSize == 2048 && config.indexerBudget == 2048
+            && config.indexerCompressRatio == 4
         heads = config.indexerHeads
         kvHeads = config.indexerKVHeads
         headDim = config.indexerHeadDim
@@ -2693,7 +2696,8 @@ final class Qwen4ExpQSAIndexer: Module {
             visibleBlockCounts: Array(
                 repeating: visibleBlocks,
                 count: biasedScores.dim(0)),
-            topK: blockTopK)
+            topK: blockTopK,
+            decodeByteDigits: useDecodeByteDigits && visibleBlocks <= 2048)
         {
             return fused.reshaped(biasedScores.dim(0), 1, blockTopK)
         }
@@ -4099,6 +4103,51 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
     }
 }
 
+enum Qwen4ExpSharedExpertGate {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_GATE"] != "0"
+
+    // Affine Q4 qmv arithmetic from Apple's MLX quantized.h (MIT).
+    private static let singleGate = MLXFast.metalKernel(
+        name: "qwen4_shared_gate",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["gateOut"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const device ushort* packed = (const device ushort*)w;
+            float result = 0.0f;
+            for (uint k = lane * 8; k < 2048; k += 256) {
+                float sum = 0.0f, dot = 0.0f;
+                for (uint j = 0; j < 8; j += 4) {
+                    const uint p = k + j;
+                    const ushort code = packed[p / 4];
+                    sum += x[p] + x[p+1] + x[p+2] + x[p+3];
+                    dot += float(x[p]) * (code & 15) + (float(x[p+1]) / 16.0f) * (code & 240)
+                        + (float(x[p+2]) / 256.0f) * (code & 3840)
+                        + (float(x[p+3]) / 4096.0f) * (code & 61440);
+                }
+                result += float(scales[k / 64]) * dot + sum * float(biases[k / 64]);
+            }
+            result = simd_sum(result);
+            if (lane == 0) gateOut[0] = T(result);
+        """)
+
+    static func call(_ x: MLXArray, _ sharedExpertGate: Linear) -> MLXArray? {
+        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+              Device.defaultDevice().deviceType == .gpu,
+              let layer = sharedExpertGate as? QuantizedLinear,
+              type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
+              layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
+              layer.weight.dtype == .uint32, layer.weight.shape == [1, 256],
+              layer.scales.dtype == x.dtype, layer.scales.shape == [1, 32],
+              let biases = layer.biases, biases.dtype == x.dtype, biases.shape == [1, 32]
+        else { return nil }
+        return Self.singleGate(
+            [x, layer.weight, layer.scales, biases], template: [("T", x.dtype)],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 1, 1]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+    }
+}
+
 private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
     private static let fusedSharedExpert =
         ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_FUSED_SHARED_EXPERT"] == "1"
@@ -4280,9 +4329,10 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
                     : switchMLP(x, indices))
             routed = (routedExperts * scores[.ellipsis, .newAxis]).sum(axis: -2)
         }
-        let sharedGate = qwen4ExpVerificationLinear(
-            sharedExpertGate, x, verificationPolicy: verificationPolicy,
-            role: .expert)
+        let sharedGate = (verificationPolicy == nil
+            ? Qwen4ExpSharedExpertGate.call(x, sharedExpertGate) : nil)
+            ?? qwen4ExpVerificationLinear(sharedExpertGate, x,
+                verificationPolicy: verificationPolicy, role: .expert)
         let shared = sharedExpert(x, verificationPolicy: verificationPolicy)
         return routed + sigmoid(sharedGate) * shared
     }

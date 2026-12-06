@@ -1,9 +1,68 @@
 @testable import MLXLLM
 import MLX
+import MLXNN
 @testable import AFMKitMLX
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testCommunityByteSelectionPreservesBlockOrderAndTies() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for count in [513, 1112, 1113, 2048] {
+            var values = (0..<count).map { Float(($0 * 17) % 73 - 16) }
+            values[0] = .nan
+            values[1] = -.infinity
+            values[2] = -0.0
+            let scores = MLXArray(values).reshaped(1, 1, count)
+            func select(_ byte: Bool) throws -> [Int32] {
+                let ids = try XCTUnwrap(Qwen4ExpQSAVerifyRadixSelection.call(
+                    scores: scores, visibleBlockCounts: [count], topK: 512, decodeByteDigits: byte))
+                return ids.asArray(Int32.self)
+            }
+            XCTAssertEqual(try select(true), try select(false))
+        }
+    }
+
+    func testCommunitySplitAttentionMatchesUnsplitAcrossTails() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let query = sin(MLXArray(0..<(16 * 256)).asType(.float32) * 0.17)
+            .asType(.bfloat16).reshaped(1, 16, 1, 256)
+        // Slice a larger allocation so the second KV head has a capacity stride.
+        let index = MLXArray(0..<(2 * 4608 * 256)).asType(.float32)
+        let keys = sin(index * 0.031).asType(.bfloat16).reshaped(1, 2, 4608, 256)
+        let values = cos(index * 0.013).asType(.bfloat16).reshaped(keys.shape)
+        for length in [2052, 4448, 4449, 4450, 4451] {
+            let ids = (0..<512).map { Int32($0 * (length / 4 - 1) / 511) }
+            let blocks = MLXArray(ids).reshaped(1, 1, 512)
+            func run(_ split: Bool) throws -> MLXArray {
+                try XCTUnwrap(Qwen4ExpQSADecodeAttention.call(
+                    queries: query, keys: keys[0..., 0..., ..<length, 0...],
+                    values: values[0..., 0..., ..<length, 0...], scale: 0.0625,
+                    selectedBlocks: blocks, compressionRatio: 4, splitForTesting: split))
+            }
+            let expected = try run(false)
+            let actual = try run(true)
+            XCTAssertEqual(actual.shape, query.shape)
+            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "KV length \(length)")
+        }
+    }
+
+    func testCommunitySharedExpertGateMatchesNativeQMV() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let index = MLXArray(0..<2048).asType(.float32)
+        let weight = (sin(index * 0.17) / Float(32)).asType(.bfloat16).reshaped(1, 2048)
+        let gate = QuantizedLinear(weight: weight, bias: nil, groupSize: 64, bits: 4)
+        for frequency: Float in [0.01, 0.13, 0.29, 0.79, 1.03, 1.79] {
+            let x = cos(index * frequency).asType(.bfloat16).reshaped(1, 1, 2048)
+            let actual = try XCTUnwrap(Qwen4ExpSharedExpertGate.call(x, gate))
+            XCTAssertEqual(actual.shape, [1, 1, 1])
+            XCTAssertTrue(arrayEqual(actual, gate(x)).item(Bool.self))
+        }
+        XCTAssertNil(Qwen4ExpSharedExpertGate.call(
+            MLXArray.zeros([1, 2, 2048], dtype: .bfloat16), gate))
+        XCTAssertNil(Qwen4ExpSharedExpertGate.call(
+            index.reshaped(1, 1, 2048), gate))
+    }
+
     func testIndexerCoversBoundaryTailThenSelectsBlocksInUniformBatch() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         guard Qwen4ExpQSADecodeAttention.shouldSelectBlocks(

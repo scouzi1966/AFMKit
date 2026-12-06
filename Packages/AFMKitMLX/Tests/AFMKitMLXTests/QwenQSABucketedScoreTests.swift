@@ -89,7 +89,7 @@ final class QwenQSABucketedScoreTests: XCTestCase {
             inputNames: ["scores", "bounds"], outputNames: ["ids"],
             source: try contents("source"), header: try contents("header"), ensureRowContiguous: true)
         return { scores, bounds in
-            kernel([scores, bounds], template: [("TGS", 1024), ("K", Self.topK)],
+            kernel([scores, bounds], template: [("TGS", 1024), ("K", Self.topK), ("BYTE_PASS", false)],
                 grid: (1024, scores.dim(1), 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[1, scores.dim(1), Self.topK]], outputDTypes: [.int32],
                 cacheConfiguration: true)[0]

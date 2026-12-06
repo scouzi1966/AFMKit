@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B community MLX decode on M3 Ultra
 
-## Measurement
+## Hyper-connection benchmark
 
 The test used a 512 GB M3 Ultra and `mlx-community/Qwen4-35B-A3B-4bit`.
 One process served one request at a time. Each engine received a short
@@ -69,11 +69,47 @@ using the fused injection result and 97.65 with both kernels. Independently
 packing the GDN, attention and shared-expert input projections reduced
 throughput to 94.92 with both kernels, so this change was dropped.
 
-For the remaining gap, profile sparse attention separately above and below
-the 2,048-token budget. At the benchmark length, compression by four leaves
-over 1,100 blocks. The optional fused score path in
-`Qwen4ExpQSAGather.swift` caps visible blocks at 256, so enabling its flag
-cannot select that path here. The effect on throughput still needs measurement.
+## Sparse attention and shared expert follow-up
+
+The control keeps the hyper-connection optimizations above and disables
+only the three changes below. Measurements use the same settings as above,
+with 150, 400 or 800 repetitions in the request generator. No prompt tokens
+were cached. Each rate is the server median of three 256-token completions.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,471.27 | 108.82 |
+| 1,698–1,699 | Optimized | 2,510.71 | 110.93 |
+| 4,448–4,449 | Control | 2,520.91 | 97.70 |
+| 4,448–4,449 | Optimized | 2,525.60 | 102.66 |
+| 4,448–4,449 | Optimized repeat | 2,513.26 | 102.55 |
+| 4,448–4,449 | Optimized with `--vlm` | 2,531.74 | 102.53 |
+| 8,848–8,849 | Control | 2,416.05 | 97.04 |
+| 8,848–8,849 | Optimized | 2,448.52 | 100.40 |
+
+At 4,448–4,449 input tokens, client streaming decode rose from 97.33 to
+102.27 tokens/s. Visible text hashes matched each corresponding control
+at all three lengths, including the additional JSON, Swift, arithmetic and
+translation requests. The image probe identified both objects in order.
+All 55 selected tests passed, including comparisons for partial blocks,
+capacity-strided KV storage, tied scores and the shared expert gate.
+
+- The shared expert gate uses a dedicated single-SIMD affine 4-bit kernel
+  for a 2,048-wide BF16 token with group size 64.
+- Once more than 512 complete four-token blocks exist, the 16-query-head,
+  two-KV-head path can dispatch the 32 softmax chains per head separately.
+  A second kernel merges FP32 partials in the original reduction order.
+- Short singleton selection scans four eight-bit digits, keeping the same
+  score bias and tie order. Beyond 2,048 visible blocks the wide selector
+  remains active. This is separate from the optional fused scoring kernel.
+
+To reproduce this control, prefix the server invocation with
+`AFM_QWEN4_BYTE_RADIX=0 AFM_QWEN4_SPLIT_QSA=0 AFM_QWEN4_SHARED_GATE=0`.
+To reproduce the shorter or longer trials, change the 400 in the prompt
+generator to 150 or 800. Keep the default prefill step for parity.
+In an earlier screen, `--prefill-step-size 4096` increased prefill from
+2,533 to 2,742 tokens/s but changed all three long completions. The
+default and explicit CLI override behavior remain unchanged.
 
 ## Reproduce the AFM requests
 
