@@ -336,6 +336,54 @@ Run them with `swift test --filter Qwen4ExpQSADecodePolicyTests`.
 All paired visible output hashes matched. A separate image request
 identified the blue circle and red square in the correct order.
 
+## Quantized expert decode
+
+The [oMLX routed expert implementation](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/qwen35_moe_routed_decode.py#L110)
+uses two rows per SIMD group for its single-token down projection.
+On this M3 Ultra, AFM also benefited from two down rows. One row
+worked better for the gate and up projections. The new Metal kernels
+unpack four weights at a time while retaining AFM's four FP32
+accumulators, lane order, BF16 activation and eight-way score reduction.
+Only Qwen4's one-token, eight-route, group-64 affine path with 256
+experts and 2,048 by 512 projections requests these routed kernels.
+Prefill and speculative verification retain their existing dispatch.
+
+The shared expert computes its scalar gate, gate and up projections
+and SwiGLU in one launch. A second launch computes its down projection
+and applies the scalar gate. Leaving the final addition separate allows
+the shared branch to run independently of the routed branch.
+
+To reproduce the control, prefix the server command below with
+`AFM_QWEN4_EXPERT_DECODE=0 AFM_QWEN4_SHARED_DECODE=0`. The first
+setting disables the routed change and the second disables the shared
+change. Use 150, 400 or 800 repetitions in the client below. The table
+reports release server medians after one warm-up and three uncached
+requests of 256 generated tokens each. Thinking and MTP were off.
+The vision row uses text with the vision tower loaded.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,630.71 | 142.92 |
+| 1,698–1,699 | Both | 2,636.81 | 150.54 |
+| 4,448–4,449 | Control | 2,698.89 | 129.36 |
+| 4,448–4,449 | Routed only | 2,697.35 | 134.69 |
+| 4,448–4,449 | Shared only | 2,693.78 | 130.96 |
+| 4,448–4,449 | Both | 2,701.09 | 134.45 |
+| 4,448–4,449 | Both, repeat | 2,698.71 | 135.40 |
+| 4,448–4,449 | Both with `--vlm` | 2,699.99 | 135.30 |
+| 8,848–8,849 | Control | 2,595.41 | 128.97 |
+| 8,848–8,849 | Both | 2,596.67 | 134.24 |
+
+Most of the measured improvement came from routed experts. At the middle
+length the two combined runs bracket the routed-only result, so this
+sample cannot establish an additional gain from the shared path there.
+All 65 selected Swift tests passed, including exact comparisons of both
+routed stages against the prior kernels and the shared branch against
+composed MLX operations. Run those checks with
+`swift test --filter Qwen4ExpQSADecodePolicyTests`. All paired visible
+text hashes matched. A separate image probe identified the blue circle
+on the left and the red square on the right.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

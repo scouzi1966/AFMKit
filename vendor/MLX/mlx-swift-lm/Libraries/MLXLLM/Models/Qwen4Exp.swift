@@ -4134,6 +4134,98 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
     }
 }
 
+enum Qwen4SharedDecode {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_DECODE"] != "0"
+        && ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_GATE"] != "0"
+
+    // Follow MLX affine qmv for the scalar gate and qmv_fast for the
+    // matrices. Keep the BF16 four-value sums before FP32 accumulation.
+    private static let header = """
+        template<typename U, uint K, uint W>
+        inline U shared_projection(const device U* x, const device uint* weights,
+            const device U* scales, const device U* biases, uint row, uint lane) {
+            const device ushort* codes = (const device ushort*)weights + row * (K / 4);
+            float total = 0.0f;
+            for (uint k = lane * W; k < K; k += 32 * W) {
+                float sum = 0.0f, dot = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < W; j += 4) {
+                    const uint i = k + j;
+                    const ushort v = codes[i / 4];
+                    const U a = x[i], b = x[i+1], c = x[i+2], d = x[i+3];
+                    sum += a + b + c + d;
+                    dot += float(a) * (v & 15) + (float(b) / 16.0f) * (v & 240)
+                        + (float(c) / 256.0f) * (v & 3840) + (float(d) / 4096.0f) * (v & 61440);
+                }
+                const uint g = row * (K / 64) + k / 64;
+                total += float(scales[g]) * dot + sum * float(biases[g]);
+            }
+            return U(simd_sum(total));
+        }
+        """
+    private static let gateUp = MLXFast.metalKernel(
+        name: "qwen4_shared_gate_up",
+        inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub", "sw", "ss", "sb", "table"],
+        outputNames: ["active"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint group = thread_position_in_grid.x / 32;
+            if (group == 0) {
+                const T z = shared_projection<T,2048,8>(x, sw, ss, sb, 0, lane);
+                if (!lane) active[512] = table[as_type<ushort>(z)];
+            } else {
+                const uint row = group - 1;
+                const T a = shared_projection<T,2048,16>(x, gw, gs, gb, row, lane);
+                const T b = shared_projection<T,2048,16>(x, uw, us, ub, row, lane);
+                if (!lane) {
+                    const T s = a * table[as_type<ushort>(a)];
+                    active[row] = s * b;
+                }
+            }
+        """, header: header)
+    private static let downKernel = MLXFast.metalKernel(
+        name: "qwen4_shared_down",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            const T a = shared_projection<T,512,16>(x, w, scales, biases, row, lane);
+            if (!lane) result[row] = x[512] * a;
+        """, header: header)
+
+    static func call(_ x: MLXArray, routed: MLXArray, gate: Linear, up: Linear,
+                     down: Linear, score: Linear) -> MLXArray? {
+        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+              routed.shape == x.shape, routed.dtype == x.dtype,
+              Device.defaultDevice().deviceType == .gpu,
+              let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
+              let d = down as? QuantizedLinear, let s = score as? QuantizedLinear
+        else { return nil }
+        for (layer, n, k) in [(g, 512, 2048), (u, 512, 2048), (d, 2048, 512), (s, 1, 2048)] {
+            guard type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
+                  layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
+                  layer.weight.dtype == .uint32, layer.weight.shape == [n, k / 8],
+                  layer.scales.dtype == x.dtype, layer.scales.shape == [n, k / 64],
+                  layer.biases?.dtype == x.dtype, layer.biases?.shape == layer.scales.shape
+            else { return nil }
+        }
+        // The last element holds the scalar sigmoid gate. Leave the
+        // routed sum independent until both branches have finished.
+        let a = gateUp([x, g.weight, g.scales, g.biases!, u.weight, u.scales, u.biases!,
+                        s.weight, s.scales, s.biases!, Qwen4ExpHyperConnectionFusion.sigmoidTableBF16],
+            template: [("T", x.dtype)],
+            grid: (513 * 32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[513]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        let b = downKernel([a, d.weight, d.scales, d.biases!],
+            template: [("T", x.dtype)],
+            grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [x.shape], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        return routed + b
+    }
+}
+
 enum Qwen4ExpSharedExpertGate {
     private static let enabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_GATE"] != "0"
@@ -4447,7 +4539,8 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
         }
         let fusedRouted: MLXArray?
         if verificationPolicy == nil {
-            fusedRouted = switchMLP.qwenAffineDecode(x, indices: indices, scores: scores)
+            fusedRouted = switchMLP.qwenAffineDecode(
+                x, indices: indices, scores: scores, communityDecode: true)
                 ?? switchMLP.qwen4Prefill(x, indices: indices, scores: scores)
         } else if verificationPolicy == .batched && Self.group64FusedVerifyExperts {
             fusedRouted = switchMLP.qwenIndependentAffineRows(
@@ -4465,6 +4558,11 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
                     ? switchMLP.sortedVerificationRows(x, indices)
                     : switchMLP(x, indices))
             routed = (routedExperts * scores[.ellipsis, .newAxis]).sum(axis: -2)
+        }
+        if verificationPolicy == nil, let output = Qwen4SharedDecode.call(
+            x, routed: routed, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+            down: sharedExpert.downProj, score: sharedExpertGate) {
+            return output
         }
         let sharedGate = (verificationPolicy == nil
             ? Qwen4ExpSharedExpertGate.call(x, sharedExpertGate) : nil)

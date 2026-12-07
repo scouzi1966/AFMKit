@@ -249,7 +249,7 @@ enum Qwen4ExpHyperConnectionFusion {
 
     // Materialized once on first use. Every UInt16 bit pattern is represented
     // by the corresponding BF16 value before MLX computes the lookup result.
-    nonisolated(unsafe) private static let sigmoidTableBF16: MLXArray = {
+    nonisolated(unsafe) static let sigmoidTableBF16: MLXArray = {
         let values = (0 ..< (1 << 16)).map { index in
             Float(bitPattern: UInt32(index) << 16)
         }

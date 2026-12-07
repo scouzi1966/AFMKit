@@ -6,6 +6,68 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testCommunityExpertVectorsMatchBothDecodeStages() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // Only the eight accessed experts are needed for the two kernel comparisons.
+        func bank(_ n: Int, _ k: Int, _ seed: Float) -> [MLXArray] {
+            let index = MLXArray(0..<(8 * n * k)).asType(.float32)
+            let weight = (sin(index * seed) / Float(32)).asType(.bfloat16).reshaped(8, n, k)
+            let q = MLX.quantized(weight, groupSize: 64, bits: 4)
+            return [q.0, q.1, q.2!]
+        }
+        let gate = bank(512, 2048, 0.0321)
+        let up = bank(512, 2048, 0.0147)
+        let down = bank(2048, 512, 0.0079)
+        let ids = MLXArray([UInt32(5), 7, 1, 4, 0, 6, 3, 2])
+        let scores = MLXArray([Float(0.3), 0.2, 0.15, 0.1, 0.1, 0.05, 0.05, 0.05]).asType(.bfloat16)
+        let index = MLXArray(0..<2048).asType(.float32)
+        for f: Float in [0.0147, 0.0321, 0.073, 0.34, 0.77, 1.97] {
+            let x = cos(index * f).asType(.bfloat16)
+            let inputs = [x] + gate + up + [ids, QwenAffineMoEKernels.sigmoidTableBF16]
+            let reference = QwenAffineMoEKernels.gateUpKernel(
+                inputs, template: [("T", x.dtype), ("INPUT", 2048), ("OUTPUT", 512),
+                                   ("GROUP_SIZE", 64), ("BITS", 4)],
+                grid: (32, 512, 8), threadGroup: (32, 8, 1),
+                outputShapes: [[8, 512]], outputDTypes: [x.dtype])[0]
+            let actual = QwenAffineMoEKernels.communityGateUp(inputs)
+            XCTAssertTrue(arrayEqual(reference, actual).item(Bool.self))
+            let reduction = [reference] + down + [ids, scores]
+            let expected = QwenAffineMoEKernels.downReduceKernel(
+                reduction, template: [("T", x.dtype), ("INPUT", 512), ("OUTPUT", 2048),
+                                      ("GROUP_SIZE", 64), ("BITS", 4), ("TOP_K", 8), ("ROWS", 4)],
+                grid: (512 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype])[0]
+            XCTAssertTrue(arrayEqual(expected, QwenAffineMoEKernels.communityDown(reduction)).item(Bool.self))
+        }
+    }
+
+    func testCommunitySharedExpertMatchesComposedMLX() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        func projection(_ n: Int, _ k: Int, _ seed: Float) -> QuantizedLinear {
+            let indices = MLXArray(0..<(n * k)).asType(.float32)
+            let weight = (sin(indices * seed) / Float(32)).asType(.bfloat16)
+            return QuantizedLinear(weight: weight.reshaped(n, k), bias: nil, groupSize: 64, bits: 4)
+        }
+        let gate = projection(512, 2048, 0.0123)
+        let up = projection(512, 2048, 0.0311)
+        let down = projection(2048, 512, 0.0017)
+        let score = projection(1, 2048, 0.0153)
+        let index = MLXArray(0..<2048).asType(.float32)
+        for f: Float in [0.0123, 0.02, 0.077, 0.17, 0.31, 0.63, 1.13] {
+            let x = cos(index * f).asType(.bfloat16).reshaped(1, 1, 2048)
+            let shared = sigmoid(score(x)) * down(silu(gate(x)) * up(x))
+            for routed in [MLXArray.zeros(x.shape, dtype: .bfloat16), x] {
+                let result = try XCTUnwrap(Qwen4SharedDecode.call(
+                    x, routed: routed, gate: gate, up: up, down: down, score: score))
+                XCTAssertEqual(result.shape, x.shape)
+                XCTAssertTrue(arrayEqual(result, routed + shared).item(Bool.self))
+            }
+        }
+        let batch = MLXArray.zeros([1, 2, 2048], dtype: .bfloat16)
+        XCTAssertNil(Qwen4SharedDecode.call(
+            batch, routed: batch, gate: gate, up: up, down: down, score: score))
+    }
+
     func testCommunityRouterProjectionMatchesLinear() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let index = MLXArray(0..<(256 * 2048)).asType(.float32)
