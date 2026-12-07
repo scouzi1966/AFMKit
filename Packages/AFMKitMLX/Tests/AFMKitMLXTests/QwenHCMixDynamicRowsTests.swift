@@ -103,3 +103,28 @@ final class QwenHCMixDynamicRowsTests: XCTestCase {
         }
     }
 }
+
+extension QwenHCMixDynamicRowsTests {
+    func testCommunityCompiledNormalizationMatchesTracedMean() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let index = MLXArray(0..<8192).asType(.float32)
+        let weight = (cos(index * 0.17) * 0.8).asType(.bfloat16)
+        let reference = compile(shapeless: false) { (input: MLXArray) -> MLXArray in
+            let x = input.reshaped(1, 1, 4, 2048).asType(.float32)
+            let normalized = x * rsqrt(mean(x * x, axis: -1, keepDims: true) + Float(1e-6))
+            let gamma = (weight + 1).asType(.float32).reshaped(4, 2048)
+            return (normalized * gamma).reshaped(input.shape).asType(input.dtype)
+        }
+        for i in 1...32 {
+            let x = (sin(index * (0.013 * Float(i))) * 3).asType(.bfloat16).reshaped(1, 1, 8192)
+            func fused(_ epsilon: Float) -> MLXArray? {
+                Qwen4ExpHyperConnectionFusion.normalizeCompiledDecode(
+                    input: x, normWeight: weight, epsilon: epsilon)
+            }
+            XCTAssertNil(fused(1e-6))
+            XCTAssertNil(CompiledDecodeTrace.withActive { fused(1e-5) })
+            let actual = try XCTUnwrap(CompiledDecodeTrace.withActive { fused(1e-6) })
+            XCTAssertTrue(arrayEqual(actual, reference(x)).item(Bool.self), "Input \(i)")
+        }
+    }
+}

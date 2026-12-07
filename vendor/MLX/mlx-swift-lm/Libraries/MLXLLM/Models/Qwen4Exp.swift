@@ -591,7 +591,8 @@ final class Qwen4ExpGatedResidual: Module {
         residual: MLXArray,
         weights: MLXArray,
         verificationPolicy: MTPVerificationPolicy? = nil,
-        matchFusedInjection: Bool = false
+        matchFusedInjection: Bool = false,
+        compiledDecode: Bool = false
     ) -> (MLXArray, MLXArray, MLXArray) {
         if verificationPolicy == nil || qwen4ExpCanFuseVerificationHC(
             residual, policy: verificationPolicy, enabled: Self.fusedVerificationEnabled,
@@ -626,9 +627,14 @@ final class Qwen4ExpGatedResidual: Module {
             return mixNormalized(
                 prefill.normalized, residual: prefill.stream, verificationPolicy: nil)
         }
-        return mix(
-            inject(output, residual: residual, weights: weights, verificationPolicy: verificationPolicy),
-            verificationPolicy: verificationPolicy)
+        let stream = inject(
+            output, residual: residual, weights: weights, verificationPolicy: verificationPolicy)
+        if compiledDecode, verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
+           let normalized = Qwen4ExpHyperConnectionFusion.normalizeCompiledDecode(
+               input: stream, normWeight: hcNorm.weight, epsilon: hcNorm.eps) {
+            return mixNormalized(normalized, residual: stream, verificationPolicy: nil)
+        }
+        return mix(stream, verificationPolicy: verificationPolicy)
     }
 
     /// Co-schedule only the fused, row-independent HC path. Unsupported
@@ -3566,40 +3572,51 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                 let projectedB = qwen4ExpVerificationLinear(
                     self.inProjB, x, verificationPolicy: nil,
                     role: .gatedDelta)
-                let prework = Qwen4ExpGatedDeltaPrework.call(
-                    projected: projected,
-                    prior: prior,
-                    convolutionWeight: self.conv1d.weight,
-                    projectedA: projectedA,
-                    projectedB: projectedB,
-                    aLog: self.aLog,
-                    dtBias: self.dtBias,
-                    keyHeads: self.keyHeads,
-                    valueHeads: self.valueHeads,
-                    keyHeadDimension: self.keyHeadDim,
-                    valueHeadDimension: self.valueHeadDim,
-                    convolutionKernel: self.convKernel)
-                precondition(
-                    prework != nil,
-                    "compiled Qwen GDN decode requires the fused one-token prework")
-                let prepared = prework!
-                let delta = gatedDeltaKernel(
-                    q: prepared.queries,
-                    k: prepared.keys,
-                    v: prepared.values,
-                    g: prepared.gate,
-                    beta: prepared.beta,
-                    state: recurrentState)
+                let step: (output: MLXArray, convolution: MLXArray, state: MLXArray)
+                if self.keyHeads == 16, self.valueHeads == 32,
+                   self.keyHeadDim == 128, self.valueHeadDim == 128, self.convKernel == 4,
+                   let fused = Qwen4ExpGatedDeltaPrework.decodeStep(
+                       projected: projected, prior: prior, convolutionWeight: self.conv1d.weight,
+                       projectedA: projectedA, projectedB: projectedB, aLog: self.aLog,
+                       dtBias: self.dtBias, state: recurrentState) {
+                    step = fused
+                } else {
+                    let prework = Qwen4ExpGatedDeltaPrework.call(
+                        projected: projected,
+                        prior: prior,
+                        convolutionWeight: self.conv1d.weight,
+                        projectedA: projectedA,
+                        projectedB: projectedB,
+                        aLog: self.aLog,
+                        dtBias: self.dtBias,
+                        keyHeads: self.keyHeads,
+                        valueHeads: self.valueHeads,
+                        keyHeadDimension: self.keyHeadDim,
+                        valueHeadDimension: self.valueHeadDim,
+                        convolutionKernel: self.convKernel)
+                    precondition(
+                        prework != nil,
+                        "compiled Qwen GDN decode requires the fused one-token prework")
+                    let prepared = prework!
+                    let delta = gatedDeltaKernel(
+                        q: prepared.queries,
+                        k: prepared.keys,
+                        v: prepared.values,
+                        g: prepared.gate,
+                        beta: prepared.beta,
+                        state: recurrentState)
+                    step = (delta.0, prepared.convolutionState, delta.1)
+                }
                 let z = qwen4ExpVerificationLinear(
                     self.inProjZ, x, verificationPolicy: nil,
                     role: .gatedDelta)
                     .reshaped(b, l, self.valueHeads, self.valueHeadDim)
                 let output = qwen4ExpVerificationLinear(
                     self.outProj,
-                    self.norm(delta.0, gate: z).reshaped(b, l, self.valueDim),
+                    self.norm(step.output, gate: z).reshaped(b, l, self.valueDim),
                     verificationPolicy: nil,
                     role: .gatedDelta)
-                return [output, prepared.convolutionState, delta.1]
+                return [output, step.convolution, step.state]
             }
         }
         return compile(shapeless: false, body)
@@ -5391,7 +5408,7 @@ final class Qwen4ExpDecoderLayer: Module {
                     output: arguments[0],
                     residual: arguments[1],
                     weights: arguments[2],
-                    verificationPolicy: nil)
+                    verificationPolicy: nil, compiledDecode: true)
                 return [
                     self.mlp(mlpRead.0, verificationPolicy: nil),
                     mlpRead.1,

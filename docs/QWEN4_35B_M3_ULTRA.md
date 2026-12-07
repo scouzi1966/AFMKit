@@ -177,6 +177,57 @@ A separate experiment co-scheduled the shared expert with the eight
 routed experts. The best variant reached 103.66 tokens/s against 103.00
 with the previous projection kernel. This experiment was dropped.
 
+## Compiled normalization and linear attention
+
+The largest gain in this round came from matching the exact constants in
+MLX's generated Metal. For 2,048-wide groups, the vendored MLX compiler
+prints the reciprocal as `0.0004882812` in the traced graph. The eager path
+uses `0.00048828125`. Using the eager reciprocal or contracting the multiply
+and epsilon addition changed all four sampled completions in the compiled
+path. The new kernel uses the printed value only for the compiled BF16
+single-token MLP read with four streams and epsilon 1e-6. Recheck the
+compiled normalization regression test when updating MLX.
+
+The second change combines convolution, activation, Q/K normalization,
+gates and the recurrent update on the 16-key-head, 32-value-head decode
+path. The [mlx-serve recurrence](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/kernels/gdn/decode_k1.metal)
+inspired the scheduling. AFM keeps its BF16 L2 normalization and FP32
+state update. Each 16-row group prepares its own inputs, and one group
+per channel writes the rolling convolution history.
+
+The [mlx-serve sparse attention kernel](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/kernels/attention/qsa_decode_parts.metal)
+loads blocks of K/V ahead of the softmax update. The
+[oMLX up projection](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py#L213)
+partitions the four streams across threads. Neither strategy produced
+a consistent gain in the AFM experiments. Direct sigmoid evaluation
+and a paired A/B projection were also dropped.
+
+Use `AFM_QWEN4_COMPILED_HC_NORM=0 AFM_QWEN4_FUSED_RECURRENCE=0` before
+the server command for the prior control. Each switch disables just the
+named optimization. Rates are server medians for three uncached prompts
+after warm-up with MTP and thinking disabled.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,567.16 | 129.85 |
+| 1,698–1,699 | Both | 2,560.35 | 141.50 |
+| 4,448–4,449 | Control | 2,602.27 | 118.55 |
+| 4,448–4,449 | Recurrence only | 2,604.15 | 120.15 |
+| 4,448–4,449 | Normalization only | 2,602.62 | 125.68 |
+| 4,448–4,449 | Both | 2,609.21 | 127.48 |
+| 4,448–4,449 | Both, repeat | 2,605.15 | 126.28 |
+| 4,448–4,449 | Both with `--vlm` | 2,605.71 | 127.57 |
+| 8,848–8,849 | Control | 2,513.32 | 115.84 |
+| 8,848–8,849 | Both | 2,514.06 | 124.41 |
+
+Client streaming decode rose from 118.09 to 127.00 tokens/s at the
+middle length. All 58 selected tests passed, including comparison to
+the traced mean over 32 inputs and exact output, convolution history
+and recurrent state comparisons across four successive steps. All
+paired text hashes matched in the sample. Vision timing used text with
+the tower loaded. A separate image request identified both shapes in
+the correct order. These tests do not establish MTP performance.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

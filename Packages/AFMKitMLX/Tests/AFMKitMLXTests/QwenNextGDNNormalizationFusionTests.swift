@@ -136,3 +136,40 @@ final class QwenNextGDNNormalizationFusionTests: XCTestCase {
         }
     }
 }
+
+extension QwenNextGDNNormalizationFusionTests {
+    func testCommunityDecodeStepPreservesOutputAndBothCaches() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        func data(_ dims: [Int], _ seed: Int) -> MLXArray {
+            values(dims, seed: seed, scale: 0.75, dtype: .bfloat16)
+        }
+        let weight = data([8192, 4, 1], 7)
+        let aLog = data([32], 3), bias = data([32], 4)
+        var prior = data([1, 3, 8192], 11)
+        var state = values([1, 32, 128, 128], seed: 23, scale: 0.1, dtype: .float32)
+        for i in 0..<4 {
+            let qkv = data([1, 1, 8192], 5 * i)
+            let a = data([1, 1, 32], 17 + i), b = data([1, 1, 32], 29 - i)
+            let prepared = try XCTUnwrap(Qwen4ExpGatedDeltaPrework.call(
+                projected: qkv, prior: prior, convolutionWeight: weight,
+                projectedA: a, projectedB: b, aLog: aLog, dtBias: bias,
+                keyHeads: 16, valueHeads: 32, keyHeadDimension: 128,
+                valueHeadDimension: 128, convolutionKernel: 4))
+            let expected = gatedDeltaKernel(
+                q: prepared.queries, k: prepared.keys, v: prepared.values,
+                g: prepared.gate, beta: prepared.beta, state: state)
+            let actual = try XCTUnwrap(Qwen4ExpGatedDeltaPrework.decodeStep(
+                projected: qkv, prior: prior, convolutionWeight: weight,
+                projectedA: a, projectedB: b, aLog: aLog, dtBias: bias, state: state))
+            assertExact(actual.output, expected.0, "Output at step \(i)")
+            assertExact(actual.convolution, prepared.convolutionState, "History at step \(i)")
+            assertExact(actual.state, expected.1, "State at step \(i)")
+            XCTAssertNil(Qwen4ExpGatedDeltaPrework.decodeStep(
+                projected: qkv, prior: prior, convolutionWeight: weight,
+                projectedA: a, projectedB: b, aLog: aLog, dtBias: bias,
+                state: state.asType(.bfloat16)))
+            prior = actual.convolution
+            state = actual.state
+        }
+    }
+}

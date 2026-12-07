@@ -258,6 +258,24 @@ enum Qwen4ExpHyperConnectionFusion {
         return table
     }()
 
+    private static let compiledNormEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_COMPILED_HC_NORM"] != "0"
+
+    /// Only the compiled single-token MLP read uses MLX's printed reciprocal.
+    /// The ordinary eager and verification paths keep their own rounding.
+    static func normalizeCompiledDecode(
+        input: MLXArray, normWeight: MLXArray, epsilon: Float
+    ) -> MLXArray? {
+        guard compiledNormEnabled, prefillNormalizationEnabled, CompiledDecodeTrace.isActive,
+              Device.defaultDevice().deviceType == .gpu,
+              input.shape == [1, 1, 8192], input.dtype == .bfloat16,
+              normWeight.shape == [8192], normWeight.dtype == input.dtype,
+              epsilon == 1e-6 else { return nil }
+        return normalizeQuantizedRows(
+            input: input, normWeight: normWeight, hcCount: 4, hiddenSize: 2048,
+            epsilon: epsilon, compiledMean: true).normalized
+    }
+
     static func normalizeGroupedPrefill(
         input: MLXArray,
         normWeight: MLXArray,
@@ -1055,8 +1073,12 @@ enum Qwen4ExpHyperConnectionFusion {
             const float reduced = simd_sum(group_total);
             if (tid == 0) partials[0] = reduced;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Native mean is sum * FP32(1 / HIDDEN), followed by add(epsilon).
-            const float average = partials[0] * (1.0f / float(HIDDEN));
+            // MLX backend/common/compiled.h prints float constants with
+            // digits10 + 1 significant digits. Its traced 1/2048 literal is
+            // 0.0004882812. Eager mean uses the exact reciprocal instead.
+            // Keep the multiply separate from the epsilon add (no FMA).
+            const float reciprocal = COMPILED_MEAN ? 0.0004882812f : 1.0f / float(HIDDEN);
+            const float average = partials[0] * reciprocal;
             const float inverse_rms = precise::rsqrt(average + epsilon);
             for (int block = 0; block < blocks; ++block) {
                 for (int component = 0; component < 4; ++component) {
@@ -1076,7 +1098,8 @@ enum Qwen4ExpHyperConnectionFusion {
     static func normalizeQuantizedRows(
         input: MLXArray, normWeight: MLXArray, hcCount: Int, hiddenSize: Int,
         epsilon: Float, pendingOutput: MLXArray? = nil,
-        pendingWeights: MLXArray? = nil, matchFusedInjection: Bool = false
+        pendingWeights: MLXArray? = nil, matchFusedInjection: Bool = false,
+        compiledMean: Bool = false
     ) -> (normalized: MLXArray, stream: MLXArray) {
         let rows = input.size / (hcCount * hiddenSize)
         let hasPending = pendingOutput != nil && pendingWeights != nil
@@ -1087,7 +1110,7 @@ enum Qwen4ExpHyperConnectionFusion {
             template: [
                 ("T", input.dtype), ("HC", hcCount), ("HIDDEN", hiddenSize),
                 ("THREADS", threads), ("HAS_PENDING", hasPending),
-                ("MATCH_FUSED_INJECTION", matchFusedInjection),
+                ("MATCH_FUSED_INJECTION", matchFusedInjection), ("COMPILED_MEAN", compiledMean),
             ],
             grid: (threads * hcCount, rows, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[rows, hcCount * hiddenSize], [rows, hcCount * hiddenSize]],
