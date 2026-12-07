@@ -1,5 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <cstdlib>
+
 #include "mlx/backend/common/quantized.h"
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/common/compiled.h"
@@ -1652,6 +1654,17 @@ void gather_qmm_rhs(
   int bm = 16, bn = 32, bk = 32;
   int wm = 1, wn = 2;
 
+  // AFMKit builds the JIT backend. Restrict this schedule to sorted
+  // community-sized expert matrices with complete input and output tiles.
+  static const bool enable_expert_tiles = [] {
+    const char* setting = std::getenv("AFM_QWEN4_EXPERT_TILES");
+    return !setting || std::string(setting) != "0";
+  }();
+  const bool expert_tiles = enable_expert_tiles && M >= 1024 &&
+      M % 16 == 0 && transpose && bits == 4 && group_size == 64 &&
+      mode == "affine" && x.dtype() == bfloat16 && w.ndim() == 3 &&
+      w.shape(0) == 256 &&
+      ((K == 2048 && N == 512) || (K == 512 && N == 2048));
   const bool align_M = (M % bm) == 0;
   const bool align_N = (N % bn) == 0;
   const bool align_K = (K % bk) == 0;
@@ -1678,6 +1691,10 @@ void gather_qmm_rhs(
       wm,
       "_wn_",
       wn);
+
+  if (expert_tiles) {
+    kname += "_expert_tiles";
+  }
 
   metal::MTLFCList func_consts = {
       {&align_M, MTL::DataType::DataTypeBool, 200},

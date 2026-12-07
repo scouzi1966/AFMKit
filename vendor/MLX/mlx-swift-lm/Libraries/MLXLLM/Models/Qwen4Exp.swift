@@ -4339,6 +4339,7 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
         let fusedRouted: MLXArray?
         if verificationPolicy == nil {
             fusedRouted = switchMLP.qwenAffineDecode(x, indices: indices, scores: scores)
+                ?? switchMLP.qwen4Prefill(x, indices: indices, scores: scores)
         } else if verificationPolicy == .batched && Self.group64FusedVerifyExperts {
             fusedRouted = switchMLP.qwenIndependentAffineRows(
                 x, indices: indices, scores: scores, allowGroup64: true)

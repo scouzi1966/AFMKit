@@ -1,3 +1,4 @@
+@testable import MLXLMCommon
 @testable import MLXLLM
 import MLX
 import MLXNN
@@ -5,6 +6,62 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testSortedExpertTilesPreserveRowsAcrossExpertBoundaries() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // Each expert has a distinct constant weight. Vary the input by row
+        // so a shifted store within a single expert cannot pass unnoticed.
+        for (k, n) in [(512, 2048), (2048, 512)] {
+            let weights = MLXArray.zeros([256, n, k / 8], dtype: .uint32)
+            let scales = MLXArray.ones([256, n, k / 64], dtype: .bfloat16)
+            let values = MLXArray((1...256).map { Float($0) }).asType(.bfloat16)
+            let biases = values.reshaped(256, 1, 1) * scales
+            for count in [1024, 1032] {
+                var ids = [UInt32](repeating: 0, count: 513)
+                for id in 1...27 {
+                    ids += [UInt32](repeating: UInt32(id), count: id)
+                }
+                ids += [UInt32](repeating: 254, count: count - ids.count - 1)
+                ids.append(255)
+                let experts = MLXArray(ids)
+                let rows = MLXArray((0..<count).map { Float(1 << ($0 % 5)) })
+                    .asType(.bfloat16).reshaped(count, 1, 1)
+                let input = rows * MLXArray.ones([1, 1, k], dtype: .bfloat16)
+                let result = gatherQuantizedMM(
+                    input, weights, scales: scales, biases: biases, rhsIndices: experts,
+                    groupSize: 64, bits: 4, sortedIndices: true)
+                let expected = values[experts].reshaped(count, 1, 1) * rows * Float(k)
+                XCTAssertEqual(result.shape, [count, 1, n])
+                XCTAssertTrue((result .== expected).all().item(Bool.self))
+            }
+        }
+    }
+
+    func testPackedPrefillMatchesGatherAndWeightedUnsort() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // The last threadgroup is partial and different tokens share experts.
+        let rows = 37
+        let ids = (0..<(rows * 8)).map { UInt32(($0 * 7) % 31) }
+        let indices = MLXArray(ids).reshaped(1, rows, 8)
+        let input = MLXArray((0..<(rows * 2048)).map { Float($0 % 251) })
+            .asType(.bfloat16).reshaped(1, rows, 2048)
+        let (packed, experts, inverse) = Qwen4PrefillReduction.pack(input, indices: indices)
+        let reference = gatherSort(x: input.reshaped(rows, 1, 2048), indices: indices)
+        for (actual, expected) in [(packed, reference.0), (experts, reference.1), (inverse, reference.2)] {
+            XCTAssertEqual(actual.shape, expected.shape)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+        }
+
+        let scores = MLXArray(ids.map { Float($0 + 1) / 133 }).asType(.bfloat16)
+            .reshaped(1, rows, 8)
+        let down = (packed - 124) * (experts.asType(.bfloat16).reshaped(-1, 1, 1) + 1)
+        let actual = Qwen4PrefillReduction.combine(down, inverse: inverse, scores: scores)
+        let restored = scatterUnsort(x: down, invOrder: reference.2, shape: indices.shape)
+        let expected = (restored.squeezed(axis: -2) * scores[.ellipsis, .newAxis]).sum(axis: -2)
+        XCTAssertEqual(actual.shape, expected.shape)
+        XCTAssertEqual(actual.dtype, expected.dtype)
+        XCTAssertTrue((actual .== expected).all().item(Bool.self))
+    }
+
     func testPrefillSubmissionsStaySeparateFromDecodeAndVerification() {
         for width in [128, 352, 1024] {
             XCTAssertEqual(qwen4ExpPrefillDispatchStride(

@@ -1621,3 +1621,97 @@ public class QuantizedSwitchLinear: SwitchLinear, Quantized {
         return result
     }
 }
+
+// Qwen4 prefill. The inverse gather and BF16 weighted sum follow the
+// mlx-serve verify_expert_reduce.metal schedule (MIT, David Dalcu).
+enum Qwen4PrefillReduction {
+    static let enabled = ProcessInfo.processInfo.environment["AFM_QWEN4_PREFILL_REDUCE"] != "0"
+
+    // argSort supplies a permutation even with repeated expert IDs. Each
+    // lane writes a unique inverse slot, so no atomics or second sort.
+    private static let scatter = MLXFast.metalKernel(
+        name: "qwen4_route_permutation", inputNames: ["order", "ids"],
+        outputNames: ["inverse", "expert"],
+        source: """
+            const uint pos = thread_position_in_grid.x;
+            const uint src = order[pos];
+            inverse[src] = pos;
+            expert[pos] = ids[src];
+        """)
+    // Each 2048-element BF16 row consists of 256 vector loads.
+    private static let gather = MLXFast.metalKernel(
+        name: "qwen4_route_input", inputNames: ["order", "x"], outputNames: ["packed_x"],
+        source: """
+            const uint pos = thread_position_in_grid.x;
+            const uint src = order[pos / 256] / 8;
+            ((device uint4*)packed_x)[pos] = ((const device uint4*)x)[src * 256 + pos % 256];
+        """)
+    private static let reduce = MLXFast.metalKernel(
+        name: "qwen4_prefill_reduce", inputNames: ["down", "inverse", "scores"],
+        outputNames: ["result"],
+        source: """
+            const uint p = thread_position_in_grid.x * WIDTH;
+            const uint base = (p / 2048) * 8;
+            const uint col = p % 2048;
+            T acc[WIDTH];
+            #pragma unroll
+            for (uint j = 0; j < WIDTH; ++j) acc[j] = T(0);
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const uint offset = inverse[base + i] * 2048 + col;
+                const T scale = scores[base + i];
+                #pragma unroll
+                for (uint j = 0; j < WIDTH; ++j) {
+                    const T product = down[offset + j] * scale;
+                    acc[j] = product + acc[j];
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < WIDTH; ++j) result[p + j] = acc[j];
+        """)
+
+    static func pack(_ input: MLXArray, indices: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        let count = indices.size
+        let ids = indices.flattened()
+        let order = argSort(ids)
+        let permutation = scatter(
+            [order, ids], grid: (count, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[count], [count]],
+            outputDTypes: [.uint32, ids.dtype], cacheConfiguration: true)
+        let x = gather(
+            [order, input], grid: (count * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[count, 1, 2048]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+        return (x, permutation[1], permutation[0])
+    }
+
+    static func combine(_ down: MLXArray, inverse: MLXArray, scores: MLXArray) -> MLXArray {
+        let rows = scores.dim(1)
+        return reduce(
+            [down, inverse, scores], template: [("T", DType.bfloat16), ("WIDTH", 4)],
+            grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[1, rows, 2048]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+}
+
+extension SwitchGLU {
+    package func qwen4Prefill(_ input: MLXArray, indices: MLXArray, scores: MLXArray) -> MLXArray? {
+        guard input.ndim == 3, (32...8192).contains(input.dim(1)), input.dim(0) == 1,
+              input.dim(2) == 2048, indices.shape == [1, input.dim(1), 8],
+              scores.shape == indices.shape, scores.dtype == .bfloat16, input.dtype == .bfloat16,
+              indices.dtype == .uint32, hiddenDims == 512, numExperts == 256,
+              isSiluActivation, glue == nil, scoredGlue == nil, Qwen4PrefillReduction.enabled,
+              Device.defaultDevice().deviceType == .gpu,
+              [gateProj, upProj, downProj].allSatisfy({ layer in
+                  guard let q = layer as? QuantizedSwitchLinear else { return false }
+                  return q.bits == 4 && q.groupSize == 64 && q.mode == .affine
+                      && q.scales.dtype == .bfloat16 && q.biases?.dtype == .bfloat16 && q.bias == nil
+              })
+        else { return nil }
+
+        let (x, expert, inverse) = Qwen4PrefillReduction.pack(input, indices: indices)
+        let up = upProj(x, expert, sortedIndices: true)
+        let gate = gateProj(x, expert, sortedIndices: true)
+        let down = downProj(compiledSwiGLU(gate, up), expert, sortedIndices: true)
+        return Qwen4PrefillReduction.combine(down, inverse: inverse, scores: scores)
+    }
+}

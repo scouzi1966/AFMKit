@@ -228,6 +228,62 @@ paired text hashes matched in the sample. Vision timing used text with
 the tower loaded. A separate image request identified both shapes in
 the correct order. These tests do not establish MTP performance.
 
+## Packed expert routing and expert-aligned prefill
+
+For the BF16 top-eight path, one sort now provides both the expert IDs
+and the inverse permutation. A vector gather copies the selected token
+rows. After the down projection, a kernel reads those rows in the original
+route order, multiplies by the scores and sums in BF16. This avoids two
+32 MiB intermediate arrays per layer for a 1,024-token chunk. That figure
+describes tensor sizes, not measured peak memory savings. The reduction
+follows the scheduling idea in [mlx-serve's expert kernel](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/kernels/moe/verify_expert_reduce.metal).
+AFM handles four columns per thread. The Swift dispatch requires batch
+one, 32–8,192 rows and the matching community projections. Verification
+and single-token decode skip this dispatch.
+
+The vendored MLX Metal backend normally computes a full matrix tile for
+each expert touching that tile. AFM starts a new sequence of 16-row
+windows at each expert boundary. Each threadgroup owns window starts in
+its original row interval. The last load stays within the input and only
+the owned rows are written. This uses sorted IDs without padding or
+changing the reduction over the input channels. The JIT specialization
+applies to any matching sorted 256-expert affine 4-bit group-64 BF16
+projection between 2,048 and 512 channels, in either direction, with
+at least 1,024 routed rows divisible by 16. The NAX path is unchanged.
+
+In a same-run screen at 4,448–4,449 tokens the control reached 2,607.98
+prefill tokens/s, packed routing alone reached 2,643.58, and the combined
+path reached 2,706.29. Increasing the tile height to 32 rows dropped
+throughput to 2,300.79. Only the 16-row schedule was retained.
+
+To reproduce the earlier control, prefix the server command below with
+`AFM_QWEN4_PREFILL_REDUCE=0 AFM_QWEN4_EXPERT_TILES=0`. Either variable
+can be used independently. For the shorter and longer workloads change
+the repetition count in the client from 400 to 150 and 800 respectively.
+
+The final release build produced these server medians on the M3 Ultra
+after one warm-up and three uncached requests per configuration. Each
+request generated 256 tokens at temperature zero with thinking and MTP
+off. The vision row uses text with the vision tower loaded.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,551.54 | 141.82 |
+| 1,698–1,699 | Optimized | 2,639.95 | 142.18 |
+| 4,448–4,449 | Control | 2,604.75 | 127.46 |
+| 4,448–4,449 | Optimized | 2,704.81 | 127.27 |
+| 4,448–4,449 | Optimized, repeat | 2,705.60 | 127.30 |
+| 4,448–4,449 | Optimized with `--vlm` | 2,709.97 | 127.80 |
+| 8,848–8,849 | Control | 2,514.98 | 124.45 |
+| 8,848–8,849 | Optimized | 2,608.06 | 124.19 |
+
+All paired visible text hashes matched, including the repeat and the
+vision-enabled requests. The separate image probe returned a blue circle
+on the left and a red square on the right. The new Swift tests compare
+the packed rows, inverse permutation and weighted result to MLX, and
+check expert boundaries in both projection directions. Run them with
+`swift test --filter Qwen4ExpQSADecodePolicyTests`.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.
