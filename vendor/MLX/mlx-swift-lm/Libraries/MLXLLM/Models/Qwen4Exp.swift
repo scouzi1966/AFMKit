@@ -2700,6 +2700,10 @@ final class Qwen4ExpQSAIndexer: Module {
             queries: queries,
             blockKeys: blockKeys,
             previousOffset: previousOffset)
+        if useDecodeByteDigits, blockTopK == 512, scores.dim(1) == visibleBlocks,
+           let ids = Qwen4CompactSelection.call(scores) {
+            return ids
+        }
         let blockIDs = MLX.arange(visibleBlocks, dtype: .int32)
         let biasedScores = scores
             - blockIDs.asType(.float32) * Self.tieBreakScale
@@ -4175,6 +4179,109 @@ enum Qwen4ExpSharedExpertGate {
     }
 }
 
+// The oMLX qwen35_moe_router schedule spreads rows across the GPU.
+// Keep MLX gemv's lane traversal and shuffle tree for each expert.
+enum Qwen4RouterProjection {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_ROUTER_PROJECTION"] != "0"
+
+    private static let projection = MLXFast.metalKernel(
+        name: "qwen4_router_gemv", inputNames: ["input", "matrix"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            float acc = 0.0f;
+            for (uint column = 4 * lane; column < 2048; column += 128) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    acc += float(input[column + j]) * float(matrix[2048 * row + column + j]);
+            }
+            #pragma unroll
+            for (ushort k = 16; k > 0; k >>= 1) acc += simd_shuffle_down(acc, k);
+            if (lane == 0) result[row] = T(acc);
+        """)
+    static func call(_ x: MLXArray, _ gate: Linear) -> MLXArray? {
+        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+              type(of: gate) == Linear.self, gate.bias == nil,
+              gate.weight.dtype == .bfloat16, gate.weight.shape == [256, 2048],
+              Device.defaultDevice().deviceType == .gpu else { return nil }
+        return projection([x, gate.weight], template: [("T", x.dtype)],
+            grid: (256 * 32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 1, 256]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+    }
+}
+
+enum Qwen4RegisterRouter {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_REGISTER_ROUTER"] != "0"
+        && ProcessInfo.processInfo.environment["AFM_QWEN_FUSED_MOE_ROUTER"] != "0"
+
+    private static let registerRouter = MLXFast.metalKernel(
+        name: "qwen4_register_router", inputNames: ["logits"], outputNames: ["indices", "scores"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            float values[8];
+            uint keys[8];
+            float best = -INFINITY;
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+                const uint index = (j / 4) * 128 + lane * 4 + j % 4;
+                const float v = float(logits[index]);
+                values[j] = v;
+                best = max(best, v);
+                // Encode the BF16 ordinal and reverse expert index as
+                // a single key. The smallest index wins equal logits.
+                const uint raw = as_type<uint>(v) >> 16;
+                const uint ord = v == 0.0f ? 32768u : ((raw & 32768u) ? 65535u - raw : raw | 32768u);
+                keys[j] = v > -INFINITY ? (ord << 8) | (255u - index) : 0u;
+            }
+            const float peak = simd_max(best);
+            // Match the two 128-value reductions of the precise softmax.
+            float subtotal = 0.0f;
+            #pragma unroll
+            for (uint g = 0; g < 2; ++g) {
+                float acc = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) acc += fast::exp(values[4 * g + j] - peak);
+                const float group_sum = simd_sum(acc);
+                if (lane == g) subtotal = group_sum;
+            }
+            const float norm = 1.0f / simd_sum(subtotal);
+            uint index = 0u;
+            #pragma unroll
+            for (uint rank = 0; rank < 8; ++rank) {
+                uint candidate = keys[0];
+                #pragma unroll
+                for (uint j = 1; j < 8; ++j) candidate = max(candidate, keys[j]);
+                const uint winner = simd_max(candidate);
+                if (lane == rank) index = 255u - (winner & 255u);
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    if (keys[j] == winner) keys[j] = 0u;
+                }
+            }
+            float w = float(T(fast::exp(float(logits[index]) - peak) * norm));
+            float total = 0.0f;
+            #pragma unroll
+            for (ushort i = 0; i < 8; ++i) total = float(T(simd_shuffle(w,i) + total));
+            if (lane < 8) {
+                indices[lane] = index;
+                scores[lane] = T(w / float(T(total)));
+            }
+        """)
+
+    static func call(logits: MLXArray, topK: Int) -> (indices: MLXArray, scores: MLXArray)? {
+        guard enabled, topK == 8, logits.shape == [1, 1, 256],
+              logits.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let out = registerRouter([logits], template: [("T", logits.dtype)],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 1, 8], [1, 1, 8]], outputDTypes: [.uint32, logits.dtype],
+            cacheConfiguration: true)
+        return (out[0], out[1])
+    }
+}
+
 private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
     private static let fusedSharedExpert =
         ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_FUSED_SHARED_EXPERT"] == "1"
@@ -4310,11 +4417,13 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
         _ x: MLXArray,
         verificationPolicy: MTPVerificationPolicy?
     ) -> MLXArray {
-        let logits = qwen4ExpVerificationLinear(
+        let projectedGate = verificationPolicy == nil ? Qwen4RouterProjection.call(x, gate) : nil
+        let logits = projectedGate ?? qwen4ExpVerificationLinear(
             gate, x, verificationPolicy: verificationPolicy, role: .expert)
         let fusedRouting: (indices: MLXArray, scores: MLXArray)?
         if normalize && verificationPolicy == nil {
-            fusedRouting = qwenFusedSoftmaxTopK(logits: logits, topK: topK)
+            fusedRouting = Qwen4RegisterRouter.call(logits: logits, topK: topK)
+                ?? qwenFusedSoftmaxTopK(logits: logits, topK: topK)
         } else if normalize && verificationPolicy == .batched && Self.fusedVerifyRouter {
             fusedRouting = qwenFusedVerifySoftmaxTopK(logits: logits, topK: topK)
         } else {

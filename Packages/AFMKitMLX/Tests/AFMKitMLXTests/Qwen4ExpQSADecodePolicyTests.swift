@@ -6,6 +6,58 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testCommunityRouterProjectionMatchesLinear() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let index = MLXArray(0..<(256 * 2048)).asType(.float32)
+        let weight = (sin(index * 0.0031) / Float(32)).asType(.bfloat16).reshaped(256, 2048)
+        let gate = Linear(weight: weight)
+        for frequency: Float in [0.01, 0.13, 0.29, 0.79, 1.03, 1.79] {
+            let x = cos(index[..<2048] * frequency).asType(.bfloat16).reshaped(1, 1, 2048)
+            let actual = try XCTUnwrap(Qwen4RouterProjection.call(x, gate))
+            XCTAssertTrue(arrayEqual(actual, gate(x)).item(Bool.self))
+        }
+        XCTAssertNil(Qwen4RouterProjection.call(
+            MLXArray.zeros([1, 2, 2048], dtype: .bfloat16), gate))
+    }
+
+    func testCommunityRegisterRouterMatchesOriginal() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for seed in 0..<64 {
+            var values = (0..<256).map { Float(($0 * seed) % 41 - 20) / 8 }
+            if seed == 1 { values = (0..<256).map { $0 % 2 == 0 ? -0.0 : 0.0 } }
+            if seed > 31 { values = (0..<256).map { sin(Float($0 * seed) * 0.017) } }
+            let logits = MLXArray(values).asType(.bfloat16).reshaped(1, 1, 256)
+            let expected = try XCTUnwrap(qwenFusedSoftmaxTopK(logits: logits, topK: 8))
+            let actual = try XCTUnwrap(Qwen4RegisterRouter.call(logits: logits, topK: 8))
+            XCTAssertTrue(arrayEqual(actual.indices, expected.indices).item(Bool.self), "seed \(seed)")
+            XCTAssertTrue(arrayEqual(actual.scores, expected.scores).item(Bool.self), "seed \(seed)")
+        }
+    }
+
+    func testCommunityCompactSelectionMatchesBiasedRadix() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for count in [513, 1024, 1025, 1113, 2048, 2049, 2212, 3073, 4096] {
+            let offsets = MLX.arange(count, dtype: .int32).asType(.float32) * Float(1e-7)
+            var mixed = (0..<count).map { Float(($0 * 17) % 73 - 16) }
+            mixed[0] = .nan
+            mixed[1] = -.infinity
+            mixed[2] = -0.0
+            mixed[count - 1] = .infinity
+            for values in [MLXArray(mixed), offsets, offsets * Float(1.0000001)] {
+                let scores = values.reshaped(1, count)
+                let expected = try XCTUnwrap(Qwen4ExpQSAVerifyRadixSelection.call(
+                    scores: (scores - offsets).reshaped(1, 1, count),
+                    visibleBlockCounts: [count], topK: 512, decodeByteDigits: count <= 2048))
+                let actual = try XCTUnwrap(Qwen4CompactSelection.call(scores))
+                XCTAssertEqual(actual.shape, expected.shape)
+                XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "blocks \(count)")
+            }
+        }
+        for shape in [[1, 512], [1, 4097], [2, 1113]] {
+            XCTAssertNil(Qwen4CompactSelection.call(MLXArray.zeros(shape, dtype: .float32)))
+        }
+    }
+
     func testSortedExpertTilesPreserveRowsAcrossExpertBoundaries() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         // Each expert has a distinct constant weight. Vary the input by row

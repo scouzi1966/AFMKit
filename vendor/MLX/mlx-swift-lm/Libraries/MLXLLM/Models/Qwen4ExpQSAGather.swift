@@ -45,7 +45,7 @@ enum Qwen4ExpQSAVerifyRadixSelection {
     // 1,061 blocks and across the complete 8K-64K production context curve.
     // This path is deterministic and is part of the default Qwen Next runtime.
     static let enabled = true
-    private static let byteDigitsEnabled =
+    fileprivate static let byteDigitsEnabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_BYTE_RADIX"] != "0"
 
     private static let kernel = MLXFast.metalKernel(
@@ -1296,5 +1296,114 @@ enum Qwen4ExpQSAFusedDecodeAttention {
             outputShapes: [queries.shape],
             outputDTypes: [queries.dtype],
             cacheConfiguration: true)[0]
+    }
+}
+
+/// One row of complete four-token blocks. Keep contiguous keys in each
+/// thread so a single prefix scan emits the picks in ascending cache order.
+enum Qwen4CompactSelection {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_COMPACT_QSA"] != "0"
+    private static let threads = 1024
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_compact_selection",
+        inputNames: ["scores"], outputNames: ["ids"],
+        source: """
+            constexpr uint bins = 256;
+            constexpr uint groups = 32;
+            threadgroup atomic_uint hist[bins];
+            threadgroup uint totals[groups];
+            threadgroup uint2 pick[4];
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint n = scores_shape[1];
+            const uint first = tid * ITEMS;
+            uint keys[ITEMS];
+            #pragma unroll
+            for (uint j = 0; j < ITEMS; ++j) {
+                uint i = first + j;
+                float v = i < n ? scores[i] : 0.0f;
+                // Preserve the FP32 multiply rounding before subtracting,
+                // as in the two eager MLX operations.
+                volatile float offset = float(i) * 1.0e-7f;
+                v -= offset;
+                uint u = as_type<uint>(v);
+                uint key = isnan(v) ? 0xffffffffu : (v == 0.0f ? 0x80000000u :
+                    ((u >> 31) ? ~u : (u | 0x80000000u)));
+                keys[j] = i < n ? key : 0u;
+            }
+            // Scan most significant byte first. Only the bucket containing
+            // the 512th key contributes to the next pass.
+            uint need = 512u, prefix = 0u, mask = 0u;
+            for (uint pass = 0; pass < 4; ++pass) {
+                const uint shift = 24u - pass * 8u;
+                if (tid < bins) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint j = 0; j < ITEMS; ++j) {
+                    const uint key = keys[j];
+                    if (first + j < n && (key & mask) == prefix) {
+                        const uint d = (key >> shift) & (bins - 1);
+                        atomic_fetch_add_explicit(&hist[d], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0) {
+                    constexpr uint chunk = bins / 32;
+                    uint counts[chunk], sum = 0;
+                    #pragma unroll
+                    for (uint j = 0; j < chunk; ++j) {
+                        uint b = bins - 1 - lane * chunk - j;
+                        uint cnt = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                        counts[j] = cnt;
+                        sum += cnt;
+                    }
+                    uint above = simd_prefix_exclusive_sum(sum);
+                    #pragma unroll
+                    for (uint j = 0; j < chunk; ++j) {
+                        if (above < need && need <= above + counts[j])
+                            pick[pass] = uint2(bins - 1 - lane * chunk - j, need - above);
+                        above += counts[j];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint2 p = pick[pass];
+                prefix |= p.x << shift;
+                mask |= (bins - 1) << shift;
+                need = p.y;
+            }
+            // The low half counts keys above the cutoff, the high half
+            // counts ties. At most 4096 keys means no carry between halves.
+            uint packed = 0;
+            #pragma unroll
+            for (uint j = 0; j < ITEMS; ++j)
+                packed += keys[j] > prefix ? 1u : (keys[j] == prefix ? 65536u : 0u);
+            uint prev = simd_prefix_exclusive_sum(packed);
+            uint total = simd_sum(packed);
+            if (!lane) totals[sg] = total;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint partial = lane < groups && lane < sg ? totals[lane] : 0u;
+            prev += simd_sum(partial);
+            #pragma unroll
+            for (uint j = 0; j < ITEMS; ++j) {
+                uint gt = prev & 65535u, eq = prev >> 16;
+                uint pos = gt + min(eq, need);
+                if (keys[j] > prefix || (keys[j] == prefix && eq < need)) {
+                    if (pos < 512) ids[pos] = int(first + j);
+                }
+                prev += keys[j] > prefix ? 1u : (keys[j] == prefix ? 65536u : 0u);
+            }
+        """)
+
+    static func call(_ scores: MLXArray) -> MLXArray? {
+        guard enabled, Qwen4ExpQSAVerifyRadixSelection.byteDigitsEnabled,
+              scores.ndim == 2, scores.dim(0) == 1, (513...4096).contains(scores.dim(1)),
+              scores.dtype == .float32, Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let items = (scores.dim(1) + threads - 1) / threads
+        return kernel([scores], template: [("ITEMS", items)],
+            grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[1, 1, 512]], outputDTypes: [.int32], cacheConfiguration: true)[0]
     }
 }

@@ -284,6 +284,58 @@ the packed rows, inverse permutation and weighted result to MLX, and
 check expert boundaries in both projection directions. Run them with
 `swift test --filter Qwen4ExpQSADecodePolicyTests`.
 
+## Single-token expert routing and sparse selection
+
+The [oMLX router](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/qwen35_moe_router.py#L402)
+spreads the unquantized expert projection across more of the GPU. AFM
+uses one SIMD group for each of the 256 rows of the 2,048-wide BF16
+matrix and keeps the original MLX lane arithmetic. The top-eight kernel
+then packs each BF16 logit and its reverse expert index into an integer
+key. A SIMD maximum picks the highest logit, breaking ties in favor of
+the lower index. The kernel preserves BF16 probability rounding and
+the original summation order.
+
+For 513–4,096 visible four-token blocks and a 512-block budget, the
+selector keeps up to four consecutive scores per thread. It applies
+the index bias, finds the cutoff in four byte passes and packs the
+counts above and at that cutoff into one prefix scan. This emits IDs
+in cache order. Other sizes retain the previous selector.
+
+To reproduce the control, set all three variables before launching AFM.
+Each one can also disable its optimization independently.
+
+```sh
+export AFM_QWEN4_ROUTER_PROJECTION=0
+export AFM_QWEN4_REGISTER_ROUTER=0
+export AFM_QWEN4_COMPACT_QSA=0
+```
+
+Run the optimized build in a fresh shell without these overrides. Use
+the client below with 150, 400 or 800 repetitions for the three lengths.
+The table reports release server medians from three uncached 256-token
+requests after a warm-up. Thinking and MTP were disabled. The vision
+row measures text with the vision tower loaded.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,646.07 | 142.02 |
+| 1,698–1,699 | Optimized | 2,640.79 | 144.56 |
+| 4,448–4,449 | Control | 2,705.42 | 127.50 |
+| 4,448–4,449 | Optimized | 2,709.23 | 131.41 |
+| 4,448–4,449 | Optimized repeat | 2,711.64 | 131.10 |
+| 4,448–4,449 | Optimized with `--vlm` | 2,700.26 | 131.11 |
+| 8,848–8,849 | Control | 2,610.11 | 124.33 |
+| 8,848–8,849 | Optimized | 2,604.62 | 130.41 |
+
+The corresponding client streaming median for the middle length rose
+from 127.01 to 130.90 tokens/s. All 63 selected Swift tests passed.
+The new checks compare the projection with MLX Linear, expert IDs and
+scores with the previous router, and selected blocks with the biased
+radix reference at nine widths, including tied and near-tied scores.
+Run them with `swift test --filter Qwen4ExpQSADecodePolicyTests`.
+All paired visible output hashes matched. A separate image request
+identified the blue circle and red square in the correct order.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.
