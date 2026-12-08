@@ -384,6 +384,48 @@ composed MLX operations. Run those checks with
 text hashes matched. A separate image probe identified the blue circle
 on the left and the red square on the right.
 
+## Single-token attention and recurrent projections
+
+For the community Qwen4 text backbone, a Metal SIMD group now computes
+one output row of selected affine 4-bit projections during compiled
+single-token decode. Each lane processes 16 inputs at a time, preserving
+MLX's four-term BF16 sums and FP32 accumulation order. The kernel requires
+BF16 input and quantization parameters, group size 64, no linear bias and
+one of four supported weight shapes. Prefill, batches and verification
+retain their existing dispatch. Set `AFM_QWEN4_SINGLETON_QMV=0` before
+starting AFM to run the same build with this path disabled.
+
+The M3 Ultra run used the release CLI from `935002e` with a local
+AFMKit checkout. The previous binary used AFMKit `8fc748e`. The disabled
+and enabled rows use the same new executable. The prompt below uses
+150, 400 or 800 repetitions after warm-up. Each row is the median of
+three uncached 256-token completions with thinking and MTP off.
+
+| Prompt tokens | Configuration | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Disabled | 2,555.05 | 151.56 |
+| 1,698–1,699 | Enabled | 2,645.92 | 155.39 |
+| 4,448–4,449 | Previous binary | 2,694.18 | 136.76 |
+| 4,448–4,449 | Enabled | 2,710.88 | 139.43 |
+| 4,448–4,449 | Enabled with `--vlm` | 2,696.63 | 138.80 |
+| 4,448–4,449 | Enabled repeat | 2,696.16 | 139.75 |
+| 4,448–4,449 | Disabled | 2,696.60 | 137.15 |
+| 4,448–4,449 | oMLX 0.8.5 | 2,803.87 | 148.11 |
+| 8,848–8,849 | Enabled | 2,578.52 | 138.40 |
+| 8,848–8,849 | Disabled | 2,610.92 | 136.19 |
+
+The same-binary decode gains ranged from 1.6% to 2.5%. Prefill varied
+in both directions. At the middle length the client measured 138.90
+and 139.22 tokens/s for AFM and 147.60 for oMLX. The engines produced
+different text, so the comparison covers throughput on the same prompts.
+
+All 66 selected Swift tests passed. The new test compares all four
+shapes with native MLX for four input patterns each and checks fallback
+for two-token inputs. Visible text matched within every AFM pair. The
+previous binary, new binary and vision-enabled run also matched on four
+short checks. A separate image request identified the blue circle on
+the left and the red square on the right.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

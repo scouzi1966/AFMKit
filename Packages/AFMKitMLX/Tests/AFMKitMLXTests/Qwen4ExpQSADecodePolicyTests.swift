@@ -6,6 +6,22 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testCommunitySingletonProjectionMatchesMLX() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for (n, k) in [(512, 2048), (4096, 2048), (8192, 2048), (2048, 4096)] {
+            let indices = MLXArray(0..<(n * k)).asType(.float32)
+            let weight = (sin(indices * 0.017) / Float(32)).asType(.bfloat16)
+            let q = QuantizedLinear(weight: weight.reshaped(n, k), bias: nil, groupSize: 64, bits: 4)
+            let column = MLXArray(0..<k).asType(.float32)
+            for seed: Float in [0.003, 0.128, 0.679, 1.66] {
+                let x = cos(column * seed).asType(.bfloat16).reshaped(1, 1, k)
+                let result = try XCTUnwrap(Qwen4SingletonProjection.call(q, x))
+                XCTAssertTrue(arrayEqual(result, q(x)).item(Bool.self), "Projection \(n)x\(k)")
+            }
+            XCTAssertNil(Qwen4SingletonProjection.call(q, MLXArray.zeros([1, 2, k], dtype: .bfloat16)))
+        }
+    }
+
     func testCommunityExpertVectorsMatchBothDecodeStages() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         // Only the eight accessed experts are needed for the two kernel comparisons.

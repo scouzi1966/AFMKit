@@ -2873,6 +2873,7 @@ final class Qwen4ExpQSAIndexer: Module {
 }
 
 private final class Qwen4ExpAttention: Module {
+    private let communityDecode: Bool
     static let sharedRequestProjections =
         ProcessInfo.processInfo.environment["AFM_QWEN_BATCH_ATTENTION_PROJECTIONS"] == "1"
 
@@ -2931,13 +2932,13 @@ private final class Qwen4ExpAttention: Module {
         let l = x.dim(1)
         let qProjection = qwen4ExpVerificationLinear(
             self.qProj, x, verificationPolicy: nil,
-            role: .attention)
+            role: .attention, communityDecode: self.communityDecode)
         let kProjection = qwen4ExpVerificationLinear(
             self.kProj, x, verificationPolicy: nil,
-            role: .attention)
+            role: .attention, communityDecode: self.communityDecode)
         let vProjection = qwen4ExpVerificationLinear(
             self.vProj, x, verificationPolicy: nil,
-            role: .attention)
+            role: .attention, communityDecode: self.communityDecode)
         let qParts = MLX.split(
             qProjection.reshaped(b, l, self.heads, self.headDim * 2),
             parts: 2,
@@ -2984,13 +2985,14 @@ private final class Qwen4ExpAttention: Module {
                     * sigmoid(gate)
                 return [qwen4ExpVerificationLinear(
                     self.oProj, output, verificationPolicy: nil,
-                    role: .attention)]
+                    role: .attention, communityDecode: self.communityDecode)]
             }
         }
         return compile(shapeless: false, body)
     }()
 
     init(_ config: Qwen4ExpTextConfiguration) {
+        communityDecode = config.modelType == "qwen4_moe_text"
         heads = config.attentionHeads
         kvHeads = config.kvHeads
         headDim = config.headDim
@@ -3512,6 +3514,7 @@ func qwen4ExpSupportsCompiledGDNPrework(
 }
 
 private final class Qwen4ExpGatedDeltaNet: Module {
+    private let communityDecode: Bool
     let captureRecurrentStates: Bool
     // Match MLX RMSNorm's FP32 prefill reduction and BF16 scaling boundaries.
     // Decode and verifier widths retain their existing arithmetic.
@@ -3569,7 +3572,7 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                 let l = x.dim(1)
                 let projected = qwen4ExpVerificationLinear(
                     self.inProjQKV, x, verificationPolicy: nil,
-                    role: .gatedDelta)
+                    role: .gatedDelta, communityDecode: self.communityDecode)
                 let projectedA = qwen4ExpVerificationLinear(
                     self.inProjA, x, verificationPolicy: nil,
                     role: .gatedDelta)
@@ -3613,13 +3616,13 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                 }
                 let z = qwen4ExpVerificationLinear(
                     self.inProjZ, x, verificationPolicy: nil,
-                    role: .gatedDelta)
+                    role: .gatedDelta, communityDecode: self.communityDecode)
                     .reshaped(b, l, self.valueHeads, self.valueHeadDim)
                 let output = qwen4ExpVerificationLinear(
                     self.outProj,
                     self.norm(step.output, gate: z).reshaped(b, l, self.valueDim),
                     verificationPolicy: nil,
-                    role: .gatedDelta)
+                    role: .gatedDelta, communityDecode: self.communityDecode)
                 return [output, step.convolution, step.state]
             }
         }
@@ -3659,6 +3662,7 @@ private final class Qwen4ExpGatedDeltaNet: Module {
     }
 
     init(_ config: Qwen4ExpTextConfiguration, captureRecurrentStates: Bool? = nil) {
+        communityDecode = config.modelType == "qwen4_moe_text"
         self.captureRecurrentStates = captureRecurrentStates
             ?? (ProcessInfo.processInfo.environment["AFM_QWEN_MTP_STATE_SNAPSHOTS"] == "1")
         keyHeads = config.linearNumKeyHeads
