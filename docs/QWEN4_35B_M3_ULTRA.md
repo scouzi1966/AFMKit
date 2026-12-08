@@ -426,6 +426,75 @@ previous binary, new binary and vision-enabled run also matched on four
 short checks. A separate image request identified the blue circle on
 the left and the red square on the right.
 
+## Qwen4 DFlash2 experiment on M3 Ultra
+
+The existing `mlx-community/Qwen4-35B-A3B-4bit` checkpoint works as a
+DFlash2 target without an embedded MTP module. Use the local directory
+containing the original BF16 `config.json` and `model.safetensors` from
+[RadixArk's Qwen4 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8).
+The experiment uses AFM's existing text speculative decoding switches.
+
+```sh
+afm mlx -m mlx-community/Qwen4-35B-A3B-4bit --no-think \
+  --mtp --mtp-depth 3 --mtp-model /Volumes/edata2/afm-release-artifacts/qwen4-dflash-20261208/draft \
+  --hostname 127.0.0.1 --port 8080
+```
+
+The Swift implementation quantizes draft linear layers to affine 4-bit
+groups of 64 at load time. Each request captures five mixed attention
+inputs, projects only the committed prefix and retains up to 2,048
+context rows per draft layer. The target supplies the token embeddings,
+vocabulary projection and final decisions. DFlash2 requests bypass
+embedded-head batching and prompt-state replay. Other models and ordinary
+decoding keep their existing paths.
+
+The server benchmarks below use the reproduction script in this document
+with one warm-up, three distinct 4,448–4,449-token prompts, no cached
+prompt tokens, greedy sampling, thinking disabled and 256 output tokens.
+The oQ4e runs pair the original [oQ4e weights](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/b2ba2a33a33b9885ec2795ad418bcf54735499d1)
+with the standard model's tokenizer, processor and chat template to avoid
+executing checkpoint Python code. All measured oMLX runs used 0.8.6rc1.
+
+| Engine and target | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| oMLX standard 4-bit | Ordinary | 2,802.57 | 154.74 |
+| oMLX standard 4-bit | DFlash2 | 2,835.20 | 189.90 |
+| oMLX oQ4e | Ordinary | 2,769.58 | 120.07 |
+| oMLX oQ4e | Lightning MTP | 2,696.34 | 159.21 |
+| oMLX oQ4e | DFlash2 | 2,797.34 | 181.36 |
+| AFM standard 4-bit | Ordinary | 2,677.45 | 139.61 |
+| AFM standard 4-bit | DFlash2 strict, depth 3 | 2,569.99 | 100.19 |
+| AFM standard 4-bit | DFlash2 throughput-v2, depth 3 | 2,553.51 | 137.73 |
+
+**Keep this experimental.** The native Swift drafter runs on the existing
+4-bit checkpoint, but neither verifier improves on ordinary AFM. The
+throughput profile accepted 507 of 777 proposed tokens on the timed
+prompts. Its batched verification changed all four streaming responses
+and two of the four short checks compared with ordinary AFM. Strict
+verification evaluates the target one token at a time and stops at the
+first mismatch. With default prefix caching, it matched the warm-up,
+all three timed prompts and three of four short checks.
+
+Reversing the short requests moved the mismatch from the translation
+to the arithmetic prompt. In that order, ordinary AFM reused seven
+prefix tokens on requests two through four. The drafter reused none.
+There is no cross-engine output equivalence claim. oMLX matched its
+own ordinary output for each target in this sample. The two quantizations
+produced different text.
+
+With `AFM_QWEN_PREFIX_REPLAY_BACKOFF=0` on both AFM processes, all
+eight visible text hashes matched, including all four short checks.
+No cached prompt tokens were reported. Ordinary AFM reached 139.05
+tokens/s and strict DFlash2 reached 100.07 tokens/s. This control
+isolates prefill geometry. It does not qualify batched verification.
+
+The release binary used an AFMKit checkout based on `f1cc92c` paired
+with the maclocal-api CLI sources from `935002e` via the local package
+override. Forty focused tests passed, including configuration rejection,
+sliding masks, prompt boundaries and selected target rollback tests.
+A broader test invocation was interrupted. Neither a full suite nor
+a packaged release was qualified.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

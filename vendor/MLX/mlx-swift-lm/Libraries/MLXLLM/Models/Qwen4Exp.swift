@@ -5838,6 +5838,7 @@ final class Qwen4ExpDecoderLayer: Module {
         verificationAttentionRows: [KVCache]? = nil,
         verificationAngles: [MLXArray]? = nil,
         headAttentionRows: [KVCache]? = nil,
+        draftCapture: Qwen4DraftContext? = nil,
         qsaPositionTables: Qwen4ExpQSAPositionTables? = nil
     ) -> MLXArray {
         let arrayCache = cache as? ArraysCache
@@ -5858,6 +5859,7 @@ final class Qwen4ExpDecoderLayer: Module {
             hidden, policy: verificationPolicy,
             compiled: compiledHCReadOverrideForTesting ?? Self.compileStrictAttentionRead)
         profiler?.lap(mixed, block: .hyperConnectionRead)
+        draftCapture?.record(mixed)
         hostProfiler?.lap(.hyperConnectionRead)
         let attended: MLXArray
         if let headAttentionRows {
@@ -6135,6 +6137,7 @@ final class Qwen4ExpDecoderLayer: Module {
         retainedLayerIndex: Int = 0,
         verificationAttentionRows: [KVCache]? = nil,
         verificationAngles: [MLXArray]? = nil,
+        draftCapture: Qwen4DraftContext? = nil,
         qsaPositionTables: Qwen4ExpQSAPositionTables? = nil
     ) -> (stream: MLXArray, pending: Qwen4ExpPendingHyperConnectionWrite) {
         let arrayCache = cache as? ArraysCache
@@ -6190,6 +6193,7 @@ final class Qwen4ExpDecoderLayer: Module {
             attentionRead = attentionHyperConnection.mix(
                 hidden, verificationPolicy: nil)
         }
+        draftCapture?.record(attentionRead.0)
         hostProfiler?.lap(.hyperConnectionRead)
 
         let attended: MLXArray
@@ -6398,6 +6402,7 @@ private final class Qwen4ExpModelInner: Module {
         verificationPolicy: MTPVerificationPolicy? = nil,
         combineWithFinalMixer: Bool = false,
         verificationLadderOverride: Int? = nil,
+        draftContext: Qwen4DraftContext? = nil,
         verificationAttentionRows: [[KVCache]]? = nil
     ) -> MLXArray {
         var hidden = MLX.tiled(
@@ -6485,6 +6490,7 @@ private final class Qwen4ExpModelInner: Module {
                     deferredPLE: deferredPLE,
                     verificationAttentionRows: layer.isLinear ? nil : verificationAttentionRows?.map { $0[index] },
                     verificationAngles: verificationAngles,
+                    draftCapture: draftContext?.capture(at: index),
                     qsaPositionTables: qsaPositionTables)
                 hidden = result.stream
                 pending = result.pending
@@ -6500,6 +6506,7 @@ private final class Qwen4ExpModelInner: Module {
                     deferredPLE: deferredPLE,
                     verificationAttentionRows: layer.isLinear ? nil : verificationAttentionRows?.map { $0[index] },
                     verificationAngles: verificationAngles,
+                    draftCapture: draftContext?.capture(at: index),
                     qsaPositionTables: qsaPositionTables)
             }
             let dispatchDecode = useDecodeAsyncLadder
@@ -7408,6 +7415,15 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
         verificationPolicy: MTPVerificationPolicy? = nil,
         hostTokenIDs: [Int]? = nil
     ) -> (stream: MLXArray, hidden: MLXArray) {
+        forwardCapturing(inputIDs: inputIDs, inputEmbeddings: inputEmbeddings, positionIDs: positionIDs,
+            cache: cache, verificationPolicy: verificationPolicy, hostTokenIDs: hostTokenIDs, draftContext: nil)
+    }
+
+    fileprivate func forwardCapturing(
+        inputIDs: MLXArray, inputEmbeddings: MLXArray? = nil, positionIDs: MLXArray? = nil,
+        cache: [KVCache]?, verificationPolicy: MTPVerificationPolicy? = nil,
+        hostTokenIDs: [Int]? = nil, draftContext: Qwen4DraftContext?
+    ) -> (stream: MLXArray, hidden: MLXArray) {
         if verificationPolicy != nil, let cache {
             let width = inputIDs.dim(1)
             for cacheEntry in cache {
@@ -7424,12 +7440,14 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
             positionIDs: positionIDs,
             cache: cache,
             hostTokenIDs: hostTokenIDs,
-            verificationPolicy: verificationPolicy
+            verificationPolicy: verificationPolicy,
+            combineWithFinalMixer: draftContext != nil, draftContext: draftContext
         )
-        return (
-            stream,
-            model.combineStream(
-                stream, verificationPolicy: verificationPolicy))
+        // DFlash consumes the ordinary target mixer output directly. Only
+        // the embedded MTP head needs the uncombined residual stream.
+        let hidden = draftContext != nil ? stream : model.combineStream(stream, verificationPolicy: verificationPolicy)
+        draftContext?.capture(at: configuration.hiddenLayers)?.record(hidden)
+        return (stream, hidden)
     }
 
     func layerStreamsForTesting(
@@ -8204,7 +8222,8 @@ public final class Qwen4ExpMTPPromptState {
 
 public final class Qwen4ExpMTPGenerator {
     private let model: Qwen4ExpModel
-    private let head: Qwen4ExpMTPHead
+    private let head: Qwen4ExpMTPHead?
+    private let drafter: Qwen4DFlashWeights?
     private let draftDispatchStride: Int
     private let retainHeadAnchor: Bool
     private let sampledProposalOverride: Bool?
@@ -8233,6 +8252,20 @@ public final class Qwen4ExpMTPGenerator {
                 "AFM_QWEN_MTP_ONE_PASS_CAPTURE"] == "1")
     }
 
+    public init(model: Qwen4ExpModel, dflashDirectory: URL, depth: Int, promptBackoff: Int = 0,
+                verificationPolicy: MTPVerificationPolicy) throws {
+        self.model = model
+        head = nil
+        drafter = try Qwen4DFlashWeights(directory: dflashDirectory, target: model.configuration,
+            promptBackoff: promptBackoff)
+        self.depth = min(7, max(1, depth))
+        self.verificationPolicy = verificationPolicy
+        draftDispatchStride = 0
+        retainHeadAnchor = false
+        sampledProposalOverride = false
+        onePassPromptCapture = false
+    }
+
     // Internal stride injection allows request-isolation/cancellation tests
     // without mutating process-global environment settings.
     init(
@@ -8242,6 +8275,7 @@ public final class Qwen4ExpMTPGenerator {
         onePassPromptCapture: Bool = false
     ) {
         self.model = model
+        drafter = nil
         self.head = head
         self.depth = max(1, depth)
         self.verificationPolicy = verificationPolicy
@@ -8266,6 +8300,7 @@ public final class Qwen4ExpMTPGenerator {
         precondition(prefillStepSize == nil || prefillStepSize! > 0)
         precondition(promptSnapshotBackoffTokens >= 0)
         guard !promptIds.isEmpty, maxTokens > 0 else { return nil }
+        if drafter != nil && promptState != nil { return nil }
         if let promptState {
             guard promptState.identity == replayIdentity,
                   promptState.prefillStepSize == prefillStepSize,
@@ -8274,13 +8309,13 @@ public final class Qwen4ExpMTPGenerator {
             else { return nil }
         }
         return Qwen4ExpMTPSession(
-            model: model, head: head, depth: depth,
+            model: model, head: head, drafter: drafter, depth: depth,
             verificationPolicy: verificationPolicyOverride ?? verificationPolicy,
             draftDispatchStride: draftDispatchStride, retainHeadAnchor: retainHeadAnchor,
             promptIds: promptIds, maxTokens: maxTokens, eosIds: eosIds,
             temperature: temperature, topP: topP, seed: seed,
             replayIdentity: replayIdentity, promptState: promptState,
-            retainPromptState: retainPromptState, adaptiveDepth: adaptiveDepth,
+            retainPromptState: retainPromptState && drafter == nil, adaptiveDepth: adaptiveDepth,
             prefillStepSize: prefillStepSize, promptSnapshotBackoffTokens: promptSnapshotBackoffTokens,
             sampledProposalOverride: sampledProposalOverride,
             onePassPromptCapture: onePassPromptCapture)
@@ -8293,7 +8328,7 @@ public final class Qwen4ExpMTPGenerator {
         prefillStepSize: Int
     ) -> Qwen4ExpMTPSession {
         Qwen4ExpMTPSession(
-            model: model, head: head, depth: depth,
+            model: model, head: head, drafter: drafter, depth: depth,
             verificationPolicy: verificationPolicy,
             draftDispatchStride: draftDispatchStride, retainHeadAnchor: retainHeadAnchor,
             promptIds: promptIds, maxTokens: maxTokens, eosIds: [],
@@ -8356,6 +8391,7 @@ public final class Qwen4ExpMTPSession {
         let verifiedStream: MLXArray
         let snapshot: [Qwen3MTPCacheSnapshot.Layer]
         let usedSequentialVerifier: Bool
+        var exactDecision: Qwen4ExpMTPCycleDecision? = nil
     }
 
     private struct Verification {
@@ -8367,7 +8403,8 @@ public final class Qwen4ExpMTPSession {
     }
 
     private let model: Qwen4ExpModel
-    private let head: Qwen4ExpMTPHead
+    private let head: Qwen4ExpMTPHead?
+    private let draftContext: Qwen4DraftContext?
     private let targetCache: [KVCache]
     private let mtpCache: [KVCache]
     private let sampler: LogitSampler?
@@ -8464,7 +8501,7 @@ public final class Qwen4ExpMTPSession {
     private var reportedDiagnostics = false
 
     fileprivate init(
-        model: Qwen4ExpModel, head: Qwen4ExpMTPHead, depth: Int,
+        model: Qwen4ExpModel, head: Qwen4ExpMTPHead?, drafter: Qwen4DFlashWeights?, depth: Int,
         verificationPolicy: MTPVerificationPolicy, draftDispatchStride: Int,
         retainHeadAnchor: Bool, promptIds: [Int], maxTokens: Int, eosIds: Set<Int>,
         temperature: Float, topP: Float, seed: UInt64?, replayIdentity: UUID,
@@ -8496,7 +8533,9 @@ public final class Qwen4ExpMTPSession {
             return sampler.sample(logits: logits)
         }
         let targetCache = model.newCache(parameters: nil)
-        let mtpCache = head.newCache()
+        let mtpCache = head?.newCache() ?? []
+        let context = drafter.map { Qwen4DraftContext(weights: $0) }
+        self.draftContext = context
         var lastHidden = promptState?.hidden
         var lastStream = promptState?.stream
         let primary: Int
@@ -8528,6 +8567,10 @@ public final class Qwen4ExpMTPSession {
         }
         while offset < promptIds.count {
             var end = offset + min(step, promptIds.count - offset)
+            if let drafter {
+                end = Qwen4DFlashWeights.prefillEnd(offset: offset, end: end,
+                    count: promptIds.count, backoff: drafter.promptBackoff)
+            }
             if !onePassPromptCapture, let prefixCaptureEnd, prefixCaptureEnd > offset {
                 end = min(end, prefixCaptureEnd)
             }
@@ -8540,10 +8583,11 @@ public final class Qwen4ExpMTPSession {
                 }
             }
             let ids = Self.tokens(Array(promptIds[offset..<end]))
-            let initial = model.forwardStreamState(inputIDs: ids, cache: targetCache)
+            let initial = model.forwardCapturing(inputIDs: ids, cache: targetCache, draftContext: context)
+            context?.commit(count: end - offset)
             let width = end - offset
             let headStart = max(1, offset)
-            if end > headStart {
+            if let head, end > headStart {
                 let streams: MLXArray
                 if let previous = lastStream {
                     streams = width == 1 ? previous : concatenated([
@@ -8670,7 +8714,7 @@ public final class Qwen4ExpMTPSession {
     public static func prepareCompatibleDraftBatch(_ sessions: [Qwen4ExpMTPSession]) -> Int {
         guard (2...8).contains(sessions.count),
               Set(sessions.map(ObjectIdentifier.init)).count == sessions.count,
-              let first = sessions.first,
+              let first = sessions.first, let batchHead = first.head,
               sessions.allSatisfy({ session in
                   !session.finished && !session.firstPrimaryPending && !session.repairedPrimaryPending
                       && session.pendingVerification == nil && session.preparedDraft == nil
@@ -8692,7 +8736,7 @@ public final class Qwen4ExpMTPSession {
         for index in 0..<depth {
             let positions = MLXArray(sessions.map { Int32($0.primaryPosition + index) }).reshaped(sessions.count, 1)
             // All eligibility is established before any cache is advanced.
-            let output = first.head.forwardRequestBatch(hiddenStream: stream,
+            let output = batchHead.forwardRequestBatch(hiddenStream: stream,
                 tokenEmbeddings: first.model.embedTokens(token), tokenIDs: token,
                 positionIDs: positions, caches: sessions.map(\.mtpCache))!
             token = (first.model.projectDraftShortlistGreedyBatch(output.hidden)
@@ -8729,7 +8773,7 @@ public final class Qwen4ExpMTPSession {
         }
         var batches = 0
         var rows = 0
-        while let first = eligible.first {
+        while let first = eligible.first, let batchHead = first.head {
             let width = first.pendingVerification!.decision.acceptedDraftCount + 1
             let group = Array(eligible.filter { $0.head === first.head && $0.model === first.model
                 && $0.pendingVerification!.decision.acceptedDraftCount + 1 == width }.prefix(min(8, max(2, maximumRows))))
@@ -8751,7 +8795,7 @@ public final class Qwen4ExpMTPSession {
                 if trim > 0 { _ = session.mtpCache[0].trim(trim) }
             }
             let input = concatenated(inputs, axis: 0)
-            let output = first.head.forwardRequestBatch(hiddenStream: concatenated(streams, axis: 0),
+            let output = batchHead.forwardRequestBatch(hiddenStream: concatenated(streams, axis: 0),
                 tokenEmbeddings: first.model.embedTokens(input), tokenIDs: input,
                 positionIDs: concatenated(positions, axis: 0), caches: group.map(\.mtpCache))
             precondition(output != nil)
@@ -8785,11 +8829,11 @@ public final class Qwen4ExpMTPSession {
         for (index, session) in sessions.enumerated() {
             guard !session.finished, !session.firstPrimaryPending, !session.repairedPrimaryPending,
                   session.pendingVerification == nil, session.preparedVerification == nil,
-                  session.verificationPolicy == .batched else {
+                  session.verificationPolicy == .batched, let head = session.head else {
                 groups.append([index])
                 continue
             }
-            let key = Key(model: ObjectIdentifier(session.model), head: ObjectIdentifier(session.head),
+            let key = Key(model: ObjectIdentifier(session.model), head: ObjectIdentifier(head),
                 depth: session.activeDraftDepth, position: independentAttention ? 0 : session.primaryPosition)
             let limit = session.activeDraftDepth <= 3 ? maximumLimit : min(4, maximumLimit)
             if let location = locations[key], groups[location].count < limit {
@@ -8821,7 +8865,7 @@ public final class Qwen4ExpMTPSession {
         else { return (0, 0) }
         let eligible = sessions.filter {
             !$0.finished && !$0.firstPrimaryPending && !$0.repairedPrimaryPending && $0.pendingVerification == nil
-                && $0.preparedVerification == nil && $0.preparedDraft != nil
+                && $0.head != nil && $0.preparedVerification == nil && $0.preparedDraft != nil
                 && $0.verificationPolicy == .batched
         }
         var consumed = Set<ObjectIdentifier>()
@@ -9047,6 +9091,15 @@ public final class Qwen4ExpMTPSession {
         let depth = activeDraftDepth
 
         startPhase()
+        if let draftContext {
+            let ids = draftContext.propose(model: model, primary: primary, depth: depth)
+            asyncEval(ids)
+            totalDrafted += depth
+            endPhase(0)
+            return PreparedDraft(headOffset: 0, tokens: MLX.split(ids, parts: depth, axis: 1),
+                tokenIDs: ids, proposalProbabilities: nil)
+        }
+        guard let head else { preconditionFailure("Missing Qwen draft source") }
         let roundHeadOffset = mtpCache[0].offset
         var draftTokens: [MLXArray] = []
         var proposalRows: [MLXArray] = []
@@ -9141,6 +9194,32 @@ public final class Qwen4ExpMTPSession {
             ? [primary] + draftTokenIDs.asArray(Int32.self).map(Int.init) : nil
         let verifyTokenIDs = concatenated(
             [Self.tokens([primary]), draftTokenIDs], axis: 1)
+        if let draftContext, verificationPolicy == .strictSingletonEquivalent
+            || ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_SEQUENTIAL"] == "1" {
+            // Consume only the accepted prefix. Feeding a rejected row into
+            // recurrent state and then replaying it at another width can
+            // change subsequent greedy tokens. Keep the target on its AR path.
+            stateRevision += 1
+            let proposals = draftTokenIDs.asArray(Int32.self).map(Int.init)
+            var predictions = [Int]()
+            var streams = [MLXArray]()
+            for (i, id) in ([primary] + proposals).enumerated() {
+                let state = model.forwardCapturing(inputIDs: Self.tokens([id]),
+                    cache: targetCache, hostTokenIDs: model.consumesHostTokenIDs ? [id] : nil,
+                    draftContext: draftContext)
+                let prediction = targetTokens(state.hidden).item(Int.self)
+                predictions.append(prediction)
+                streams.append(state.stream)
+                if i == proposals.count || prediction != proposals[i] { break }
+            }
+            let exact = Qwen4ExpMTPCycleDecision(targetTokens: predictions,
+                draftTokens: proposals, acceptedDraftCount: predictions.count - 1)
+            endPhase(1)
+            return PreparedVerification(headOffset: 0, draftTokenIDs: draftTokenIDs,
+                targetTokenIDs: Self.tokens(predictions), targetProbabilities: nil,
+                proposalProbabilities: nil, verifiedStream: concatenated(streams, axis: 1),
+                snapshot: [], usedSequentialVerifier: true, exactDecision: exact)
+        }
         let targetSnapshot = Qwen3MTPCacheSnapshot.capture(targetCache)
         stateRevision += 1
         sharedFinalStateReusable = false
@@ -9174,9 +9253,9 @@ public final class Qwen4ExpMTPSession {
             targetTokenIDs = sampledProposal ? MLXArray.zeros([0], dtype: .int32)
                 : concatenated(sampledRows, axis: 1)
         } else {
-            let verified = model.forwardStreamState(
+            let verified = model.forwardCapturing(
                 inputIDs: verifyTokenIDs, cache: targetCache,
-                verificationPolicy: verificationPolicy, hostTokenIDs: hostTokenIDs)
+                verificationPolicy: verificationPolicy, hostTokenIDs: hostTokenIDs, draftContext: draftContext)
             verifiedStream = verified.stream
             if sampledProposal {
                 targetProbabilities = Qwen4ExpMTPProbability.filtered(
@@ -9202,7 +9281,9 @@ public final class Qwen4ExpMTPSession {
     private func resolveVerification(_ prepared: PreparedVerification) -> Verification {
         startPhase()
         let decision: Qwen4ExpMTPCycleDecision
-        if let target = prepared.targetProbabilities,
+        if let exact = prepared.exactDecision {
+            decision = exact
+        } else if let target = prepared.targetProbabilities,
            let proposal = prepared.proposalProbabilities {
             decision = Qwen4ExpMTPCycleDecision.resolve(
                 targetProbabilities: target, proposalProbabilities: proposal,
@@ -9220,7 +9301,7 @@ public final class Qwen4ExpMTPSession {
             acceptedByDepth[index] += 1
         }
         totalAccepted += decision.acceptedDraftCount
-        let targetCacheCommitted = !prepared.usedSequentialVerifier
+        let targetCacheCommitted = prepared.exactDecision != nil || !prepared.usedSequentialVerifier
             && model.finishMTPVerification(
                 cache: targetCache,
                 acceptedDrafts: decision.acceptedDraftCount,
@@ -9252,7 +9333,7 @@ public final class Qwen4ExpMTPSession {
         // stream. The experimental path keeps it and repairs only the
         // suffix. Never retain subsequent rows based on token equality:
         // their predicted hidden streams can still be wrong.
-        if !headAlreadyRepaired {
+        if let head, !headAlreadyRepaired {
             startPhase()
             let speculativeRows = mtpCache[0].offset - roundHeadOffset
             let repair = Qwen4ExpMTPHeadRepairPlan(
@@ -9304,15 +9385,17 @@ public final class Qwen4ExpMTPSession {
             sharedFinalStateReusable = false
             totalBackboneReplayFallbacks += 1
             Qwen3MTPCacheSnapshot.restore(targetSnapshot, into: targetCache)
-            _ = model.forwardStreamState(
+            draftContext?.discardPending()
+            _ = model.forwardCapturing(
                 inputIDs: committedTokenArray, cache: targetCache,
-                verificationPolicy: verificationPolicy)
+                verificationPolicy: verificationPolicy, draftContext: draftContext)
             _ = model.finishMTPVerification(
                 cache: targetCache,
                 acceptedDrafts: max(0, committedTokens.count - 1),
                 draftedTokens: max(0, committedTokens.count - 1))
         }
 
+        draftContext?.commit(count: committedTokens.count)
         primary = decision.nextPrimary
         primaryStream = verifiedStream[
             0..., decision.acceptedDraftCount ..< (decision.acceptedDraftCount + 1),

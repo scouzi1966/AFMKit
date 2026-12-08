@@ -94,6 +94,13 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
     }
 
     /// Bind the sidecar to this container's text trunk. Media stays on VLM decode.
+    public func makeDFlashGenerator(
+        directory: URL, depth: Int, promptBackoff: Int = 0, verificationPolicy: MTPVerificationPolicy
+    ) throws -> Qwen4ExpMTPGenerator {
+        try Qwen4ExpMTPGenerator(model: languageModel, dflashDirectory: directory,
+            depth: depth, promptBackoff: promptBackoff, verificationPolicy: verificationPolicy)
+    }
+
     public func makeSidecarMTPGenerator(
         path: String, depth: Int, groupSize: Int, bits: Int, mode: QuantizationMode,
         verificationPolicy: MTPVerificationPolicy
