@@ -505,6 +505,71 @@ When the server lists aliases, append `--model` with the served ID.
 python3 Scripts/benchmarks/benchmark_qwen4_plain.py --port 8080 --repetitions 400
 ```
 
+## Fixed-boundary prefill experiments on December 8, 2026
+
+The Mac ran the same release CLI, 4-bit checkpoint, three prompt prefixes
+and 256-token responses as the plain oMLX comparison. Each server had a
+warm-up. The numbers below are medians of three uncached completions per
+configuration. AFM kept the same prompt chunk sizes and sampling options.
+These are throughput screens. Small differences can reflect run variation.
+
+- The 16 × 32 × 32 expert tile with two SIMD groups reached 2,715 and
+  2,707 prefill tokens/s at 4,448–4,449 tokens. Seven alternative tile
+  configurations reached 2,566–2,694. Two single-SIMD variants reached
+  2,638 and 2,667. Three direct-register weight-loading variants reached
+  2,570–2,615 against controls of 2,712 and 2,713. Keep the existing tile.
+- Allowing the 16-row kernel to process an eight-row remainder changed
+  prefill from 2,657 to 2,678 at 1,698 tokens, 2,719 to 2,719 at 4,448
+  and 2,617 to 2,611 at 8,848. All nine output hashes matched. The
+  larger prompts showed no consistent benefit.
+- Stable 256-bin routing measured 2,726 and 2,727 against 2,725 and
+  2,721 for MLX sorting in the same build. Submitting after layer one
+  as well as every fourth layer reached 2,733. Submitting every layer
+  reached 2,726. The extra routing kernels did not save enough end-to-end
+  time to justify maintaining them.
+
+### Overlapping the next prompt chunk
+
+Serial Qwen4 text replay normally waits for every intermediate chunk's
+cache tensors before starting the next forward pass. The candidate submits
+the tensors asynchronously and retains one pending set. It waits after
+constructing the next forward pass, before publishing a checkpoint or
+submitting another pending set. An early return or cancellation drains
+pending work. The same tokens enter each forward pass in both modes.
+
+The initial screen measured 2,714 to 2,738 and 2,695 to 2,728 prefill
+tokens/s on 4,448–4,449 tokens. At 8,848–8,849 tokens the rates were
+2,612 and 2,628. The 256-token completions and two additional 64-token
+replay responses per server matched within each pair. The repeat reused
+the full prompt. Appending a request for a Python comparison reused
+4,417 or 8,817 tokens at the saved boundary.
+
+The final version requires an explicit serial server call, Qwen4ExpModel,
+a configured 1,024-token step and the existing text replay checkpoint
+path. It excludes the vision wrapper, batch callbacks and alternate step
+sizes. Set `AFM_QWEN4_REPLAY_OVERLAP=0` before starting AFM for the
+synchronous control. No CLI or checkpoint changes are required.
+
+| Prompt tokens | Server | Prefill tokens/s | Decode tokens/s | First text seconds | Total seconds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4,448–4,449 | oMLX 0.8.5 | 2,820.47 | 149.71 | 1.585 | 3.299 |
+| 4,448–4,449 | AFM control | 2,717.77 | 139.66 | 1.655 | 3.511 |
+| 4,448–4,449 | AFM overlap | 2,724.76 | 139.00 | 1.650 | 3.493 |
+| 4,448–4,449 | AFM overlap repeat | 2,738.02 | 139.31 | 1.642 | 3.500 |
+| 4,448–4,449 | AFM control repeat | 2,712.17 | 139.28 | 1.658 | 3.521 |
+| 8,848–8,849 | AFM overlap | 2,628.30 | 138.27 | 3.398 | 5.255 |
+| 8,848–8,849 | AFM control | 2,607.68 | 138.66 | 3.425 | 5.276 |
+| 8,848–8,849 | oMLX 0.8.5 | 2,847.61 | 148.46 | 3.118 | 4.835 |
+
+All 103 selected Swift tests passed. The final AFM pairs matched on
+nine uncached completions and six replay comparisons, including cache
+hit lengths. The final trial used a paired local AFMKit checkout and
+release executable SHA-256
+`52fc3dcdf63a570b1bfeb8526e92f53355eec5304e6474de78b3c819838989c5`.
+The 18–21 ms median improvement is modest. The test did not establish
+a decode speedup, measure peak memory or exercise concurrent load.
+The servers generated different text on the same prompts.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

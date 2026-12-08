@@ -4132,6 +4132,7 @@ public final class MLXModelService:
                         restoredPrefix: cachedTokenCount, prefillStepSize: params.prefillStepSize,
                         promptSnapshotBackoffTokens: replayBackoff,
                         captureFinalCheckpoint: false,
+                        serialTextReplay: true,
                         checkpoint: { boundary, states, metadata in
                             self.radixCache?.insert(tokens: Array(inputTokens.prefix(boundary)),
                                 layerStates: states, layerMetaStates: metadata,
@@ -5286,6 +5287,7 @@ public final class MLXModelService:
                                     prefillStepSize: params.prefillStepSize,
                                     promptSnapshotBackoffTokens: replayBackoff,
                                     captureFinalCheckpoint: false,
+                                    serialTextReplay: true,
                                     checkpoint: { boundary, states, metadata in
                                         self.radixCache?.insert(tokens: Array(inputTokens.prefix(boundary)),
                                             layerStates: states, layerMetaStates: metadata,

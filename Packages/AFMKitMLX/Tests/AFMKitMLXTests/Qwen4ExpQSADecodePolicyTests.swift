@@ -141,6 +141,39 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
         }
     }
 
+    func testExpertPrefillMatchesUntiledProjectionWithNonuniformWeights() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // One extra route forces the generic, unaligned Metal dispatch.
+        // Compare every column of the common rows, including short expert
+        // runs and a final one-row expert. Exercise all eight packed nibbles.
+        let count = 1032
+        var ids = (0..<(count - 1)).map { UInt32($0 / 17) }
+        ids += [255, 255]
+        let experts = MLXArray(ids)
+        for (k, n) in [(512, 2048), (2048, 512)] {
+            let codes = MLXArray((0..<(n * k / 8)).map { UInt32($0) &* 0x9e3779b9 })
+                .reshaped(1, n, k / 8)
+            let banks = MLXArray((0..<256).map { UInt32($0) &* 0x01010101 }).reshaped(256, 1, 1)
+            let weights = codes + banks
+            let g = MLXArray(0..<(n * k / 64)).asType(.float32).reshaped(1, n, k / 64)
+            let offset = MLXArray(0..<256).asType(.float32).reshaped(256, 1, 1)
+            let scales = ((sin(g * 0.03 + offset) + 2) / 128).asType(.bfloat16)
+            let biases = (cos(g * 0.07 - offset) / 16).asType(.bfloat16)
+            let x = sin(MLXArray(0..<((count + 1) * k)).asType(.float32) * 0.007)
+                .asType(.bfloat16).reshaped(count + 1, 1, k)
+            func project(_ rows: Int) -> MLXArray {
+                gatherQuantizedMM(
+                    x[..<rows], weights, scales: scales, biases: biases,
+                    rhsIndices: experts[..<rows], groupSize: 64, bits: 4, sortedIndices: true)
+            }
+            let reference = project(count + 1)
+            for rows in [1024, count] {
+                XCTAssertTrue(arrayEqual(project(rows), reference[..<rows]).item(Bool.self),
+                              "Projection \(k) to \(n) with \(rows) rows")
+            }
+        }
+    }
+
     func testSortedExpertTilesPreserveRowsAcrossExpertBoundaries() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         // Each expert has a distinct constant weight. Vary the input by row
