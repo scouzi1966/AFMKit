@@ -1,0 +1,471 @@
+# Qwen4-35B-A3B community MLX decode on M3 Ultra
+
+## Hyper-connection benchmark
+
+The test used a 512 GB M3 Ultra and `mlx-community/Qwen4-35B-A3B-4bit`.
+One process served one request at a time. Each engine received a short
+warm-up and three requests with different first words, 4,448–4,449 prompt
+tokens, and 256 generated tokens. Rates below are medians of each server's
+reported prefill and decode rates. Server timing boundaries can differ.
+AFM ran in release mode with thinking off and without speculative decoding.
+The vision comparison loaded the vision tower and sent the same text requests.
+It does not measure image encoding.
+
+| Server | Prefill tokens/s | Decode tokens/s |
+| --- | ---: | ---: |
+| AFM control with new projections disabled | 2,526.54 | 62.29 |
+| AFM optimized | 2,512.86 | 97.62 |
+| AFM optimized repeat | 2,522.95 | 97.95 |
+| AFM optimized with `--vlm` | 2,532.66 | 97.56 |
+| mlx-serve 26.12.2 (earlier run) | 2,835.70 | 127.10 |
+| oMLX 0.8.5 (earlier run) | 2,815.14 | 148.35 |
+
+Client streaming medians were 62.05 and 97.25 tokens/s for the control and
+optimized AFM. Across the warm-up, three long requests and four short
+prompts, the visible output hashes matched the control for both text runs
+and the vision-enabled run. The image probe correctly identified a blue
+circle on the left and a red square on the right. The selected Swift suite
+passed 44 tests, including a direct comparison of the mixed outputs and
+injection gates against native MLX. These checks do not establish general
+model accuracy or speculative decoding parity.
+
+## Source comparison
+
+- [oMLX 0.8.5](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py#L1308)
+  can combine residual update, normalization and the down projection in one
+  launch, then perform the up projection and stream mix in another. Its
+  [decoder](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py#L4940)
+  submits the first six layers individually and then every third layer.
+  Its attention prologue can group Q, K, V and index projections.
+- [mlx-serve 26.12.2](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/sdk/blocks/hc/hc_decode2.zig)
+  splits the down projection by stream. Its second kernel combines the
+  partial sums before applying the activation and mixing streams. Its
+  [serial decode](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/plugins/qwen4_exp/forward.zig#L2194)
+  defaults to no intermediate layer submissions.
+- These are available source paths. The benchmark did not trace which
+  specializations the competitor binaries selected. Copying either submission
+  schedule into the first AFM kernel experiment changed decode by less than
+  1.1 tokens/s. Combining the down and injection work had a much larger effect.
+
+## AFM implementation
+
+The community conversion stores 256 low-rank rows and four injection rows
+together. AFM's loader exposes separate slices. One Metal kernel now reads
+both slices, applies SiLU to the low-rank output and computes the four
+injection gates. The next kernel combines the up projection, sigmoid and
+stream mean. Normalization retains its existing path. Both kernels use
+the existing BF16 sigmoid table. The four-value input sums round in BF16
+before FP32 accumulation. Promoting those operands early changed the
+generated text on all four benchmark requests.
+
+The fast path requires a single BF16 token, four 2,048-wide streams,
+rank 256 and affine 4-bit weights with groups of 64. It returns to the
+existing graph for other layouts and explicit verification policies.
+Set `AFM_QWEN4_HC_DECODE=0` before launching AFM to reproduce the control.
+No new CLI options or weight conversion are needed.
+
+An isolated test measured 62.30 tokens/s for the control, 85.81 when only
+using the fused injection result and 97.65 with both kernels. Independently
+packing the GDN, attention and shared-expert input projections reduced
+throughput to 94.92 with both kernels, so this change was dropped.
+
+## Sparse attention and shared expert follow-up
+
+The control keeps the hyper-connection optimizations above and disables
+only the three changes below. Measurements use the same settings as above,
+with 150, 400 or 800 repetitions in the request generator. No prompt tokens
+were cached. Each rate is the server median of three 256-token completions.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,471.27 | 108.82 |
+| 1,698–1,699 | Optimized | 2,510.71 | 110.93 |
+| 4,448–4,449 | Control | 2,520.91 | 97.70 |
+| 4,448–4,449 | Optimized | 2,525.60 | 102.66 |
+| 4,448–4,449 | Optimized repeat | 2,513.26 | 102.55 |
+| 4,448–4,449 | Optimized with `--vlm` | 2,531.74 | 102.53 |
+| 8,848–8,849 | Control | 2,416.05 | 97.04 |
+| 8,848–8,849 | Optimized | 2,448.52 | 100.40 |
+
+At 4,448–4,449 input tokens, client streaming decode rose from 97.33 to
+102.27 tokens/s. Visible text hashes matched each corresponding control
+at all three lengths, including the additional JSON, Swift, arithmetic and
+translation requests. The image probe identified both objects in order.
+All 55 selected tests passed, including comparisons for partial blocks,
+capacity-strided KV storage, tied scores and the shared expert gate.
+
+- The shared expert gate uses a dedicated single-SIMD affine 4-bit kernel
+  for a 2,048-wide BF16 token with group size 64.
+- Once more than 512 complete four-token blocks exist, the 16-query-head,
+  two-KV-head path can dispatch the 32 softmax chains per head separately.
+  A second kernel merges FP32 partials in the original reduction order.
+- Short singleton selection scans four eight-bit digits, keeping the same
+  score bias and tie order. Beyond 2,048 visible blocks the wide selector
+  remains active. This is separate from the optional fused scoring kernel.
+
+To reproduce this control, prefix the server invocation with
+`AFM_QWEN4_BYTE_RADIX=0 AFM_QWEN4_SPLIT_QSA=0 AFM_QWEN4_SHARED_GATE=0`.
+To reproduce the shorter or longer trials, change the 400 in the prompt
+generator to 150 or 800. Keep the default prefill step for parity.
+In an earlier screen, `--prefill-step-size 4096` increased prefill from
+2,533 to 2,742 tokens/s but changed all three long completions. The
+default and explicit CLI override behavior remain unchanged.
+
+## Overlapping prefill with graph construction
+
+AFM submits the intermediate stream or its pending residual components
+after every four layers, allowing Metal to begin work while Swift builds
+the next group. The default applies to single-request BF16 prefill with
+40 layers, an 8,192-wide stream and at least 128 tokens in the current
+chunk. Decode, compiled traces and MTP verification retain their previous
+schedules. The CLI prefill step and prompt boundaries are unchanged.
+
+For the control, start the same binary with
+`AFM_QWEN4_PREFILL_ASYNC_LADDER=0`. Leave the earlier optimizations on.
+The measurements below use the same M3 Ultra and request generator.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,506.02 | 111.01 |
+| 1,698–1,699 | Overlap | 2,546.58 | 111.15 |
+| 4,448–4,449 | Control | 2,520.90 | 102.54 |
+| 4,448–4,449 | Overlap | 2,603.00 | 102.86 |
+| 4,448–4,449 | Overlap repeat | 2,600.32 | 102.95 |
+| 4,448–4,449 | Overlap with `--vlm` | 2,605.34 | 102.49 |
+| 8,848–8,849 | Control | 2,448.60 | 100.17 |
+| 8,848–8,849 | Overlap | 2,511.31 | 100.63 |
+
+The middle prompt gained 3.3% in prefill. Decode differences were under
+0.5% at each length. All 56 selected tests passed. The visible output
+hashes matched each paired control across the warm-up, all long requests
+and four additional prompts. A separate image request identified a blue
+circle on the left and a red square on the right. The vision row above
+measures text requests with the tower loaded.
+
+## Parallel hyper-connection decode
+
+The 256 down-projection rows and four injection rows each span 8,192
+inputs. The new kernel assigns a 512-thread group to each row. It stores
+FP32 partials in threadgroup memory, then uses the first 32 threads to
+accumulate them in the previous lane order. This preserves the different
+16-value and eight-value dot products for down and injection.
+
+On the same M3 Ultra, start the server with `AFM_QWEN4_PARALLEL_HC=0`
+for the previous kernel. Leave prefill overlap and the other optimizations
+enabled. The server rates below are medians of three uncached requests per
+configuration after warm-up, without MTP.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,555.06 | 111.07 |
+| 1,698–1,699 | Parallel | 2,568.14 | 129.88 |
+| 4,448–4,449 | Control | 2,603.80 | 103.03 |
+| 4,448–4,449 | Parallel | 2,601.13 | 118.47 |
+| 4,448–4,449 | Parallel repeat | 2,605.08 | 118.53 |
+| 4,448–4,449 | Parallel with `--vlm` | 2,603.39 | 118.35 |
+| 8,848–8,849 | Control | 2,512.83 | 100.51 |
+| 8,848–8,849 | Parallel | 2,511.70 | 115.81 |
+
+At the middle length decode improved 15.0%. Client streaming medians
+rose from 102.64 to 118.02 tokens/s. All 56 selected tests passed,
+including equality checks for the mix and injection gates against the
+previous kernel and native MLX. All sampled text hashes matched their
+paired controls. The vision row uses text with the tower loaded. A
+separate image request identified both colored shapes in order.
+
+A separate experiment co-scheduled the shared expert with the eight
+routed experts. The best variant reached 103.66 tokens/s against 103.00
+with the previous projection kernel. This experiment was dropped.
+
+## Compiled normalization and linear attention
+
+The largest gain in this round came from matching the exact constants in
+MLX's generated Metal. For 2,048-wide groups, the vendored MLX compiler
+prints the reciprocal as `0.0004882812` in the traced graph. The eager path
+uses `0.00048828125`. Using the eager reciprocal or contracting the multiply
+and epsilon addition changed all four sampled completions in the compiled
+path. The new kernel uses the printed value only for the compiled BF16
+single-token MLP read with four streams and epsilon 1e-6. Recheck the
+compiled normalization regression test when updating MLX.
+
+The second change combines convolution, activation, Q/K normalization,
+gates and the recurrent update on the 16-key-head, 32-value-head decode
+path. The [mlx-serve recurrence](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/kernels/gdn/decode_k1.metal)
+inspired the scheduling. AFM keeps its BF16 L2 normalization and FP32
+state update. Each 16-row group prepares its own inputs, and one group
+per channel writes the rolling convolution history.
+
+The [mlx-serve sparse attention kernel](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/kernels/attention/qsa_decode_parts.metal)
+loads blocks of K/V ahead of the softmax update. The
+[oMLX up projection](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py#L213)
+partitions the four streams across threads. Neither strategy produced
+a consistent gain in the AFM experiments. Direct sigmoid evaluation
+and a paired A/B projection were also dropped.
+
+Use `AFM_QWEN4_COMPILED_HC_NORM=0 AFM_QWEN4_FUSED_RECURRENCE=0` before
+the server command for the prior control. Each switch disables just the
+named optimization. Rates are server medians for three uncached prompts
+after warm-up with MTP and thinking disabled.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,567.16 | 129.85 |
+| 1,698–1,699 | Both | 2,560.35 | 141.50 |
+| 4,448–4,449 | Control | 2,602.27 | 118.55 |
+| 4,448–4,449 | Recurrence only | 2,604.15 | 120.15 |
+| 4,448–4,449 | Normalization only | 2,602.62 | 125.68 |
+| 4,448–4,449 | Both | 2,609.21 | 127.48 |
+| 4,448–4,449 | Both, repeat | 2,605.15 | 126.28 |
+| 4,448–4,449 | Both with `--vlm` | 2,605.71 | 127.57 |
+| 8,848–8,849 | Control | 2,513.32 | 115.84 |
+| 8,848–8,849 | Both | 2,514.06 | 124.41 |
+
+Client streaming decode rose from 118.09 to 127.00 tokens/s at the
+middle length. All 58 selected tests passed, including comparison to
+the traced mean over 32 inputs and exact output, convolution history
+and recurrent state comparisons across four successive steps. All
+paired text hashes matched in the sample. Vision timing used text with
+the tower loaded. A separate image request identified both shapes in
+the correct order. These tests do not establish MTP performance.
+
+## Packed expert routing and expert-aligned prefill
+
+For the BF16 top-eight path, one sort now provides both the expert IDs
+and the inverse permutation. A vector gather copies the selected token
+rows. After the down projection, a kernel reads those rows in the original
+route order, multiplies by the scores and sums in BF16. This avoids two
+32 MiB intermediate arrays per layer for a 1,024-token chunk. That figure
+describes tensor sizes, not measured peak memory savings. The reduction
+follows the scheduling idea in [mlx-serve's expert kernel](https://github.com/ddalcu/mlx-serve/blob/c05df81c58d671a718e067b63ebba7e2d2f86f6d/src/kernels/moe/verify_expert_reduce.metal).
+AFM handles four columns per thread. The Swift dispatch requires batch
+one, 32–8,192 rows and the matching community projections. Verification
+and single-token decode skip this dispatch.
+
+The vendored MLX Metal backend normally computes a full matrix tile for
+each expert touching that tile. AFM starts a new sequence of 16-row
+windows at each expert boundary. Each threadgroup owns window starts in
+its original row interval. The last load stays within the input and only
+the owned rows are written. This uses sorted IDs without padding or
+changing the reduction over the input channels. The JIT specialization
+applies to any matching sorted 256-expert affine 4-bit group-64 BF16
+projection between 2,048 and 512 channels, in either direction, with
+at least 1,024 routed rows divisible by 16. The NAX path is unchanged.
+
+In a same-run screen at 4,448–4,449 tokens the control reached 2,607.98
+prefill tokens/s, packed routing alone reached 2,643.58, and the combined
+path reached 2,706.29. Increasing the tile height to 32 rows dropped
+throughput to 2,300.79. Only the 16-row schedule was retained.
+
+To reproduce the earlier control, prefix the server command below with
+`AFM_QWEN4_PREFILL_REDUCE=0 AFM_QWEN4_EXPERT_TILES=0`. Either variable
+can be used independently. For the shorter and longer workloads change
+the repetition count in the client from 400 to 150 and 800 respectively.
+
+The final release build produced these server medians on the M3 Ultra
+after one warm-up and three uncached requests per configuration. Each
+request generated 256 tokens at temperature zero with thinking and MTP
+off. The vision row uses text with the vision tower loaded.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,551.54 | 141.82 |
+| 1,698–1,699 | Optimized | 2,639.95 | 142.18 |
+| 4,448–4,449 | Control | 2,604.75 | 127.46 |
+| 4,448–4,449 | Optimized | 2,704.81 | 127.27 |
+| 4,448–4,449 | Optimized, repeat | 2,705.60 | 127.30 |
+| 4,448–4,449 | Optimized with `--vlm` | 2,709.97 | 127.80 |
+| 8,848–8,849 | Control | 2,514.98 | 124.45 |
+| 8,848–8,849 | Optimized | 2,608.06 | 124.19 |
+
+All paired visible text hashes matched, including the repeat and the
+vision-enabled requests. The separate image probe returned a blue circle
+on the left and a red square on the right. The new Swift tests compare
+the packed rows, inverse permutation and weighted result to MLX, and
+check expert boundaries in both projection directions. Run them with
+`swift test --filter Qwen4ExpQSADecodePolicyTests`.
+
+## Single-token expert routing and sparse selection
+
+The [oMLX router](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/qwen35_moe_router.py#L402)
+spreads the unquantized expert projection across more of the GPU. AFM
+uses one SIMD group for each of the 256 rows of the 2,048-wide BF16
+matrix and keeps the original MLX lane arithmetic. The top-eight kernel
+then packs each BF16 logit and its reverse expert index into an integer
+key. A SIMD maximum picks the highest logit, breaking ties in favor of
+the lower index. The kernel preserves BF16 probability rounding and
+the original summation order.
+
+For 513–4,096 visible four-token blocks and a 512-block budget, the
+selector keeps up to four consecutive scores per thread. It applies
+the index bias, finds the cutoff in four byte passes and packs the
+counts above and at that cutoff into one prefix scan. This emits IDs
+in cache order. Other sizes retain the previous selector.
+
+To reproduce the control, set all three variables before launching AFM.
+Each one can also disable its optimization independently.
+
+```sh
+export AFM_QWEN4_ROUTER_PROJECTION=0
+export AFM_QWEN4_REGISTER_ROUTER=0
+export AFM_QWEN4_COMPACT_QSA=0
+```
+
+Run the optimized build in a fresh shell without these overrides. Use
+the client below with 150, 400 or 800 repetitions for the three lengths.
+The table reports release server medians from three uncached 256-token
+requests after a warm-up. Thinking and MTP were disabled. The vision
+row measures text with the vision tower loaded.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,646.07 | 142.02 |
+| 1,698–1,699 | Optimized | 2,640.79 | 144.56 |
+| 4,448–4,449 | Control | 2,705.42 | 127.50 |
+| 4,448–4,449 | Optimized | 2,709.23 | 131.41 |
+| 4,448–4,449 | Optimized repeat | 2,711.64 | 131.10 |
+| 4,448–4,449 | Optimized with `--vlm` | 2,700.26 | 131.11 |
+| 8,848–8,849 | Control | 2,610.11 | 124.33 |
+| 8,848–8,849 | Optimized | 2,604.62 | 130.41 |
+
+The corresponding client streaming median for the middle length rose
+from 127.01 to 130.90 tokens/s. All 63 selected Swift tests passed.
+The new checks compare the projection with MLX Linear, expert IDs and
+scores with the previous router, and selected blocks with the biased
+radix reference at nine widths, including tied and near-tied scores.
+Run them with `swift test --filter Qwen4ExpQSADecodePolicyTests`.
+All paired visible output hashes matched. A separate image request
+identified the blue circle and red square in the correct order.
+
+## Quantized expert decode
+
+The [oMLX routed expert implementation](https://github.com/jundot/omlx/blob/318f6c65e1ba74772233e67b0c0e1b094f5ba96c/omlx/patches/qwen35_moe_routed_decode.py#L110)
+uses two rows per SIMD group for its single-token down projection.
+On this M3 Ultra, AFM also benefited from two down rows. One row
+worked better for the gate and up projections. The new Metal kernels
+unpack four weights at a time while retaining AFM's four FP32
+accumulators, lane order, BF16 activation and eight-way score reduction.
+Only Qwen4's one-token, eight-route, group-64 affine path with 256
+experts and 2,048 by 512 projections requests these routed kernels.
+Prefill and speculative verification retain their existing dispatch.
+
+The shared expert computes its scalar gate, gate and up projections
+and SwiGLU in one launch. A second launch computes its down projection
+and applies the scalar gate. Leaving the final addition separate allows
+the shared branch to run independently of the routed branch.
+
+To reproduce the control, prefix the server command below with
+`AFM_QWEN4_EXPERT_DECODE=0 AFM_QWEN4_SHARED_DECODE=0`. The first
+setting disables the routed change and the second disables the shared
+change. Use 150, 400 or 800 repetitions in the client below. The table
+reports release server medians after one warm-up and three uncached
+requests of 256 generated tokens each. Thinking and MTP were off.
+The vision row uses text with the vision tower loaded.
+
+| Prompt tokens | Mode | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Control | 2,630.71 | 142.92 |
+| 1,698–1,699 | Both | 2,636.81 | 150.54 |
+| 4,448–4,449 | Control | 2,698.89 | 129.36 |
+| 4,448–4,449 | Routed only | 2,697.35 | 134.69 |
+| 4,448–4,449 | Shared only | 2,693.78 | 130.96 |
+| 4,448–4,449 | Both | 2,701.09 | 134.45 |
+| 4,448–4,449 | Both, repeat | 2,698.71 | 135.40 |
+| 4,448–4,449 | Both with `--vlm` | 2,699.99 | 135.30 |
+| 8,848–8,849 | Control | 2,595.41 | 128.97 |
+| 8,848–8,849 | Both | 2,596.67 | 134.24 |
+
+Most of the measured improvement came from routed experts. At the middle
+length the two combined runs bracket the routed-only result, so this
+sample cannot establish an additional gain from the shared path there.
+All 65 selected Swift tests passed, including exact comparisons of both
+routed stages against the prior kernels and the shared branch against
+composed MLX operations. Run those checks with
+`swift test --filter Qwen4ExpQSADecodePolicyTests`. All paired visible
+text hashes matched. A separate image probe identified the blue circle
+on the left and the red square on the right.
+
+## Single-token attention and recurrent projections
+
+For the community Qwen4 text backbone, a Metal SIMD group now computes
+one output row of selected affine 4-bit projections during compiled
+single-token decode. Each lane processes 16 inputs at a time, preserving
+MLX's four-term BF16 sums and FP32 accumulation order. The kernel requires
+BF16 input and quantization parameters, group size 64, no linear bias and
+one of four supported weight shapes. Prefill, batches and verification
+retain their existing dispatch. Set `AFM_QWEN4_SINGLETON_QMV=0` before
+starting AFM to run the same build with this path disabled.
+
+The M3 Ultra run used the release CLI from `935002e` with a local
+AFMKit checkout. The previous binary used AFMKit `8fc748e`. The disabled
+and enabled rows use the same new executable. The prompt below uses
+150, 400 or 800 repetitions after warm-up. Each row is the median of
+three uncached 256-token completions with thinking and MTP off.
+
+| Prompt tokens | Configuration | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| 1,698–1,699 | Disabled | 2,555.05 | 151.56 |
+| 1,698–1,699 | Enabled | 2,645.92 | 155.39 |
+| 4,448–4,449 | Previous binary | 2,694.18 | 136.76 |
+| 4,448–4,449 | Enabled | 2,710.88 | 139.43 |
+| 4,448–4,449 | Enabled with `--vlm` | 2,696.63 | 138.80 |
+| 4,448–4,449 | Enabled repeat | 2,696.16 | 139.75 |
+| 4,448–4,449 | Disabled | 2,696.60 | 137.15 |
+| 4,448–4,449 | oMLX 0.8.5 | 2,803.87 | 148.11 |
+| 8,848–8,849 | Enabled | 2,578.52 | 138.40 |
+| 8,848–8,849 | Disabled | 2,610.92 | 136.19 |
+
+The same-binary decode gains ranged from 1.6% to 2.5%. Prefill varied
+in both directions. At the middle length the client measured 138.90
+and 139.22 tokens/s for AFM and 147.60 for oMLX. The engines produced
+different text, so the comparison covers throughput on the same prompts.
+
+All 66 selected Swift tests passed. The new test compares all four
+shapes with native MLX for four input patterns each and checks fallback
+for two-token inputs. Visible text matched within every AFM pair. The
+previous binary, new binary and vision-enabled run also matched on four
+short checks. A separate image request identified the blue circle on
+the left and the red square on the right.
+
+## Reproduce the AFM requests
+
+With the paired release build of maclocal-api, start the text server.
+Repeat with `--vlm` appended after stopping the first process.
+
+```sh
+afm mlx -m mlx-community/Qwen4-35B-A3B-4bit --no-think --verbose --hostname 127.0.0.1 --port 8080
+```
+
+Run this in a second terminal. Compare output hashes for the same prompt
+across builds. A hash match only covers the visible text in this sample.
+
+```sh
+python3 - <<'PY'
+import hashlib, json, statistics, urllib.request as u
+url = "http://127.0.0.1:8080/v1/"
+model = json.load(u.urlopen(url + "models"))["data"][0]["id"]
+prompt = "Write a detailed Swift tutorial on sorting algorithms with five complete code examples. Include a discussion of complexity after every example."
+rates = []
+for i, word in enumerate(["Warm", "Alpha", "Bravo", "Charlie"]):
+    text = word + "\n" + "The quick brown fox jumps over the lazy dog.\n" * (400 if i else 0) + prompt
+    body = dict(model=model, messages=[dict(role="user", content=text)], temperature=0,
+                max_tokens=256, stream=True, stream_options=dict(include_usage=True),
+                chat_template_kwargs=dict(enable_thinking=False))
+    req = u.Request(url + "chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    content, usage = "", {}
+    with u.urlopen(req, timeout=180) as response:
+        for line in response:
+            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                continue
+            chunk = json.loads(line[5:])
+            usage = chunk.get("usage") or usage
+            for choice in chunk.get("choices", []):
+                content += choice.get("delta", {}).get("content") or ""
+    assert content and usage["completion_tokens"] == 256
+    assert usage.get("prompt_tokens_details", {}).get("cached_tokens", 0) == 0
+    r = usage["prompt_tokens_per_second"], usage["completion_tokens_per_second"]
+    print(word, usage["prompt_tokens"], r, hashlib.sha256(content.encode()).hexdigest())
+    if i:
+        rates.append(r)
+print("Median prefill and decode", *map(statistics.median, zip(*rates)))
+PY
+```

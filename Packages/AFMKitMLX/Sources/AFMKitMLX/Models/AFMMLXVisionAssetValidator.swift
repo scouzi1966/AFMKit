@@ -158,6 +158,7 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
                 .replacingOccurrences(of: "-", with: "")
             return (normalized.hasPrefix("qwen35")
                 || normalized.hasPrefix("qwen4exp")
+                || normalized.hasPrefix("qwen4moe")
                 || normalized.hasPrefix("glm5next"))
                 && normalized.hasSuffix("forconditionalgeneration")
         }
@@ -167,6 +168,7 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
         canonicalModelType == "qwen3_5"
             || canonicalModelType == "qwen3_5_moe"
             || canonicalModelType == "qwen4_exp"
+            || canonicalModelType == "qwen4_moe"
     }
 
     private static func hasCoherentQwenVisionDimensions(
@@ -232,6 +234,15 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
         let selectedURL = FileManager.default.fileExists(atPath: preprocessor.path)
             ? preprocessor
             : processor
+        // The community processor ships image geometry without processor_class.
+        if canonicalModelType == "qwen4_moe" {
+            guard let data = try? Data(contentsOf: selectedURL),
+                  let processor = try? JSONDecoder().decode(
+                    Qwen3VLProcessorConfiguration.self, from: data),
+                  isRuntimeCompatibleQwenProcessor(processor, config: config)
+            else { return nil }
+            return "Qwen3VLProcessor"
+        }
         guard let data = try? Data(contentsOf: selectedURL),
               let baseConfig = try? JSONDecoder().decode(
                   BaseProcessorConfiguration.self,
@@ -470,7 +481,8 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
         if requiresCompleteGLMTower {
             return name.hasPrefix("vision_model.") || name.hasPrefix("model.visual.")
         }
-        return name.hasPrefix("vision_tower.") || name.hasPrefix("vision_model.")
+        return name.hasPrefix("vision_tower.") || name.hasPrefix("model.vision_tower.")
+            || name.hasPrefix("vision_model.")
             || name.hasPrefix("model.visual.")
     }
 
@@ -479,6 +491,7 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
     }
 
     private static func normalizedVisionTensorName(_ name: String) -> String {
+        if name.hasPrefix("model.vision_tower.") { return String(name.dropFirst(6)) }
         if name.hasPrefix("model.visual.") {
             return "vision_tower." + name.dropFirst("model.visual.".count)
         }
@@ -651,6 +664,19 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
                 return false
             }
             guard hasQuantizedRepresentation else {
+                // Qwen4 community exports flatten the raw C,T,H,W kernel.
+                if config["model_type"] as? String == "qwen4_moe",
+                   weightName == "vision_tower.patch_embed.proj.weight",
+                   metadata.shape.count == 2 {
+                    guard ["BF16", "F16", "F32"].contains(metadata.dtype),
+                          logicalShape.count == 5,
+                          let area = multiplied(logicalShape[2], by: logicalShape[3]),
+                          let volume = multiplied(area, by: logicalShape[1]),
+                          let width = multiplied(volume, by: logicalShape[4]),
+                          metadata.shape == [logicalShape[0], width]
+                    else { return false }
+                    continue
+                }
                 guard matchesUnquantizedQwenShape(
                     metadata.shape,
                     logicalShape: logicalShape,
@@ -850,8 +876,7 @@ public final class AFMMLXVisionAssetValidator: @unchecked Sendable {
               let header = try? handle.read(upToCount: Int(headerSize)),
               header.count == Int(headerSize),
               let object = try? JSONSerialization.jsonObject(with: header) as? [String: Any],
-              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let fileSize = (attributes[.size] as? NSNumber)?.uint64Value
+              let fileSize = try? handle.seekToEnd()
         else { return nil }
         let payloadStart = UInt64(8) + headerSize
         guard payloadStart <= fileSize else { return nil }

@@ -93,6 +93,17 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
             verificationPolicy: verificationPolicy)
     }
 
+    /// Bind the sidecar to this container's text trunk. Media stays on VLM decode.
+    public func makeSidecarMTPGenerator(
+        path: String, depth: Int, groupSize: Int, bits: Int, mode: QuantizationMode,
+        verificationPolicy: MTPVerificationPolicy
+    ) throws -> Qwen4ExpMTPGenerator {
+        let head = try languageModel.loadMTPHead(
+            sidecarPath: path, groupSize: groupSize, bits: bits, mode: mode)
+        return Qwen4ExpMTPGenerator(
+            model: languageModel, head: head, depth: depth, verificationPolicy: verificationPolicy)
+    }
+
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {
         languageModel.newCache(parameters: parameters)
     }
@@ -273,7 +284,7 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
         // Native MLX checkpoints use vision_tower.; HF/converted overlays
         // also use model.visual. Preserve those weights rather than silently
         // leaving the vision tower at its randomly initialized parameters.
-        let visionPrefixes = ["vision_tower.", "model.visual.", "visual."]
+        let visionPrefixes = ["vision_tower.", "model.vision_tower.", "model.visual.", "visual."]
         var visionWeights = [String: MLXArray]()
         for prefix in visionPrefixes {
             for (key, value) in weights where key.hasPrefix(prefix) {
@@ -283,6 +294,14 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
                     visionWeights[normalizedKey] = value
                 }
             }
+        }
+        let patch = "patch_embed.proj.weight"
+        let v = config.visionConfig
+        if let w = visionWeights[patch], w.ndim == 2,
+           w.shape == [v.hiddenSize, v.inChannels * v.temporalPatchSize * v.patchSize * v.patchSize] {
+            // Restore raw Conv3D axes before the shared sanitizer moves channels last.
+            visionWeights[patch] = w.reshaped(
+                [v.hiddenSize, v.inChannels, v.temporalPatchSize, v.patchSize, v.patchSize])
         }
         for (key, value) in visionModel.sanitize(weights: visionWeights) {
             result["vision_tower.\(key)"] = value

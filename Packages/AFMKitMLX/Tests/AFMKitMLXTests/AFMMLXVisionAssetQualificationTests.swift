@@ -457,6 +457,32 @@ final class AFMMLXVisionAssetQualificationTests: XCTestCase {
         }
     }
 
+    func testCommunityFlatPatchRequiresExactWidth() throws {
+        for width in [24, 23] {
+            let directory = try makeModelDirectory()
+            var config = Self.fixtureConfiguration()
+            config["model_type"] = "qwen4_moe"
+            config["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+            var text = try XCTUnwrap(config["text_config"] as? [String: Any])
+            text["model_type"] = "qwen4_moe_text"
+            config["text_config"] = text
+            try Self.writeJSON(config, to: directory.appendingPathComponent("config.json"))
+            try rewriteVisionShard(in: directory, metadata: [
+                "vision_tower.patch_embed.proj.weight": ("BF16", [32, width])
+            ])
+            let assets = try qualify(directory)
+            XCTAssertEqual(assets.isAssetUsable, width == 24)
+            let architecture = AFMMLXModelArchitecturePreflight(
+                modelID: "community", modelType: "qwen4_moe", canonicalModelType: "qwen4_moe",
+                isVisionConfiguration: true, requiresVisionModelFactory: false)
+            XCTAssertEqual(AFMMLXModelFactoryPolicy.initialFactory(
+                forceVLM: false, architecture: architecture, visionQualification: assets), .llm)
+            XCTAssertEqual(AFMMLXModelFactoryPolicy.initialFactory(
+                forceVLM: true, architecture: architecture, visionQualification: assets),
+                width == 24 ? .vlm : .llm)
+        }
+    }
+
     func testQwenPatchEmbeddingAcceptsRuntimeAndRawConv3DLayouts() throws {
         let layouts = [
             [32, 2, 2, 2, 3],

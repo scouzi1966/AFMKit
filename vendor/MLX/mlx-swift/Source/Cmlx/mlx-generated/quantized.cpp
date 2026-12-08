@@ -2521,6 +2521,41 @@ template <
   scales += transpose ? y_col_long * K_g : y_col / group_size;
   biases += transpose ? y_col_long * K_g : y_col / group_size;
 
+#ifdef AFM_EXPERT_TILES
+  // Each group owns expert-local windows whose first row is in this
+  // global tile. Skip the prefix already covered by the preceding group.
+  // A run starting at row r has window starts at r + i * BM.
+  const int tile_end = y_row + BM;
+  int cursor = y_row;
+  if (y_row > 0 && indices[y_row - 1] == indices[y_row]) {
+    const uint id = indices[y_row];
+    int lo = 0, hi = y_row;
+    while (lo < hi) {
+      int mid = lo + (hi - lo) / 2;
+      if (indices[mid] < id) lo = mid + 1;
+      else hi = mid;
+    }
+    const int limit = y_row + (lo % BM);
+    while (cursor < limit && indices[cursor] == id) ++cursor;
+  }
+  const device T* input_origin = x;
+  device T* output_origin = y;
+  while (cursor < tile_end) {
+    const uint index = indices[cursor];
+    // Clamp the final full load to valid memory. A sliced store writes
+    // only the rows of this expert that this group owns.
+    const int origin = min(cursor, M - BM);
+    const short offset = short(cursor - origin);
+    const int end = origin + BM;
+    if (indices[end - 1] == index) cursor = end;
+    else {
+      ++cursor;
+      while (cursor < end && indices[cursor] == index) ++cursor;
+    }
+    const short offset_next = short(cursor - origin);
+    x = input_origin + size_t(origin - y_row) * K;
+    y = output_origin + size_t(origin - y_row) * N;
+#else
   // Do as many matmuls as necessary
   uint32_t index;
   short offset;
@@ -2539,6 +2574,7 @@ template <
         break;
       }
     }
+#endif
     threadgroup_barrier(mem_flags::mem_none);
 
     // Prepare threadgroup mma operation

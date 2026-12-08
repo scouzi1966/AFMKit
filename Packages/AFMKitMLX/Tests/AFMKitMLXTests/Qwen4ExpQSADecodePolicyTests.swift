@@ -1,9 +1,273 @@
+@testable import MLXLMCommon
 @testable import MLXLLM
 import MLX
+import MLXNN
 @testable import AFMKitMLX
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testCommunitySingletonProjectionMatchesMLX() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for (n, k) in [(512, 2048), (4096, 2048), (8192, 2048), (2048, 4096)] {
+            let indices = MLXArray(0..<(n * k)).asType(.float32)
+            let weight = (sin(indices * 0.017) / Float(32)).asType(.bfloat16)
+            let q = QuantizedLinear(weight: weight.reshaped(n, k), bias: nil, groupSize: 64, bits: 4)
+            let column = MLXArray(0..<k).asType(.float32)
+            for seed: Float in [0.003, 0.128, 0.679, 1.66] {
+                let x = cos(column * seed).asType(.bfloat16).reshaped(1, 1, k)
+                let result = try XCTUnwrap(Qwen4SingletonProjection.call(q, x))
+                XCTAssertTrue(arrayEqual(result, q(x)).item(Bool.self), "Projection \(n)x\(k)")
+            }
+            XCTAssertNil(Qwen4SingletonProjection.call(q, MLXArray.zeros([1, 2, k], dtype: .bfloat16)))
+        }
+    }
+
+    func testCommunityExpertVectorsMatchBothDecodeStages() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // Only the eight accessed experts are needed for the two kernel comparisons.
+        func bank(_ n: Int, _ k: Int, _ seed: Float) -> [MLXArray] {
+            let index = MLXArray(0..<(8 * n * k)).asType(.float32)
+            let weight = (sin(index * seed) / Float(32)).asType(.bfloat16).reshaped(8, n, k)
+            let q = MLX.quantized(weight, groupSize: 64, bits: 4)
+            return [q.0, q.1, q.2!]
+        }
+        let gate = bank(512, 2048, 0.0321)
+        let up = bank(512, 2048, 0.0147)
+        let down = bank(2048, 512, 0.0079)
+        let ids = MLXArray([UInt32(5), 7, 1, 4, 0, 6, 3, 2])
+        let scores = MLXArray([Float(0.3), 0.2, 0.15, 0.1, 0.1, 0.05, 0.05, 0.05]).asType(.bfloat16)
+        let index = MLXArray(0..<2048).asType(.float32)
+        for f: Float in [0.0147, 0.0321, 0.073, 0.34, 0.77, 1.97] {
+            let x = cos(index * f).asType(.bfloat16)
+            let inputs = [x] + gate + up + [ids, QwenAffineMoEKernels.sigmoidTableBF16]
+            let reference = QwenAffineMoEKernels.gateUpKernel(
+                inputs, template: [("T", x.dtype), ("INPUT", 2048), ("OUTPUT", 512),
+                                   ("GROUP_SIZE", 64), ("BITS", 4)],
+                grid: (32, 512, 8), threadGroup: (32, 8, 1),
+                outputShapes: [[8, 512]], outputDTypes: [x.dtype])[0]
+            let actual = QwenAffineMoEKernels.communityGateUp(inputs)
+            XCTAssertTrue(arrayEqual(reference, actual).item(Bool.self))
+            let reduction = [reference] + down + [ids, scores]
+            let expected = QwenAffineMoEKernels.downReduceKernel(
+                reduction, template: [("T", x.dtype), ("INPUT", 512), ("OUTPUT", 2048),
+                                      ("GROUP_SIZE", 64), ("BITS", 4), ("TOP_K", 8), ("ROWS", 4)],
+                grid: (512 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype])[0]
+            XCTAssertTrue(arrayEqual(expected, QwenAffineMoEKernels.communityDown(reduction)).item(Bool.self))
+        }
+    }
+
+    func testCommunitySharedExpertMatchesComposedMLX() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        func projection(_ n: Int, _ k: Int, _ seed: Float) -> QuantizedLinear {
+            let indices = MLXArray(0..<(n * k)).asType(.float32)
+            let weight = (sin(indices * seed) / Float(32)).asType(.bfloat16)
+            return QuantizedLinear(weight: weight.reshaped(n, k), bias: nil, groupSize: 64, bits: 4)
+        }
+        let gate = projection(512, 2048, 0.0123)
+        let up = projection(512, 2048, 0.0311)
+        let down = projection(2048, 512, 0.0017)
+        let score = projection(1, 2048, 0.0153)
+        let index = MLXArray(0..<2048).asType(.float32)
+        for f: Float in [0.0123, 0.02, 0.077, 0.17, 0.31, 0.63, 1.13] {
+            let x = cos(index * f).asType(.bfloat16).reshaped(1, 1, 2048)
+            let shared = sigmoid(score(x)) * down(silu(gate(x)) * up(x))
+            for routed in [MLXArray.zeros(x.shape, dtype: .bfloat16), x] {
+                let result = try XCTUnwrap(Qwen4SharedDecode.call(
+                    x, routed: routed, gate: gate, up: up, down: down, score: score))
+                XCTAssertEqual(result.shape, x.shape)
+                XCTAssertTrue(arrayEqual(result, routed + shared).item(Bool.self))
+            }
+        }
+        let batch = MLXArray.zeros([1, 2, 2048], dtype: .bfloat16)
+        XCTAssertNil(Qwen4SharedDecode.call(
+            batch, routed: batch, gate: gate, up: up, down: down, score: score))
+    }
+
+    func testCommunityRouterProjectionMatchesLinear() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let index = MLXArray(0..<(256 * 2048)).asType(.float32)
+        let weight = (sin(index * 0.0031) / Float(32)).asType(.bfloat16).reshaped(256, 2048)
+        let gate = Linear(weight: weight)
+        for frequency: Float in [0.01, 0.13, 0.29, 0.79, 1.03, 1.79] {
+            let x = cos(index[..<2048] * frequency).asType(.bfloat16).reshaped(1, 1, 2048)
+            let actual = try XCTUnwrap(Qwen4RouterProjection.call(x, gate))
+            XCTAssertTrue(arrayEqual(actual, gate(x)).item(Bool.self))
+        }
+        XCTAssertNil(Qwen4RouterProjection.call(
+            MLXArray.zeros([1, 2, 2048], dtype: .bfloat16), gate))
+    }
+
+    func testCommunityRegisterRouterMatchesOriginal() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for seed in 0..<64 {
+            var values = (0..<256).map { Float(($0 * seed) % 41 - 20) / 8 }
+            if seed == 1 { values = (0..<256).map { $0 % 2 == 0 ? -0.0 : 0.0 } }
+            if seed > 31 { values = (0..<256).map { sin(Float($0 * seed) * 0.017) } }
+            let logits = MLXArray(values).asType(.bfloat16).reshaped(1, 1, 256)
+            let expected = try XCTUnwrap(qwenFusedSoftmaxTopK(logits: logits, topK: 8))
+            let actual = try XCTUnwrap(Qwen4RegisterRouter.call(logits: logits, topK: 8))
+            XCTAssertTrue(arrayEqual(actual.indices, expected.indices).item(Bool.self), "seed \(seed)")
+            XCTAssertTrue(arrayEqual(actual.scores, expected.scores).item(Bool.self), "seed \(seed)")
+        }
+    }
+
+    func testCommunityCompactSelectionMatchesBiasedRadix() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for count in [513, 1024, 1025, 1113, 2048, 2049, 2212, 3073, 4096] {
+            let offsets = MLX.arange(count, dtype: .int32).asType(.float32) * Float(1e-7)
+            var mixed = (0..<count).map { Float(($0 * 17) % 73 - 16) }
+            mixed[0] = .nan
+            mixed[1] = -.infinity
+            mixed[2] = -0.0
+            mixed[count - 1] = .infinity
+            for values in [MLXArray(mixed), offsets, offsets * Float(1.0000001)] {
+                let scores = values.reshaped(1, count)
+                let expected = try XCTUnwrap(Qwen4ExpQSAVerifyRadixSelection.call(
+                    scores: (scores - offsets).reshaped(1, 1, count),
+                    visibleBlockCounts: [count], topK: 512, decodeByteDigits: count <= 2048))
+                let actual = try XCTUnwrap(Qwen4CompactSelection.call(scores))
+                XCTAssertEqual(actual.shape, expected.shape)
+                XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "blocks \(count)")
+            }
+        }
+        for shape in [[1, 512], [1, 4097], [2, 1113]] {
+            XCTAssertNil(Qwen4CompactSelection.call(MLXArray.zeros(shape, dtype: .float32)))
+        }
+    }
+
+    func testSortedExpertTilesPreserveRowsAcrossExpertBoundaries() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // Each expert has a distinct constant weight. Vary the input by row
+        // so a shifted store within a single expert cannot pass unnoticed.
+        for (k, n) in [(512, 2048), (2048, 512)] {
+            let weights = MLXArray.zeros([256, n, k / 8], dtype: .uint32)
+            let scales = MLXArray.ones([256, n, k / 64], dtype: .bfloat16)
+            let values = MLXArray((1...256).map { Float($0) }).asType(.bfloat16)
+            let biases = values.reshaped(256, 1, 1) * scales
+            for count in [1024, 1032] {
+                var ids = [UInt32](repeating: 0, count: 513)
+                for id in 1...27 {
+                    ids += [UInt32](repeating: UInt32(id), count: id)
+                }
+                ids += [UInt32](repeating: 254, count: count - ids.count - 1)
+                ids.append(255)
+                let experts = MLXArray(ids)
+                let rows = MLXArray((0..<count).map { Float(1 << ($0 % 5)) })
+                    .asType(.bfloat16).reshaped(count, 1, 1)
+                let input = rows * MLXArray.ones([1, 1, k], dtype: .bfloat16)
+                let result = gatherQuantizedMM(
+                    input, weights, scales: scales, biases: biases, rhsIndices: experts,
+                    groupSize: 64, bits: 4, sortedIndices: true)
+                let expected = values[experts].reshaped(count, 1, 1) * rows * Float(k)
+                XCTAssertEqual(result.shape, [count, 1, n])
+                XCTAssertTrue((result .== expected).all().item(Bool.self))
+            }
+        }
+    }
+
+    func testPackedPrefillMatchesGatherAndWeightedUnsort() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // The last threadgroup is partial and different tokens share experts.
+        let rows = 37
+        let ids = (0..<(rows * 8)).map { UInt32(($0 * 7) % 31) }
+        let indices = MLXArray(ids).reshaped(1, rows, 8)
+        let input = MLXArray((0..<(rows * 2048)).map { Float($0 % 251) })
+            .asType(.bfloat16).reshaped(1, rows, 2048)
+        let (packed, experts, inverse) = Qwen4PrefillReduction.pack(input, indices: indices)
+        let reference = gatherSort(x: input.reshaped(rows, 1, 2048), indices: indices)
+        for (actual, expected) in [(packed, reference.0), (experts, reference.1), (inverse, reference.2)] {
+            XCTAssertEqual(actual.shape, expected.shape)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+        }
+
+        let scores = MLXArray(ids.map { Float($0 + 1) / 133 }).asType(.bfloat16)
+            .reshaped(1, rows, 8)
+        let down = (packed - 124) * (experts.asType(.bfloat16).reshaped(-1, 1, 1) + 1)
+        let actual = Qwen4PrefillReduction.combine(down, inverse: inverse, scores: scores)
+        let restored = scatterUnsort(x: down, invOrder: reference.2, shape: indices.shape)
+        let expected = (restored.squeezed(axis: -2) * scores[.ellipsis, .newAxis]).sum(axis: -2)
+        XCTAssertEqual(actual.shape, expected.shape)
+        XCTAssertEqual(actual.dtype, expected.dtype)
+        XCTAssertTrue((actual .== expected).all().item(Bool.self))
+    }
+
+    func testPrefillSubmissionsStaySeparateFromDecodeAndVerification() {
+        for width in [128, 352, 1024] {
+            XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+                shape: [1, width, 8192], layerCount: 40, policy: nil, enabled: true), 4)
+        }
+        for shape in [[], [1, 128], [1, 1, 8192], [1, 127, 8192], [2, 128, 8192], [1, 128, 4096]] {
+            XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+                shape: shape, layerCount: 40, policy: nil, enabled: true), 0)
+        }
+        let prompt = [1, 1024, 8192]
+        XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+            shape: prompt, layerCount: 40, policy: .batched, enabled: true), 0)
+        XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+            shape: prompt, layerCount: 40, policy: nil, enabled: false), 0)
+        XCTAssertEqual(qwen4ExpPrefillDispatchStride(
+            shape: prompt, layerCount: 48, policy: nil, enabled: true), 0)
+    }
+
+    func testCommunityByteSelectionPreservesBlockOrderAndTies() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for count in [513, 1112, 1113, 2048] {
+            var values = (0..<count).map { Float(($0 * 17) % 73 - 16) }
+            values[0] = .nan
+            values[1] = -.infinity
+            values[2] = -0.0
+            let scores = MLXArray(values).reshaped(1, 1, count)
+            func select(_ byte: Bool) throws -> [Int32] {
+                let ids = try XCTUnwrap(Qwen4ExpQSAVerifyRadixSelection.call(
+                    scores: scores, visibleBlockCounts: [count], topK: 512, decodeByteDigits: byte))
+                return ids.asArray(Int32.self)
+            }
+            XCTAssertEqual(try select(true), try select(false))
+        }
+    }
+
+    func testCommunitySplitAttentionMatchesUnsplitAcrossTails() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let query = sin(MLXArray(0..<(16 * 256)).asType(.float32) * 0.17)
+            .asType(.bfloat16).reshaped(1, 16, 1, 256)
+        // Slice a larger allocation so the second KV head has a capacity stride.
+        let index = MLXArray(0..<(2 * 4608 * 256)).asType(.float32)
+        let keys = sin(index * 0.031).asType(.bfloat16).reshaped(1, 2, 4608, 256)
+        let values = cos(index * 0.013).asType(.bfloat16).reshaped(keys.shape)
+        for length in [2052, 4448, 4449, 4450, 4451] {
+            let ids = (0..<512).map { Int32($0 * (length / 4 - 1) / 511) }
+            let blocks = MLXArray(ids).reshaped(1, 1, 512)
+            func run(_ split: Bool) throws -> MLXArray {
+                try XCTUnwrap(Qwen4ExpQSADecodeAttention.call(
+                    queries: query, keys: keys[0..., 0..., ..<length, 0...],
+                    values: values[0..., 0..., ..<length, 0...], scale: 0.0625,
+                    selectedBlocks: blocks, compressionRatio: 4, splitForTesting: split))
+            }
+            let expected = try run(false)
+            let actual = try run(true)
+            XCTAssertEqual(actual.shape, query.shape)
+            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "KV length \(length)")
+        }
+    }
+
+    func testCommunitySharedExpertGateMatchesNativeQMV() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let index = MLXArray(0..<2048).asType(.float32)
+        let weight = (sin(index * 0.17) / Float(32)).asType(.bfloat16).reshaped(1, 2048)
+        let gate = QuantizedLinear(weight: weight, bias: nil, groupSize: 64, bits: 4)
+        for frequency: Float in [0.01, 0.13, 0.29, 0.79, 1.03, 1.79] {
+            let x = cos(index * frequency).asType(.bfloat16).reshaped(1, 1, 2048)
+            let actual = try XCTUnwrap(Qwen4ExpSharedExpertGate.call(x, gate))
+            XCTAssertEqual(actual.shape, [1, 1, 1])
+            XCTAssertTrue(arrayEqual(actual, gate(x)).item(Bool.self))
+        }
+        XCTAssertNil(Qwen4ExpSharedExpertGate.call(
+            MLXArray.zeros([1, 2, 2048], dtype: .bfloat16), gate))
+        XCTAssertNil(Qwen4ExpSharedExpertGate.call(
+            index.reshaped(1, 1, 2048), gate))
+    }
+
     func testIndexerCoversBoundaryTailThenSelectsBlocksInUniformBatch() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         guard Qwen4ExpQSADecodeAttention.shouldSelectBlocks(

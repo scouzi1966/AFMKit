@@ -160,8 +160,13 @@ enum Qwen4ExpBatchedQuantizedProjection {
 func qwen4ExpVerificationLinear(
     _ linear: Linear, _ input: MLXArray,
     verificationPolicy: MTPVerificationPolicy?,
-    role: VerifyWidthLinear.Role = .other
+    role: VerifyWidthLinear.Role = .other,
+    communityDecode: Bool = false
 ) -> MLXArray {
+    if communityDecode, verificationPolicy == nil,
+       let projected = Qwen4SingletonProjection.call(linear, input) {
+        return projected
+    }
     if verificationPolicy == .batched,
        Qwen4ExpBatchedQuantizedProjection.enabled,
        let output = Qwen4ExpBatchedQuantizedProjection.call(linear, input)
@@ -170,4 +175,64 @@ func qwen4ExpVerificationLinear(
     }
     return VerifyWidthLinear.call(
         linear, input, verificationPolicy: verificationPolicy, role: role)
+}
+
+// The MLX affine QMV fast path computes four rows per SIMD group. For
+// singleton Qwen4 projections, trade some reuse for more independent groups.
+// Keep its 16-element lanes and the BF16 four-element sum before conversion.
+// Arithmetic adapted from MLX quantized.h, copyright © 2023 Apple Inc.
+// See vendor/MLX/mlx-swift/Source/Cmlx/mlx/LICENSE (MIT).
+enum Qwen4SingletonProjection {
+    private static let enabled = ProcessInfo.processInfo.environment["AFM_QWEN4_SINGLETON_QMV"] != "0"
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_singleton_qmv",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            float total = 0.0f;
+            #pragma unroll
+            for (uint k = lane * 16; k < K; k += 512) {
+                float sum = 0.0f;
+                float4 v[4];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint p = k + 4 * j;
+                    sum += x[p] + x[p+1] + x[p+2] + x[p+3];
+                    v[j] = float4(float(x[p]), float(x[p+1]), float(x[p+2]), float(x[p+3]))
+                         * float4(1.0f, 1.0f/16, 1.0f/256, 1.0f/4096);
+                }
+                const ushort4 words = ((const device ushort4*)w)[row * (K/16) + k/16];
+                float acc = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const ushort bits = words[j];
+                    acc += v[j].x * (bits & 15) + v[j].y * (bits & 240)
+                        + v[j].z * (bits & 3840) + v[j].w * (bits & 61440);
+                }
+                const uint g = row * (K/64) + k/64;
+                total += float(scales[g]) * acc + sum * float(biases[g]);
+            }
+            total = simd_sum(total);
+            if (lane == 0) result[row] = T(total);
+        """)
+
+    static func call(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+        guard enabled, x.ndim == 3, x.dim(0) == 1, x.dim(1) == 1,
+              x.dtype == .bfloat16, x.dim(2) == 2048 || x.dim(2) == 4096,
+              let q = linear as? QuantizedLinear, type(of: q) == QuantizedLinear.self,
+              q.mode == .affine, q.groupSize == 64, q.bits == 4, q.bias == nil,
+              q.weight.dtype == .uint32, q.weight.ndim == 2, q.weight.dim(1) == x.dim(2) / 8,
+              let biases = q.biases, biases.dtype == x.dtype, q.scales.dtype == x.dtype,
+              q.scales.shape == [q.weight.dim(0), x.dim(2) / 64], biases.shape == q.scales.shape,
+              Device.defaultDevice().deviceType == .gpu else { return nil }
+        let k = x.dim(2), n = q.weight.dim(0)
+        guard (k == 2048 && (n == 8192 || n == 4096 || n == 512)) ||
+              (k == 4096 && n == 2048) else { return nil }
+        return kernel([x, q.weight, q.scales, biases],
+            template: [("T", x.dtype), ("K", k)],
+            grid: (32 * n, 1, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[1, 1, n]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+    }
 }

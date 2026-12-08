@@ -69,7 +69,7 @@ final class QwenQSAHistogramContentionTests: XCTestCase {
             source: source, header: try section("header"), ensureRowContiguous: true)
         return { scores, bounds, topK, threads in
             kernel([scores, MLXArray(bounds.map(Int32.init))],
-                template: [("TGS", threads), ("K", topK)],
+                template: [("TGS", threads), ("K", topK), ("BYTE_PASS", false)],
                 grid: (threads, scores.dim(1), 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[1, scores.dim(1), topK]], outputDTypes: [.int32],
                 cacheConfiguration: true)[0]
