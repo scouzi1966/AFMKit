@@ -426,6 +426,85 @@ previous binary, new binary and vision-enabled run also matched on four
 short checks. A separate image request identified the blue circle on
 the left and the red square on the right.
 
+## Plain oMLX comparison on December 8, 2026
+
+Both servers used the same existing MLX checkpoint at revision
+`8f55c0174eea7d6ee46ccaefdc1b59b219800209` on the 512 GB M3 Ultra.
+The reference was the unmodified oMLX 0.8.5 wheel with a fresh base
+directory. AFM used its release text server. Neither server was given
+a draft model or an MTP option. No weight conversion was needed.
+
+Each process received one warm-up and three different uncached prompts,
+one request at a time. Temperature was zero and thinking was disabled.
+Every measured completion had 256 tokens. The servers produced different
+text, so this measures the same prompts, not an identical sequence of
+tokens. Streaming chunks also differed. Use server rates for decode
+and wall time for the complete request.
+
+The experimental compact QSA selector could finish a radix search as soon as the entire
+cutoff bucket fits. At that point every key in the bucket qualifies, even
+if its low bits are zero. If a tie straddles the cutoff, scanning proceeds
+through the last byte and the existing stable tie rule applies. The early exit was removed after the repeat below.
+The selector is inactive below 513 complete four-token blocks.
+
+Grouping attention and recurrent projections reached 139.21 tokens/s
+between controls of 140.56 and 139.91 at 4,448–4,449 prompt tokens.
+Separately staging the attention scores reached 137.40 and 137.19
+against 140.05 and 139.87 with early selection alone. Neither variant
+was retained. All four visible AFM hashes matched across these trials.
+
+At 1,698–1,699 prompt tokens, oMLX decoded 167.58 tokens/s and AFM
+155.56. At 8,848–8,849 tokens the rates were 143.31 and 138.23.
+In the latter comparison, median first visible text arrived at 3.125 s
+for oMLX and 3.478 s for AFM. Median elapsed times were 4.904 s and
+5.353 s. These are three-request medians from one process per engine.
+
+A second long-prompt run varied only the AFM CLI prefill step. The
+2,048-token override saved about 0.14 s per request but all three
+long output hashes differed from the control, as they did for 4,096
+and 8,192. The two default runs reproduced the original hashes.
+The experiment keeps the existing prefill policy.
+
+| Prefill step | Prefill tokens/s | Decode tokens/s | Elapsed seconds |
+| --- | ---: | ---: | ---: |
+| Default | 2,610.00 | 139.29 | 5.311 |
+| 2,048 | 2,703.24 | 139.45 | 5.176 |
+| 4,096 | 2,652.82 | 139.55 | 5.238 |
+| 8,192 | 2,511.05 | 139.76 | 5.424 |
+| Default repeat | 2,607.85 | 139.08 | 5.316 |
+
+
+### Paired control at 4,448–4,449 prompt tokens
+
+Each row is the median of three requests on a fresh server, in launch
+order. The AFM control and early exit used the same release executable.
+The paired workspace passed 67 focused Swift tests.
+AFM reproduced all three measured output hashes across all four launches.
+
+| Server | Prefill tokens/s | Decode tokens/s | First text seconds | Total seconds |
+| --- | ---: | ---: | ---: | ---: |
+| oMLX 0.8.5 | 2,813.06 | 151.10 | 1.589 | 3.280 |
+| AFM control | 2,710.06 | 139.81 | 1.659 | 3.512 |
+| AFM early exit | 2,711.24 | 139.81 | 1.659 | 3.510 |
+| AFM early exit | 2,700.71 | 139.39 | 1.665 | 3.522 |
+| AFM control | 2,689.50 | 139.80 | 1.672 | 3.517 |
+| oMLX 0.8.5 | 2,809.99 | 150.38 | 1.591 | 3.293 |
+
+Two earlier oMLX runs gave 145.83 and 138.86 tokens/s. The table
+is a paired sample, not a prediction for every run. The AFM shortcut
+tied the control once and lost 0.41 tokens/s on repeat. The branch
+retains the cutoff and tie test inputs without changing runtime code.
+For the next experiment, isolate prompt processing at fixed chunk
+boundaries. At the longest length the first-text gap accounted for
+0.353 s of the 0.449 s elapsed gap.
+
+Run the paired maclocal-api script against a freshly started server.
+When the server lists aliases, append `--model` with the served ID.
+
+```sh
+python3 Scripts/benchmarks/benchmark_qwen4_plain.py --port 8080 --repetitions 400
+```
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

@@ -121,7 +121,12 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             mixed[1] = -.infinity
             mixed[2] = -0.0
             mixed[count - 1] = .infinity
-            for values in [MLXArray(mixed), offsets, offsets * Float(1.0000001)] {
+            // The full high bucket fits exactly in the first case. In the
+            // second, equal keys straddle the cutoff through the final byte.
+            let exact = (0..<count).map { Float($0 < 512 ? 4 : -4) }
+            let tied = (0..<count).map { Float($0 < 513 ? 4 : -4) }
+            for values in [MLXArray(mixed), offsets, offsets * Float(1.0000001),
+                           MLXArray(exact) + offsets, MLXArray(tied) + offsets] {
                 let scores = values.reshaped(1, count)
                 let expected = try XCTUnwrap(Qwen4ExpQSAVerifyRadixSelection.call(
                     scores: (scores - offsets).reshaped(1, 1, count),
