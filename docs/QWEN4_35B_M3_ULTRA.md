@@ -570,6 +570,82 @@ The 18–21 ms median improvement is modest. The test did not establish
 a decode speedup, measure peak memory or exercise concurrent load.
 The servers generated different text on the same prompts.
 
+## Plain decode on December 9, 2026
+
+The release CLI used the same Qwen4-35B-A3B 4-bit MLX snapshot and M3
+Ultra as the fixed-boundary prefill measurements. All launches used one
+request at a time with temperature zero, thinking disabled, no MTP and
+no draft model. Each server received one warm-up and three different
+uncached requests generating 256 tokens apiece. The numbers are medians.
+
+The first screen varied how many output rows each expert group handles,
+how many SIMD groups process the gate and up matrices together, and how
+the GPU unpacks affine weights. The best run reached 139.85 tokens/s
+between controls of 138.77 and 139.87. None of those changes were retained.
+
+Two changes to the four-stream hyper-connection were more promising.
+
+- Each lane now prepares its eight rank-256 activation values once and
+  reuses them for all four up projections. It finishes all four dot products
+  before looking up their sigmoid gates. The stream products and ordered
+  additions still round to BF16. This reached 141.01 tokens/s against
+  140.14 and 139.48 in the first screen.
+- A pending layer write now feeds the same GPU kernel that normalizes
+  the four streams. The kernel returns both the updated residual and
+  the normalized values. It keeps the separate eager and compiled mean
+  constants. This reached 141.23 tokens/s against 138.74 and 139.54.
+  The compiled and eager changes individually reached 140.48 and 140.47.
+
+The controls below set `AFM_QWEN4_VECTOR_HC_UP=0` and
+`AFM_QWEN4_PENDING_HC_NORM=0` before launching the same AFM binary.
+The default candidate uses both changes. No checkpoint conversion or
+CLI changes are needed.
+
+| Prompt tokens | AFM control | AFM with both changes | Stock oMLX 0.8.5 |
+| --- | ---: | ---: | ---: |
+| 1,698–1,699 | 155.51 | 158.50 | 167.56 |
+| 4,448–4,449 | 138.77 | 142.84 | 151.25 |
+| 4,448–4,449 repeat | 139.46 | 141.45 | — |
+| 8,848–8,849 | 138.74 | 141.34 | 148.67 |
+
+These are server-reported decode tokens/s. The repeat reversed the
+AFM launch order. The gains ranged from 1.4% to 2.9%. Across the four
+pairs, all 12 uncached text hashes matched. After the three uncached
+requests, each AFM server received the last prompt again and then the
+same prompt with a request for a Python comparison appended. All eight
+64-token replay comparisons matched in visible text and cache-hit length.
+The repeat used the complete prompt and the extension reused 1,667,
+4,417 or 8,817 tokens. The engines produced different text, so the oMLX
+column compares the same prompts and output lengths only.
+
+The two-change executable had SHA-256
+`ee68ffb92e859cf3542506279f245cf36abdb25c2594ff2a0df12435f9e64dd1`.
+The paired workspace passed 104 focused tests, including checks against
+the old up projection, MLX operations, the separately injected residual
+and both normalization modes. The Mac used the release CLI with a local
+AFMKit override. The published consumer pin is updated separately.
+
+### Parallel shared expert
+
+Two SIMD groups now compute the shared expert gate and up projections
+in parallel. The final addition remains separate. To reproduce the
+two-change path set `AFM_QWEN4_PARALLEL_SHARED=0`. For the original
+control set all three switches to zero.
+
+| Prompt tokens | AFM control | Two changes | All three | Gain over control |
+| --- | ---: | ---: | ---: | ---: |
+| 1,698–1,699 | 155.38 | — | 160.41 | 3.2% |
+| 4,448–4,449 | 139.72 | 143.04 | 143.81 | 2.9% |
+| 4,448–4,449 repeat | 139.04 | 142.25 | 143.50 | 3.2% |
+| 8,848–8,849 | 138.62 | — | 141.82 | 2.3% |
+
+The final executable had SHA-256
+`1f37b9a3ef5c0d0472b784ac4c934649cb19c1881680b55f6a9eef8f6dd0de14`.
+All 12 uncached text hashes and eight replay hashes and cache-hit lengths
+matched the controls. Stock oMLX was measured in the preceding run.
+Using that reference, AFM trailed by 4.9–5.1% on the middle prompts.
+The shared expert alone added 0.77 and 1.25 tokens/s in these two trials.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

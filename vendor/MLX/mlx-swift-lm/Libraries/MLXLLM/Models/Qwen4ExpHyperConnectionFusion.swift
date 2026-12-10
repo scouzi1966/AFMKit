@@ -261,6 +261,30 @@ enum Qwen4ExpHyperConnectionFusion {
     private static let compiledNormEnabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_COMPILED_HC_NORM"] != "0"
 
+    private static let pendingDecodeEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PENDING_HC_NORM"] != "0"
+
+    /// Merge the existing one-rounding stream update into the grouped norm.
+    /// The two reads use different reciprocals. Preserve each read's mode
+    /// and return the updated residual for the following layer.
+    static func normalizePendingDecode(
+        input: MLXArray, normWeight: MLXArray, output: MLXArray, weights: MLXArray,
+        epsilon: Float, compiled: Bool
+    ) -> (normalized: MLXArray, stream: MLXArray)? {
+        guard enabled, pendingDecodeEnabled,
+              compiled == CompiledDecodeTrace.isActive,
+              compiled ? compiledNormEnabled : prefillNormalizationEnabled,
+              input.shape == [1, 1, 8192], output.shape == [1, 1, 2048],
+              weights.shape == [1, 1, 4], normWeight.shape == [8192],
+              input.dtype == .bfloat16, output.dtype == input.dtype,
+              normWeight.dtype == input.dtype, weights.dtype == input.dtype,
+              epsilon == 1e-6, Device.defaultDevice().deviceType == .gpu else { return nil }
+        return normalizeQuantizedRows(
+            input: input, normWeight: normWeight, hcCount: 4, hiddenSize: 2048,
+            epsilon: epsilon, pendingOutput: output, pendingWeights: weights,
+            matchFusedInjection: true, compiledMean: compiled)
+    }
+
     /// Only the compiled single-token MLP read uses MLX's printed reciprocal.
     /// The ordinary eager and verification paths keep their own rounding.
     static func normalizeCompiledDecode(
@@ -477,6 +501,55 @@ enum Qwen4ExpHyperConnectionFusion {
         """
     }
 
+    private static let vectorUpEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_VECTOR_HC_UP"] != "0"
+
+    // All four streams use the same eight activations per SIMD lane.
+    // Compute the BF16 correction once and finish the four projections
+    // before the sigmoid table reads. Keep stream products and sums in BF16.
+    private static let vectorUp = MLXFast.metalKernel(
+        name: "qwen4_vector_up_mix",
+        inputNames: ["x", "active", "uw", "us", "ub", "table"],
+        outputNames: ["mixed"],
+        source: """
+            const uint col = thread_position_in_grid.x / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const uint k = lane * 8;
+            float4 v[2];
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 2; ++i) {
+                const uint j = k + 4 * i;
+                sum += active[j] + active[j+1] + active[j+2] + active[j+3];
+                v[i] = float4(float(active[j]), float(active[j+1]), float(active[j+2]), float(active[j+3]))
+                     * float4(1.0f, 1.0f/16, 1.0f/256, 1.0f/4096);
+            }
+            T u[4];
+            #pragma unroll
+            for (uint stream = 0; stream < 4; ++stream) {
+                const uint row = stream * 2048 + col;
+                const uint word = uw[row * 32 + lane];
+                float dot = 0.0f;
+                #pragma unroll
+                for (uint i = 0; i < 2; ++i) {
+                    const ushort w = ushort(word >> (i * 16));
+                    dot += v[i].x * (w & 15) + v[i].y * (w & 240)
+                        + v[i].z * (w & 3840) + v[i].w * (w & 61440);
+                }
+                const uint g = row * 4 + k / 64;
+                u[stream] = T(simd_sum(float(us[g]) * dot + sum * float(ub[g])));
+            }
+            if (!lane) {
+                T total = T(0);
+                #pragma unroll
+                for (uint stream = 0; stream < 4; ++stream) {
+                    const T product = T(float(x[stream * 2048 + col]) * float(table[as_type<ushort>(u[stream])]));
+                    total = T(float(total) + float(product));
+                }
+                mixed[col] = T(float(total) * 0.25f);
+            }
+        """)
+
     private static let decodeUpMix = MLXFast.metalKernel(
         name: "qwen4_decode_up_mix",
         inputNames: ["x", "active", "uw", "us", "ub", "table"],
@@ -519,7 +592,7 @@ enum Qwen4ExpHyperConnectionFusion {
     // The BF16 sums must round before accumulating into float, as in MLX.
     static func decodeProjections(
         _ x: MLXArray, down: Linear, up: Linear, inject: Linear?,
-        parallelForTesting: Bool? = nil
+        parallelForTesting: Bool? = nil, vectorUpForTesting: Bool? = nil
     ) -> (MLXArray, MLXArray)? {
         guard enabled, prefillMixEnabled, decodeProjectionEnabled,
               x.ndim == 3, x.dim(1) == 1, x.dim(0) == 1, x.dim(2) == 8192,
@@ -546,7 +619,8 @@ enum Qwen4ExpHyperConnectionFusion {
             grid: (260 * (parallel ? 512 : 32), 1, 1), threadGroup: (parallel ? 512 : 64, 1, 1),
             outputShapes: [[1, 1, 256], [1, 1, 4]],
             outputDTypes: [x.dtype, x.dtype], cacheConfiguration: true)
-        let mixed = decodeUpMix(
+        let useVector = vectorUpForTesting ?? vectorUpEnabled
+        let mixed = (useVector ? vectorUp : decodeUpMix)(
             [x, banks[0], u.weight, u.scales, u.biases!, sigmoidTableBF16],
             template: [("T", x.dtype)], grid: (2048 * 32, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]

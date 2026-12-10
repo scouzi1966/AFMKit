@@ -615,6 +615,12 @@ final class Qwen4ExpGatedResidual: Module {
         {
             return (fused.mixed, fused.stream, fused.injection)
         }
+        if verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
+           let decoded = Qwen4ExpHyperConnectionFusion.normalizePendingDecode(
+               input: residual, normWeight: hcNorm.weight, output: output, weights: weights,
+               epsilon: hcNorm.eps, compiled: compiledDecode) {
+            return mixNormalized(decoded.normalized, residual: decoded.stream, verificationPolicy: nil)
+        }
         if verificationPolicy == nil,
            let prefill = Qwen4ExpHyperConnectionFusion.normalizeGroupedPrefillAfterInjection(
                input: residual,
@@ -4188,6 +4194,38 @@ enum Qwen4SharedDecode {
                 }
             }
         """, header: header)
+    private static let parallelEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PARALLEL_SHARED"] != "0"
+
+    // Two SIMD groups own the same row. Keep each dot product's original
+    // traversal, then join the BF16 values once before the down projection.
+    private static let parallelGateUp = MLXFast.metalKernel(
+        name: "qwen4_shared_pair",
+        inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub", "sw", "ss", "sb", "table"],
+        outputNames: ["active"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.x;
+            threadgroup T pair[2];
+            if (row == 512) {
+                if (sg == 0) {
+                    const T z = shared_projection<T,2048,8>(x, sw, ss, sb, 0, lane);
+                    if (!lane) active[512] = table[as_type<ushort>(z)];
+                }
+                return;
+            }
+            const T value = shared_projection<T,2048,16>(
+                x, sg ? uw : gw, sg ? us : gs, sg ? ub : gb, row, lane);
+            if (!lane) pair[sg] = value;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!sg && !lane) {
+                const T gate = pair[0];
+                const T silu = gate * table[as_type<ushort>(gate)];
+                active[row] = silu * pair[1];
+            }
+        """, header: header)
+
     private static let downKernel = MLXFast.metalKernel(
         name: "qwen4_shared_down",
         inputNames: ["x", "w", "scales", "biases"],
@@ -4200,7 +4238,7 @@ enum Qwen4SharedDecode {
         """, header: header)
 
     static func call(_ x: MLXArray, routed: MLXArray, gate: Linear, up: Linear,
-                     down: Linear, score: Linear) -> MLXArray? {
+                     down: Linear, score: Linear, parallelForTesting: Bool? = nil) -> MLXArray? {
         guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
               routed.shape == x.shape, routed.dtype == x.dtype,
               Device.defaultDevice().deviceType == .gpu,
@@ -4217,10 +4255,13 @@ enum Qwen4SharedDecode {
         }
         // The last element holds the scalar sigmoid gate. Leave the
         // routed sum independent until both branches have finished.
-        let a = gateUp([x, g.weight, g.scales, g.biases!, u.weight, u.scales, u.biases!,
-                        s.weight, s.scales, s.biases!, Qwen4ExpHyperConnectionFusion.sigmoidTableBF16],
+        let parallel = parallelForTesting ?? parallelEnabled
+        let threads = parallel ? 64 : 32
+        let a = (parallel ? parallelGateUp : gateUp)(
+            [x, g.weight, g.scales, g.biases!, u.weight, u.scales, u.biases!,
+             s.weight, s.scales, s.biases!, Qwen4ExpHyperConnectionFusion.sigmoidTableBF16],
             template: [("T", x.dtype)],
-            grid: (513 * 32, 1, 1), threadGroup: (32, 1, 1),
+            grid: (513 * threads, 1, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[513]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
         let b = downKernel([a, d.weight, d.scales, d.biases!],
             template: [("T", x.dtype)],

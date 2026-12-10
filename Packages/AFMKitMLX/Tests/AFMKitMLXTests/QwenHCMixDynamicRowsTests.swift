@@ -25,9 +25,9 @@ final class QwenHCMixDynamicRowsTests: XCTestCase {
         for frequency: Float in [0.013, 0.171, 0.77, 1.41] {
             let x = sin(index * frequency).asType(.bfloat16).reshaped(1, 1, columns)
             let actual = try XCTUnwrap(Qwen4ExpHyperConnectionFusion.decodeProjections(
-                x, down: down, up: up, inject: inject, parallelForTesting: true))
+                x, down: down, up: up, inject: inject, parallelForTesting: true, vectorUpForTesting: true))
             let original = try XCTUnwrap(Qwen4ExpHyperConnectionFusion.decodeProjections(
-                x, down: down, up: up, inject: inject, parallelForTesting: false))
+                x, down: down, up: up, inject: inject, parallelForTesting: false, vectorUpForTesting: false))
             XCTAssertTrue(arrayEqual(actual.0, original.0).item(Bool.self))
             XCTAssertTrue(arrayEqual(actual.1, original.1).item(Bool.self))
             let projected = up(silu(down(x) / Float(4)))
@@ -105,6 +105,33 @@ final class QwenHCMixDynamicRowsTests: XCTestCase {
 }
 
 extension QwenHCMixDynamicRowsTests {
+    func testPendingDecodePreservesStreamAndBothNormalizationModes() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let index = MLXArray(0..<8192).asType(.float32)
+        let weight = (cos(index * 0.17) * 0.8).asType(.bfloat16)
+        let gates = MLXArray([Float(0.03), 0.75, 1.03, 1.97]).asType(.bfloat16).reshaped(1, 1, 4)
+        for seed: Float in [0.013, 0.025, 0.18, 0.79, 1.12] {
+            let x = (sin(index * seed) * 3).asType(.bfloat16).reshaped(1, 1, 8192)
+            let y = (cos(index[..<2048] * seed) * 2).asType(.bfloat16).reshaped(1, 1, 2048)
+            let stream = try XCTUnwrap(Qwen4ExpHyperConnectionFusion.inject(
+                output: y, residual: x, weights: gates, hcCount: 4, hiddenSize: 2048))
+            func run(_ compiled: Bool) -> (normalized: MLXArray, stream: MLXArray)? {
+                Qwen4ExpHyperConnectionFusion.normalizePendingDecode(
+                    input: x, normWeight: weight, output: y, weights: gates,
+                    epsilon: 1e-6, compiled: compiled)
+            }
+            XCTAssertNil(run(true))
+            for compiled in [false, true] {
+                let actual = try XCTUnwrap(compiled ? CompiledDecodeTrace.withActive { run(true) } : run(false))
+                let expected = Qwen4ExpHyperConnectionFusion.normalizeQuantizedRows(
+                    input: stream, normWeight: weight, hcCount: 4, hiddenSize: 2048,
+                    epsilon: 1e-6, compiledMean: compiled)
+                XCTAssertTrue(arrayEqual(actual.stream, stream).item(Bool.self))
+                XCTAssertTrue(arrayEqual(actual.normalized, expected.normalized).item(Bool.self))
+            }
+        }
+    }
+
     func testCommunityCompiledNormalizationMatchesTracedMean() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let index = MLXArray(0..<8192).asType(.float32)

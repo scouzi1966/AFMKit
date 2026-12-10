@@ -74,7 +74,12 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             let shared = sigmoid(score(x)) * down(silu(gate(x)) * up(x))
             for routed in [MLXArray.zeros(x.shape, dtype: .bfloat16), x] {
                 let result = try XCTUnwrap(Qwen4SharedDecode.call(
-                    x, routed: routed, gate: gate, up: up, down: down, score: score))
+                    x, routed: routed, gate: gate, up: up, down: down, score: score,
+                    parallelForTesting: true))
+                let serial = try XCTUnwrap(Qwen4SharedDecode.call(
+                    x, routed: routed, gate: gate, up: up, down: down, score: score,
+                    parallelForTesting: false))
+                XCTAssertTrue(arrayEqual(result, serial).item(Bool.self))
                 XCTAssertEqual(result.shape, x.shape)
                 XCTAssertTrue(arrayEqual(result, routed + shared).item(Bool.self))
             }
