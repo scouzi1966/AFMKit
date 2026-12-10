@@ -98,6 +98,10 @@ class MLX_API CommandEncoder {
   void end_encoding();
   void wait_event(Event event, uint64_t value);
   void signal_event(Event event, uint64_t value);
+  void observe_qwen4_shape(const array& a);
+  void finish_qwen4_graph() {
+    qwen4_prefill_ = false;
+  }
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
   void synchronize();
@@ -116,6 +120,7 @@ class MLX_API CommandEncoder {
   // Buffer that stores encoded commands.
   NS::SharedPtr<MTL::CommandQueue> queue_;
   NS::SharedPtr<MTL::CommandBuffer> buffer_;
+  bool qwen4_prefill_{false};
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
   uint64_t committed_buffers_{0};

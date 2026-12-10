@@ -144,6 +144,13 @@ void eval(array& arr) {
     buffers.erase(it);
   }
 
+  static const bool qwen4_buffers = [] {
+    const char* value = std::getenv("AFM_QWEN4_PREFILL_BUFFERS");
+    return value && std::string(value) == "1";
+  }();
+  if (qwen4_buffers) {
+    encoder.observe_qwen4_shape(arr);
+  }
   if (encoder.needs_commit()) {
     encoder.end_encoding();
     scheduler::notify_new_task(s);
@@ -159,6 +166,7 @@ void eval(array& arr) {
 void finalize(Stream s) {
   auto pool = metal::new_scoped_memory_pool();
   auto& encoder = metal::get_command_encoder(s);
+  encoder.finish_qwen4_graph();
   auto* cb = encoder.get_command_buffer();
   encoder.end_encoding();
   encoder.commit();

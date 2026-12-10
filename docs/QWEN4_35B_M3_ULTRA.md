@@ -646,6 +646,90 @@ matched the controls. Stock oMLX was measured in the preceding run.
 Using that reference, AFM trailed by 4.9–5.1% on the middle prompts.
 The shared expert alone added 0.77 and 1.25 tokens/s in these two trials.
 
+### Further decode experiments on the M3 Ultra
+
+These runs used the same 4,448–4,449 token prompts and 256-token
+completions as above. Each row has two controls, measured before and
+after the candidates in the same executable. Rates are median decode
+tokens/s across three uncached requests after warm-up.
+
+| Experiment | First control | Variants in launch order | Second control |
+| --- | ---: | --- | ---: |
+| Routed experts | 143.79 | Parallel gate and up 142.24, weight before barrier 143.35, both 141.34 | 143.90 |
+| Hyper-connection | 143.97 | One SIMD group per stream 141.53, then 256 / 128 / 1,024 bank threads 143.03 / 140.04 / 142.86 | 143.11 |
+| Attention and recurrent projections | 143.32 | 2 / 4 / 8 SIMD groups per output row 142.05 / 142.72 / 143.39 | 143.83 |
+
+The bank thread tests used the original vector up projection. The last
+experiment split a row into 512-input chunks and accumulated partials
+in the original order, limiting the group count to four for 2,048 inputs.
+None of the ten variants beat both controls. All three builds passed
+104 focused tests each. For the ten variants, all 30 uncached output
+hashes and 20 replay comparisons (text hash and cached tokens) matched
+the corresponding initial controls. No experimental kernels from these
+screens were retained.
+
+### Metal command buffer scheduling
+
+With the experimental projection changes removed, AFM reported the
+M3 Ultra defaults of 128 operations and 512 MB. These are per-buffer
+limits for MLX accounting, not a cap on total GPU memory. Each pair in
+the first column sets `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`
+at launch. Stock oMLX ran last with no overrides.
+
+| Operations / MB | Prefill tokens/s | Decode tokens/s | First text (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: |
+| AFM default | 2,738.68 | 143.75 | 1.6414 | 3.4479 |
+| 128 / 512 | 2,732.90 | 143.63 | 1.6450 | 3.4389 |
+| 128 / 1,024 | 2,730.50 | 142.32 | 1.6473 | 3.4538 |
+| 128 / 4,096 | 2,857.19 | 140.63 | 1.5742 | 3.4176 |
+| 64 / 4,096 | 2,750.46 | 141.53 | 1.6346 | 3.4466 |
+| 256 / 8,192 | 2,979.84 | 140.55 | 1.5107 | 3.3416 |
+| 64 / 256 | 2,700.70 | 133.86 | 1.6650 | 3.5790 |
+| AFM default repeat | 2,741.19 | 143.62 | 1.6412 | 3.4440 |
+| Stock oMLX 0.8.5 | 2,819.06 | 150.71 | 1.5852 | 3.2780 |
+
+The 256 / 8,192 setting saved 131 ms to first text but cost 3.20
+decode tokens/s relative to the initial default. All six explicit AFM
+settings and the repeat matched the initial AFM text and cache checks.
+The two servers produced different text on the same prompts.
+
+### Opt-in prompt scheduling
+
+Launch the release CLI with `AFM_QWEN4_PREFILL_BUFFERS=1` to test
+larger buffers during prompt processing. Leave the variable unset for
+the default. No checkpoint conversion, draft model or new CLI option
+is required. Only use this experiment with the tested Qwen4 layout in
+a dedicated process. The switch applies process-wide and detects tensor
+shapes, so a different model with matching activations can also trigger it.
+
+The Metal encoder tracks contiguous BF16 outputs of shape
+`[1, rows, 8192]` per stream. With the M3 Ultra Qwen4 limits of 128
+operations and 512 MB, it temporarily uses 256 operations and 8,192 MB
+for 128 or more rows. A shorter matching output or graph finalization
+clears the flag. Other starting limit pairs stay unchanged.
+
+| Prompt tokens | Setting | Prefill tokens/s | Decode tokens/s | First text (s) | Total (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1,698–1,699 | Default | 2,665.39 | 160.35 | 0.6458 | 2.2576 |
+| 1,698–1,699 | Opt-in | 2,935.37 | 160.05 | 0.5872 | 2.1998 |
+| 4,448–4,449 | Default | 2,739.91 | 143.52 | 1.6410 | 3.4387 |
+| 4,448–4,449 | Opt-in | 2,976.58 | 144.28 | 1.5125 | 3.2898 |
+| 4,448–4,449 repeat | Default | 2,739.74 | 142.66 | 1.6410 | 3.4515 |
+| 4,448–4,449 repeat | Opt-in | 2,934.77 | 144.12 | 1.5339 | 3.3302 |
+| 8,848–8,849 | Default | 2,629.18 | 142.95 | 3.3973 | 5.1975 |
+| 8,848–8,849 | Opt-in | 2,839.06 | 143.00 | 3.1491 | 4.9458 |
+
+The short and repeated middle trials launched the opt-in server first.
+The same executable served both settings. All 12 visible text hashes
+and eight replay checks matched. The paired workspace passed 104 focused
+tests with the default environment. The release benchmark exercised
+the opt-in path. Binary SHA-256 was
+`398c554d96a8f4b0f777b8d77b83567f47cd09cd39212363cda2a9b8948e7e02`.
+
+Against stock oMLX in the preceding run, the middle prompts finished
+12–52 ms later overall. Decode alone remained 4.3–4.4% slower. Longer
+generations can widen the total time difference.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.
