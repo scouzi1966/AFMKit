@@ -34,6 +34,10 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
         let gate = bank(512, 2048, 0.0321)
         let up = bank(512, 2048, 0.0147)
         let down = bank(2048, 512, 0.0079)
+        let indexShared = MLXArray(0..<(2048 * 512)).asType(.float32)
+        let weightShared = (cos(indexShared * 0.0391) / Float(16)).asType(.bfloat16)
+        let sharedDown = QuantizedLinear(weight: weightShared.reshaped(2048, 512),
+                                         bias: nil, groupSize: 64, bits: 4)
         let ids = MLXArray([UInt32(5), 7, 1, 4, 0, 6, 3, 2])
         let scores = MLXArray([Float(0.3), 0.2, 0.15, 0.1, 0.1, 0.05, 0.05, 0.05]).asType(.bfloat16)
         let index = MLXArray(0..<2048).asType(.float32)
@@ -54,6 +58,12 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
                 grid: (512 * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype])[0]
             XCTAssertTrue(arrayEqual(expected, QwenAffineMoEKernels.communityDown(reduction)).item(Bool.self))
+            let sharedX = sin(index[..<512] * (f + 1)).asType(.bfloat16)
+            let factor = MLXArray([Float(0.4375)]).asType(.bfloat16)
+            let shared = Qwen4SharedDown(activation: concatenated([sharedX, factor]), projection: sharedDown)
+            let fused = QwenAffineMoEKernels.communityDown(reduction, shared: shared)
+            let composed = expected + factor * sharedDown(sharedX.reshaped(1, 1, 512))
+            XCTAssertTrue(arrayEqual(fused, composed).item(Bool.self), "combined down at frequency \(f)")
         }
     }
 

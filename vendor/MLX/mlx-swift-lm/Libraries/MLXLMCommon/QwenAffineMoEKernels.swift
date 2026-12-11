@@ -39,6 +39,42 @@ package struct QwenSharedExpertGateUpInputs {
     }
 }
 
+package struct Qwen4SharedDown {
+    package let activation: MLXArray
+    package let projection: QuantizedLinear
+
+    package init(activation: MLXArray, projection: QuantizedLinear) {
+        self.activation = activation
+        self.projection = projection
+    }
+
+    // Follow MLX affine qmv for the scalar gate and qmv_fast for the
+    // matrices. Keep the BF16 four-value sums before FP32 accumulation.
+    package static let projectionHeader = """
+        template<typename U, uint K, uint W>
+        inline U shared_projection(const device U* x, const device uint* weights,
+            const device U* scales, const device U* biases, uint row, uint lane) {
+            const device ushort* codes = (const device ushort*)weights + row * (K / 4);
+            float total = 0.0f;
+            for (uint k = lane * W; k < K; k += 32 * W) {
+                float sum = 0.0f, dot = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < W; j += 4) {
+                    const uint i = k + j;
+                    const ushort v = codes[i / 4];
+                    const U a = x[i], b = x[i+1], c = x[i+2], d = x[i+3];
+                    sum += a + b + c + d;
+                    dot += float(a) * (v & 15) + (float(b) / 16.0f) * (v & 240)
+                        + (float(c) / 256.0f) * (v & 3840) + (float(d) / 4096.0f) * (v & 61440);
+                }
+                const uint g = row * (K / 64) + k / 64;
+                total += float(scales[g]) * dot + sum * float(biases[g]);
+            }
+            return U(simd_sum(total));
+        }
+        """
+}
+
 enum QwenAffineMoEKernels {
     private static let enabled =
         ProcessInfo.processInfo.environment["AFM_QWEN_FUSED_AFFINE_MOE"] != "0"
@@ -138,18 +174,14 @@ enum QwenAffineMoEKernels {
             }
         """, header: dotHeader)
 
-    private static let expertDown = MLXFast.metalKernel(
-        name: "afm_expert_down_vector",
-        inputNames: ["active", "w", "scales", "biases", "ids", "scores"],
-        outputNames: ["result"],
-        source: """
-            // Two output rows reuse the same 512-element expert activation.
-            constexpr uint ROWS = 2;
-            const uint lane = thread_index_in_simdgroup;
-            const uint slot = simdgroup_index_in_threadgroup;
-            const uint row = threadgroup_position_in_grid.x * ROWS;
+    private static let expertDown = makeExpertDown(includeShared: false)
+    private static let combinedDown = makeExpertDown(includeShared: true)
+
+    private static func makeExpertDown(includeShared: Bool) -> MLXFast.MLXFastKernel {
+        var names = ["active", "w", "scales", "biases", "ids", "scores"]
+        if includeShared { names += ["shared", "sw", "ss", "sb"] }
+        let routed = """
             const uint base = ids[slot] * 2048 + row;
-            threadgroup T values[ROWS * 8];
             float4 sums[ROWS];
             #pragma unroll
             for (uint j = 0; j < ROWS; ++j) sums[j] = 0.0f;
@@ -176,17 +208,45 @@ enum QwenAffineMoEKernels {
                 const float sum = simd_sum((v.x + v.y) + (v.z + v.w));
                 if (!lane) values[slot * ROWS + j] = T(sum);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (!slot && lane < ROWS) {
-                T sum = T(0);
-                #pragma unroll
-                for (uint i = 0; i < 8; ++i) {
-                    const T product = values[i * ROWS + lane] * scores[i];
-                    sum = sum + product;
+            """
+        let compute: String
+        if includeShared {
+            compute = """
+                if (slot == 8) {
+                    #pragma unroll
+                    for (uint j = 0; j < ROWS; ++j) {
+                        const T v = shared_projection<T,512,16>(shared, sw, ss, sb, row + j, lane);
+                        if (lane == 0) values[8 * ROWS + j] = T(shared[512] * v);
+                    }
+                } else {
+                    \(routed)
                 }
-                result[row + lane] = sum;
-            }
-        """, header: dotHeader)
+                """
+        } else {
+            compute = routed
+        }
+        return MLXFast.metalKernel(
+            name: includeShared ? "afm_combined_expert_down" : "afm_expert_down_vector",
+            inputNames: names, outputNames: ["result"],
+            source: """
+                constexpr uint ROWS = 2;
+                const uint lane = thread_index_in_simdgroup;
+                const uint slot = simdgroup_index_in_threadgroup;
+                const uint row = threadgroup_position_in_grid.x * ROWS;
+                threadgroup T values[ROWS * \(includeShared ? 9 : 8)];
+                \(compute)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (!slot && lane < ROWS) {
+                    T sum = T(0);
+                    #pragma unroll
+                    for (uint i = 0; i < 8; ++i) {
+                        const T product = values[i * ROWS + lane] * scores[i];
+                        sum = sum + product;
+                    }
+                    result[row + lane] = \(includeShared ? "T(sum + values[8 * ROWS + lane])" : "sum");
+                }
+                """, header: includeShared ? dotHeader + "\n" + Qwen4SharedDown.projectionHeader : dotHeader)
+    }
 
     static func communityGateUp(_ inputs: [MLXArray]) -> MLXArray {
         expertGate(inputs, template: [("T", DType.bfloat16)],
@@ -194,10 +254,17 @@ enum QwenAffineMoEKernels {
             outputShapes: [[8, 512]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
-    static func communityDown(_ inputs: [MLXArray]) -> MLXArray {
-        expertDown(inputs, template: [("T", DType.bfloat16)],
-            grid: (1024 * 256, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[1, 1, 2048]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    static func communityDown(_ inputs: [MLXArray], shared: Qwen4SharedDown? = nil) -> MLXArray {
+        let threads = shared == nil ? 256 : 288
+        var operands = inputs
+        if let shared {
+            let projection = shared.projection
+            operands += [shared.activation, projection.weight, projection.scales, projection.biases!]
+        }
+        return (shared == nil ? expertDown : combinedDown)(operands,
+            template: [("T", DType.bfloat16)], grid: (1024 * threads, 1, 1),
+            threadGroup: (threads, 1, 1), outputShapes: [[1, 1, 2048]],
+            outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
     static let gateUpKernel = MLXFast.metalKernel(
@@ -703,6 +770,7 @@ enum QwenAffineMoEKernels {
         up: QuantizedSwitchLinear,
         down: QuantizedSwitchLinear,
         communityDecode: Bool = false,
+        communityShared: Qwen4SharedDown? = nil,
         independentRows: Bool = false,
         allowGroup64Independent: Bool = false,
         sharedExpertDown: QwenSharedExpertDownInputs? = nil,
@@ -809,6 +877,7 @@ enum QwenAffineMoEKernels {
             ? concatenated([scoreValues, MLXArray.zeros([8 - scoreValues.size], dtype: input.dtype)])
             : scoreValues
         if nativeChainEnabled && !independentRows {
+            guard communityShared == nil else { return nil }
             let key = ChainKey(
                 inputDimensions: gate.inputDims,
                 intermediateDimensions: gate.outputDims,
@@ -841,8 +910,9 @@ enum QwenAffineMoEKernels {
             ])
             return communityDown([
                 active, down.weight, down.scales, downBiases, flatIndices, flatScores,
-            ])
+            ], shared: communityShared)
         }
+        guard communityShared == nil else { return nil }
 
         let activationKernel = sharedExpertGateUp != nil ? independentSharedGateUpKernel
             : (independentRows ? independentGateUpKernel : gateUpKernel)
@@ -944,7 +1014,8 @@ public extension SwitchGLU {
 
 package extension SwitchGLU {
     func qwenAffineDecode(
-        _ input: MLXArray, indices: MLXArray, scores: MLXArray, communityDecode: Bool
+        _ input: MLXArray, indices: MLXArray, scores: MLXArray, communityDecode: Bool,
+        communityShared: Qwen4SharedDown? = nil
     ) -> MLXArray? {
         guard let gate = gateProj as? QuantizedSwitchLinear,
               let up = upProj as? QuantizedSwitchLinear,
@@ -957,7 +1028,7 @@ package extension SwitchGLU {
             gate: gate,
             up: up,
             down: down,
-            communityDecode: communityDecode)
+            communityDecode: communityDecode, communityShared: communityShared)
     }
 
     /// Experimental independent-row launch; Qwen's strict-tail opt-in only.

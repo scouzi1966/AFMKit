@@ -12,6 +12,9 @@ import MLX
 import MLXFast
 import MLXLMCommon
 import MLXNN
+#if canImport(Metal)
+import Metal
+#endif
 
 // Read diagnostic switches once, outside the per-layer decode loop.
 private enum QwenDecodeDiagnostics {
@@ -4149,31 +4152,7 @@ enum Qwen4SharedDecode {
         ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_DECODE"] != "0"
         && ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_GATE"] != "0"
 
-    // Follow MLX affine qmv for the scalar gate and qmv_fast for the
-    // matrices. Keep the BF16 four-value sums before FP32 accumulation.
-    private static let header = """
-        template<typename U, uint K, uint W>
-        inline U shared_projection(const device U* x, const device uint* weights,
-            const device U* scales, const device U* biases, uint row, uint lane) {
-            const device ushort* codes = (const device ushort*)weights + row * (K / 4);
-            float total = 0.0f;
-            for (uint k = lane * W; k < K; k += 32 * W) {
-                float sum = 0.0f, dot = 0.0f;
-                #pragma unroll
-                for (uint j = 0; j < W; j += 4) {
-                    const uint i = k + j;
-                    const ushort v = codes[i / 4];
-                    const U a = x[i], b = x[i+1], c = x[i+2], d = x[i+3];
-                    sum += a + b + c + d;
-                    dot += float(a) * (v & 15) + (float(b) / 16.0f) * (v & 240)
-                        + (float(c) / 256.0f) * (v & 3840) + (float(d) / 4096.0f) * (v & 61440);
-                }
-                const uint g = row * (K / 64) + k / 64;
-                total += float(scales[g]) * dot + sum * float(biases[g]);
-            }
-            return U(simd_sum(total));
-        }
-        """
+    private static let header = Qwen4SharedDown.projectionHeader
     private static let gateUp = MLXFast.metalKernel(
         name: "qwen4_shared_gate_up",
         inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub", "sw", "ss", "sb", "table"],
@@ -4239,8 +4218,20 @@ enum Qwen4SharedDecode {
 
     static func call(_ x: MLXArray, routed: MLXArray, gate: Linear, up: Linear,
                      down: Linear, score: Linear, parallelForTesting: Bool? = nil) -> MLXArray? {
+        guard routed.shape == x.shape, routed.dtype == x.dtype,
+              let shared = prepare(x, gate: gate, up: up, down: down, score: score,
+                                   parallelForTesting: parallelForTesting) else { return nil }
+        let d = shared.projection
+        let b = downKernel([shared.activation, d.weight, d.scales, d.biases!],
+            template: [("T", x.dtype)],
+            grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [x.shape], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        return routed + b
+    }
+
+    static func prepare(_ x: MLXArray, gate: Linear, up: Linear, down: Linear, score: Linear,
+                        parallelForTesting: Bool? = nil) -> Qwen4SharedDown? {
         guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
-              routed.shape == x.shape, routed.dtype == x.dtype,
               Device.defaultDevice().deviceType == .gpu,
               let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
               let d = down as? QuantizedLinear, let s = score as? QuantizedLinear
@@ -4263,11 +4254,7 @@ enum Qwen4SharedDecode {
             template: [("T", x.dtype)],
             grid: (513 * threads, 1, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[513]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
-        let b = downKernel([a, d.weight, d.scales, d.biases!],
-            template: [("T", x.dtype)],
-            grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
-            outputShapes: [x.shape], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
-        return routed + b
+        return Qwen4SharedDown(activation: a, projection: d)
     }
 }
 
@@ -4449,6 +4436,22 @@ enum Qwen4RegisterRouter {
 }
 
 private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
+    private static let confirmCombined: Void = {
+        if ProcessInfo.processInfo.environment["AFM_QWEN4_TRACE_EXPERTS"] == "1" {
+            print("Qwen4 combined expert down active")
+        }
+    }()
+    private static let combinedDownEnabled: Bool = {
+        if let override = ProcessInfo.processInfo.environment["AFM_QWEN4_COMBINED_DOWN"] {
+            return override == "1"
+        }
+        #if canImport(Metal)
+        return MTLCreateSystemDefaultDevice()?.name == "Apple M3 Ultra"
+        #else
+        return false
+        #endif
+    }()
+
     private static let fusedSharedExpert =
         ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_FUSED_SHARED_EXPERT"] == "1"
     private static let reportSharedExpertTrace =
@@ -4611,6 +4614,15 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
             }
             scores = stockScores
         }
+        if Self.combinedDownEnabled, verificationPolicy == nil,
+           let shared = Qwen4SharedDecode.prepare(x, gate: sharedExpert.gateProj,
+               up: sharedExpert.upProj, down: sharedExpert.downProj, score: sharedExpertGate),
+           let output = switchMLP.qwenAffineDecode(x, indices: indices, scores: scores,
+               communityDecode: true, communityShared: shared) {
+            _ = Self.confirmCombined
+            return output
+        }
+
         let fusedRouted: MLXArray?
         if verificationPolicy == nil {
             fusedRouted = switchMLP.qwenAffineDecode(
