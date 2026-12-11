@@ -730,6 +730,42 @@ Against stock oMLX in the preceding run, the middle prompts finished
 12–52 ms later overall. Decode alone remained 4.3–4.4% slower. Longer
 generations can widen the total time difference.
 
+## Vector router on December 10, 2026
+
+The Qwen4 router projects a 2,048-element BF16 activation to 256 logits
+once per layer, 40 times per generated token. The new kernel loads four
+adjacent BF16 values at once and unrolls the 16 iterations per lane.
+It preserves the order of the 64 products per lane, the shuffle reduction,
+and BF16 output rounding. The existing shape, dtype, layer and device
+guards still apply. Set `AFM_QWEN4_VECTOR_ROUTER=0` to select the scalar
+kernel. The checkpoint is unchanged.
+
+All AFM runs below used the same release executable, prompt scheduling
+enabled, a fixed 256-token warm-up and three uncached requests per row.
+The middle repeat reversed the order of the AFM launches. The build
+included only the router change. Grouping the four recurrent inputs was
+slower in an earlier screen and was discarded.
+
+| Prompt tokens | Generated | Router | Decode tokens/s | First text (s) | Total (s) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 1,698–1,699 | 256 | Scalar | 160.10 | 0.5860 | 2.2016 |
+| 1,698–1,699 | 256 | Vector | 165.34 | 0.5872 | 2.1540 |
+| 4,448–4,449 | 1,024 | Scalar | 143.13 | 1.5386 | 8.6966 |
+| 4,448–4,449 | 1,024 | Vector | 147.49 | 1.5368 | 8.4862 |
+| 4,448–4,449 | 1,024 | Stock oMLX 0.8.5 | 152.20 | 1.5937 | 8.3034 |
+| 4,448–4,449 | 1,024 | Vector repeat | 147.03 | 1.5493 | 8.5216 |
+| 4,448–4,449 | 1,024 | Scalar repeat | 143.02 | 1.5391 | 8.7116 |
+| 8,848–8,849 | 256 | Scalar | 143.12 | 3.1397 | 4.9343 |
+| 8,848–8,849 | 256 | Vector | 147.01 | 3.1303 | 4.8773 |
+
+The 1,024-token runs saved 190–210 ms per request. The remaining decode
+gap to stock oMLX was 3.1–3.4%. The two servers generated different text.
+All 12 uncached AFM visible text hashes and eight replay hashes and hit
+lengths matched the scalar controls. The paired workspace passed 104
+focused tests including exact comparison of both router implementations
+with an MLX linear layer. Release executable SHA-256 was
+`28c7832ebef110208e3616bc575bec4a68334d7ec664158f33252b2556146442`.
+
 ## Reproduce the AFM requests
 
 With the paired release build of maclocal-api, start the text server.

@@ -96,8 +96,10 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
         let gate = Linear(weight: weight)
         for frequency: Float in [0.01, 0.13, 0.29, 0.79, 1.03, 1.79] {
             let x = cos(index[..<2048] * frequency).asType(.bfloat16).reshaped(1, 1, 2048)
-            let actual = try XCTUnwrap(Qwen4RouterProjection.call(x, gate))
-            XCTAssertTrue(arrayEqual(actual, gate(x)).item(Bool.self))
+            for vector in [false, true] {
+                let actual = try XCTUnwrap(Qwen4RouterProjection.call(x, gate, vectorForTesting: vector))
+                XCTAssertTrue(arrayEqual(actual, gate(x)).item(Bool.self))
+            }
         }
         XCTAssertNil(Qwen4RouterProjection.call(
             MLXArray.zeros([1, 2, 2048], dtype: .bfloat16), gate))

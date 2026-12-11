@@ -4337,12 +4337,41 @@ enum Qwen4RouterProjection {
             for (ushort k = 16; k > 0; k >>= 1) acc += simd_shuffle_down(acc, k);
             if (lane == 0) result[row] = T(acc);
         """)
-    static func call(_ x: MLXArray, _ gate: Linear) -> MLXArray? {
+    private static let vectorEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_VECTOR_ROUTER"] != "0"
+
+    // Each load is four adjacent BF16 values. Retain the exact lane
+    // traversal and ordered 64-term dot before the shuffle reduction.
+    private static let vectorProjection = MLXFast.metalKernel(
+        name: "qwen4_router_vec", inputNames: ["input", "matrix"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            using Vec = metal::vec<T, 4>;
+            const device Vec* x = (const device Vec*)input;
+            const device Vec* w = (const device Vec*)matrix + 512 * row;
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                const float4 a = float4(x[32 * i + lane]);
+                const float4 b = float4(w[32 * i + lane]);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) acc += a[j] * b[j];
+            }
+            #pragma unroll
+            for (ushort k = 16; k > 0; k >>= 1) acc += simd_shuffle_down(acc, k);
+            if (lane == 0) result[row] = T(acc);
+        """)
+
+    static func call(
+        _ x: MLXArray, _ gate: Linear, vectorForTesting: Bool? = nil
+    ) -> MLXArray? {
         guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
               type(of: gate) == Linear.self, gate.bias == nil,
               gate.weight.dtype == .bfloat16, gate.weight.shape == [256, 2048],
               Device.defaultDevice().deviceType == .gpu else { return nil }
-        return projection([x, gate.weight], template: [("T", x.dtype)],
+        let kernel = (vectorForTesting ?? vectorEnabled) ? vectorProjection : projection
+        return kernel([x, gate.weight], template: [("T", x.dtype)],
             grid: (256 * 32, 1, 1), threadGroup: (32, 1, 1),
             outputShapes: [[1, 1, 256]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
     }
