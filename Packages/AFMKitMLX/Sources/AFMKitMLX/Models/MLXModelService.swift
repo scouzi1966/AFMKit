@@ -5947,6 +5947,19 @@ public final class MLXModelService:
         return chunk
     }
 
+    // Some XML calls omit the outer brackets around a sequence of objects.
+    // Decode the entire sequence, preserving commas and nested arrays in values.
+    static func objectArrayArgument(_ value: Any, schema: [String: Any]) -> [[String: Any]]? {
+        guard schema["type"] as? String == "array",
+              let items = schema["items"] as? [String: Any],
+              items["type"] as? String == "object" else { return nil }
+        if let object = value as? [String: Any] { return [object] }
+        guard let text = value as? String else { return nil }
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard body.first == "{", body.last == "}" else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data("[\(body)]".utf8)) as? [[String: Any]]
+    }
+
     /// Convert a vendor ToolCall to an OpenAI-compatible ResponseToolCall.
     static func convertToolCall(_ tc: ToolCall, index: Int, paramNameMapping: [String: String] = [:], tools: [RequestTool]? = nil) -> ResponseToolCall {
         // Apply parameter name mapping (e.g. snake_case → camelCase) if provided.
@@ -6274,9 +6287,14 @@ public final class MLXModelService:
 
         // Type coercion: "5" → 5, "true" → true, etc.
         for (key, value) in argsDict {
-            guard let stringValue = value as? String,
-                  let propSchema = props[key] as? [String: Any],
+            guard let propSchema = props[key] as? [String: Any],
                   let schemaType = propSchema["type"] as? String else { continue }
+            if let objects = objectArrayArgument(value, schema: propSchema) {
+                argsDict[key] = objects
+                changed = true
+                continue
+            }
+            guard let stringValue = value as? String else { continue }
             if let coerced = coerceStringValue(
                 stringValue,
                 schemaType: schemaType,
@@ -8273,6 +8291,8 @@ public final class MLXModelService:
         forceDisableThinking: Bool
     ) -> (kwargs: [String: any Sendable], note: String?) {
         guard canonicalModelType == "apertus"
+            || canonicalModelType == "qwen4_moe"
+            || canonicalModelType == "qwen4_exp"
             || canonicalModelType == "muse_glimmer"
             || canonicalModelType == "glm5_next"
             || canonicalModelType == "glm5_next_text"
@@ -8286,6 +8306,22 @@ public final class MLXModelService:
         let effort = (normalized["reasoning_effort"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+
+        if canonicalModelType == "qwen4_moe" || canonicalModelType == "qwen4_exp" {
+            // Qwen4 validates effort and the thinking flag together before rendering.
+            if explicitNoThinking || effort == "none" || effort == "off" {
+                normalized["enable_thinking"] = false
+                normalized["reasoning_effort"] = "off"
+            } else if let effort {
+                switch effort {
+                case "minimal", "low": normalized["reasoning_effort"] = "low"
+                case "medium", "high": normalized["reasoning_effort"] = "high"
+                case "max", "xhigh": normalized["reasoning_effort"] = "xhigh"
+                default: normalized.removeValue(forKey: "reasoning_effort")
+                }
+            }
+            return (normalized, nil)
+        }
 
         if canonicalModelType == "apertus" {
             // Apertus has a binary deliberation switch, not graded effort.
