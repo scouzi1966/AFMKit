@@ -2286,7 +2286,16 @@ public final class MLXModelService:
         // Explicit MTP resolves synchronously and fails closed. Disabled-MTP
         // startup only checks local resources; a missing sidecar is prefetched
         // asynchronously after the base model is ready.
-        let usesEmbeddedMTP = AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
+        // A local DFlash2 directory explicitly overrides an embedded head.
+        // Never infer this from a target name or download a drafter implicitly.
+        let draftDirectory: URL? = {
+            guard mtpEnabled, modelArchitecture.canonicalModelType == "qwen4_moe",
+                  let id = mtpModelID,
+                  let url = resolver.localFilesystemURLIfExists(NSString(string: id).expandingTildeInPath),
+                  Qwen4ExpMTPGenerator.isDFlashDirectory(url) else { return nil }
+            return url
+        }()
+        let usesEmbeddedMTP = draftDirectory == nil && AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
             canonicalModelType: modelArchitecture.canonicalModelType,
             embeddedAssetsPresent: AFMMLXSpeculativeModelCompatibility.hasEmbeddedAssets(
                 modelDirectory: directory))
@@ -2299,7 +2308,9 @@ public final class MLXModelService:
             )
         }
         let resolvedMTPSidecar: String?
-        if usesEmbeddedMTP {
+        if let draftDirectory {
+            resolvedMTPSidecar = draftDirectory.appendingPathComponent("model.safetensors").path
+        } else if usesEmbeddedMTP {
             resolvedMTPSidecar = nil
         } else {
             do {
@@ -2325,7 +2336,7 @@ public final class MLXModelService:
             )
         }
 
-        if mtpEnabled, modelArchitecture.canonicalModelType == "qwen4_moe",
+        if mtpEnabled, draftDirectory == nil, modelArchitecture.canonicalModelType == "qwen4_moe",
            let path = resolvedMTPSidecar,
            !AFMMLXSpeculativeModelCompatibility.validQwen4Sidecar(
                URL(fileURLWithPath: path), base: directory) {
@@ -2444,7 +2455,27 @@ public final class MLXModelService:
             // checkpoint. Earlier Qwen generations continue using sidecars.
             var loadedMTPBinding: MTPGeneratorBinding?
             if mtpEnabled {
-                if usesEmbeddedMTP {
+                if let draftDirectory {
+                    let backoff = enablePrefixCaching && kvBits == nil
+                        ? BatchScheduler.qwenARReplayBackoffTokenCount(
+                            ProcessInfo.processInfo.environment["AFM_QWEN_PREFIX_REPLAY_BACKOFF"]) : 0
+                    let policy = AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy()
+                    loadedMTPBinding = try await loaded.perform {
+                        (context: ModelContext) async throws -> MTPGeneratorBinding in
+                        let generator: Qwen4ExpMTPGenerator
+                        if let qwen = context.model as? Qwen4ExpModel {
+                            generator = try Qwen4ExpMTPGenerator(model: qwen,
+                                dflashDirectory: draftDirectory, depth: mtpDepth, promptBackoff: backoff, verificationPolicy: policy)
+                        } else if let vlm = context.model as? Qwen4ExpVL {
+                            generator = try vlm.makeDFlashGenerator(directory: draftDirectory,
+                                depth: mtpDepth, promptBackoff: backoff, verificationPolicy: policy)
+                        } else {
+                            throw MLXServiceError.loadFailed("DFlash2 requires the Qwen4 MoE target")
+                        }
+                        print("[MTP] Qwen4 DFlash2 loaded for text, depth \(generator.depth), verifier \(policy)")
+                        return MTPGeneratorBinding(modelID: modelID, generator: .qwenNext(generator))
+                    }
+                } else if usesEmbeddedMTP {
                     guard let runtimeModelKind = AFMMLXMTPRuntimePolicy.compatibleModelKind(
                         mtpEnabled: mtpEnabled,
                         factory: actualFactory,
