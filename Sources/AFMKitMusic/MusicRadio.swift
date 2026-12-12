@@ -43,7 +43,7 @@ public struct MusicRadio: Sendable {
     public static func validate(prompt: String, bpm: Int, bars: Int, sections: Int?, output: URL?) throws {
         guard (70...160).contains(bpm), (16...48).contains(bars),
               !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              prompt.utf8.count <= 4096, (sections ?? 1) > 0 else {
+              prompt.utf8.count <= 3800, (sections ?? 1) > 0 else {
             throw Failure.invalidConfiguration
         }
         if let output {

@@ -70,7 +70,7 @@ final class ACELanguageModel {
         }
         try backbone.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
         backbone.train(false)
-        eval(backbone)
+        try checkedEval(backbone)
         self.model = backbone
         self.loop = try Loop(directory: directory.appendingPathComponent("loop"))
         reset()
@@ -97,12 +97,14 @@ final class ACELanguageModel {
         // Bound prefill memory. Only the last position needs an output projection.
         while remaining.count > 512 {
             _ = forward(remaining.prefix(512))
-            eval(cache.flatMap { $0.state })
+            try checkedEval(cache.flatMap { $0.state })
             try Task.checkCancellation()
             remaining = remaining.dropFirst(512)
         }
         let last = forward(remaining)[0..., remaining.count - 1, 0...]
-        return (head?(last) ?? model.projectLMHead(last)).reshaped(-1)
+        let logits = (head?(last) ?? model.projectLMHead(last)).reshaped(-1)
+        try checkedEval(logits)
+        return logits
     }
 
     private func forward(_ tokens: ArraySlice<Int>) -> MLXArray {
@@ -139,7 +141,7 @@ final class ACELanguageModel {
         } else {
             head = Linear(weight: table.weight[ids], bias: nil)
         }
-        eval(head)
+        try checkedEval(head)
         reducedHead = (rows, head)
         return head
     }
@@ -194,7 +196,7 @@ final class ACELanguageModel {
                 initial = MLXRandom.normal([context, width], dtype: .bfloat16, key: MLXRandom.key(42))
                     / sqrt(Float(width))
             }
-            eval(initial, projection, scale, decay)
+            try checkedEval(initial, projection, scale, decay)
         }
 
         func inject(_ write: MLXArray, into state: MLXArray) -> MLXArray {

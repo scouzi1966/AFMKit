@@ -52,7 +52,7 @@ final class ACEWaveDecoder {
         weights = prepared
         let angle = MLXArray.arange(4096, dtype: .float32) * (Float.pi / 2048)
         window = 0.5 - 0.5 * MLX.cos(angle)
-        eval(Array(weights.values) + [window])
+        try checkedEval(Array(weights.values) + [window])
     }
 
     private static func blockName(_ i: Int) -> String {
@@ -136,7 +136,7 @@ final class ACEWaveDecoder {
         )[0]
     }
 
-    private func block(_ x: MLXArray, _ i: Int) -> MLXArray {
+    private func block(_ x: MLXArray, _ i: Int) throws -> MLXArray {
         let name = Self.blockName(i)
         let (st, sf) = Self.strides[i]
         let batch = x.dim(0), time = x.dim(1), bins = x.dim(2)
@@ -146,7 +146,7 @@ final class ACEWaveDecoder {
         let act = name + ".act"
         let conv = convGeneral(snake(x, act), weights[name + ".conv1.weight"]!, padding: 1, flip: true)
         let hidden = snake(conv + weights[name + ".conv1.bias"]!.reshaped(-1), act)
-        eval(shortcut, hidden)
+        try checkedEval(shortcut, hidden)
         let expanded = convTransposed2d(
             hidden, kernel, stride: [st, sf],
             padding: [(kernel.dim(1) - st) / 2, (kernel.dim(2) - sf) / 2]
@@ -155,7 +155,7 @@ final class ACEWaveDecoder {
         let phases = expanded.reshaped(batch, time, st, bins, sf, channels)
         let sum = phases + shortcut.reshaped(batch, time, 1, bins, 1, channels)
         let result = sum.reshaped(batch, time * st, bins * sf, channels)
-        result.eval()
+        try checkedEval(result)
         return result
     }
 
@@ -188,11 +188,11 @@ final class ACEWaveDecoder {
         let first = linear(snake(input, base + ".act"), base + ".conv1")
         let second = linear(snake(first, base + ".act2"), base + ".conv2")
         let projection = second + linear(input, base + ".shortcut")
-        let shared = block(projection.reshaped(1, count, 8 * config.width, 8).swappedAxes(2, 3), 0)
+        let shared = try block(projection.reshaped(1, count, 8 * config.width, 8).swappedAxes(2, 3), 0)
         var x = concatenated(shared.split(parts: 2, axis: -1), axis: 0)
         for i in 1..<Self.strides.count {
             try Task.checkCancellation()
-            x = block(x, i)
+            x = try block(x, i)
         }
         let spectra = conv2d(x, weights["output_conv.weight"]!, padding: 3) + weights["output_conv.bias"]!.reshaped(2)
         let frames = count * 4
@@ -206,6 +206,7 @@ final class ACEWaveDecoder {
             grid: (2 * samples, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[samples, 2]], outputDTypes: [.float32]
         )[0]
+        try checkedEval(pcm)
         let audio = pcm.asArray(Float.self)
         guard audio.allSatisfy({ $0.isFinite }) else { throw Failure("Non-finite samples in audio.") }
         return audio

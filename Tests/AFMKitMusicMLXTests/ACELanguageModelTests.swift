@@ -1,3 +1,4 @@
+import AFMKitMLX
 import Foundation
 import MLX
 import XCTest
@@ -24,6 +25,7 @@ final class ACELanguageModelTests: XCTestCase {
               !root.isEmpty else {
             throw XCTSkip("Set AFM_ACE_MUSIC_MODELS to the local ACE Music V1 Flash directory.")
         }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let base = URL(fileURLWithPath: root, isDirectory: true)
         let directory = try XCTUnwrap(["lm-mlx-4bit", "lm-mlx-8bit", "lm"].map {
             base.appendingPathComponent($0)

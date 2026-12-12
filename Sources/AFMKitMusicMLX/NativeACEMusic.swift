@@ -53,7 +53,11 @@ public actor NativeACEMusic: MusicGenerating {
 
     public func radioSection(prompt: String, score: String, duration: Double, seed: UInt32) async throws -> [Float] {
         guard !score.isEmpty else { throw Failure.invalid }
-        return try await render(prompt, "", score, duration, seed)
+        do {
+            return try await render(prompt, "", score, duration, seed)
+        } catch Failure.badAudio {
+            throw ACEMusic.Failure.badAudio
+        }
     }
 
     private func render(_ prompt: String, _ lyrics: String, _ score: String?, _ duration: Double,
@@ -63,7 +67,11 @@ public actor NativeACEMusic: MusicGenerating {
         guard !busy else { throw Failure.busy }
         busy = true
         defer { busy = false }
-        return try await engine.run(prompt, lyrics, score, duration, seed)
+        do {
+            return try await engine.run(prompt, lyrics, score, duration, seed)
+        } catch ACETokenError.input, ACETokenError.context {
+            throw Failure.invalid
+        }
     }
 }
 
@@ -101,28 +109,19 @@ private actor Engine {
         trace("decoding")
         var samples = try decoder.decode(latent)
         guard samples.count == plan.codes.count * 1920 * 2 else { throw NativeACEMusic.Failure.badAudio }
-        try StereoWave.normalize(&samples)
+        if score != nil {
+            // Trim the final partial token pair to the exact beat grid.
+            let count = Int((duration * 48_000).rounded()) * 2
+            guard samples.count >= count else { throw NativeACEMusic.Failure.badAudio }
+            samples.removeLast(samples.count - count)
+        }
+        try ACEAudioOutput.normalize(&samples)
         trace("rendered \(samples.count / 2) stereo frames")
         return samples
     }
 }
 
 enum StereoWave {
-    // Linked gain preserves the stereo image. Leave headroom for subsequent radio crossfades.
-    static func normalize(_ samples: inout [Float]) throws {
-        var peak: Float = 0
-        var energy: Double = 0
-        for sample in samples {
-            guard sample.isFinite else { throw NativeACEMusic.Failure.badAudio }
-            peak = max(peak, abs(sample))
-            energy += Double(sample) * Double(sample)
-        }
-        guard peak > 1e-8 else { throw NativeACEMusic.Failure.badAudio }
-        let rms = Float((energy / Double(samples.count)).squareRoot())
-        let gain = min(0.95 / peak, 0.125 / rms)
-        for i in samples.indices { samples[i] *= gain }
-    }
-
     static func encode(_ samples: [Float]) throws -> Data {
         guard !samples.isEmpty, samples.count.isMultiple(of: 2),
               samples.count <= (Int(UInt32.max) - 36) / 3 else { throw NativeACEMusic.Failure.badAudio }

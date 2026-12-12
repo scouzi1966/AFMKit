@@ -82,7 +82,7 @@ final class ACEDiT {
             try load("model.\(name).bias", [output])
         }
         weights = w
-        eval(Array(all.values))
+        try checkedEval(Array(all.values))
     }
 
     private func linear(_ x: MLXArray, _ name: String) -> MLXArray {
@@ -119,7 +119,7 @@ final class ACEDiT {
             }
             let embeddings = table.take(MLXArray(ids.map(Int32.init)), axis: 0)
             let result = try tower(embeddings)
-            eval(result)
+            try checkedEval(result)
             return result
         }
         let p = try encode(prompt, 512, "prompt", promptEncoder)
@@ -162,7 +162,7 @@ final class ACEDiT {
         let frequencies = MLXArray((0..<128).map { Foundation.exp(logBase * Float($0) / 128) })
         let input = weights["model.proj_in.weight"]!.reshaped(2048, 8192)
         let output = weights["model.proj_out.weight"]!.reshaped(2048, 2048)
-        eval(text, context, music, valid, noise, frequencies)
+        try checkedEval(text, context, music, valid, noise, frequencies)
         let state = try solve(noise) { latent, time in
             let target = linear(latent.asType(.bfloat16), "target_proj")
             let patches = concatenated([target, context], axis: 1)
@@ -197,7 +197,7 @@ final class ACEDiT {
             history.insert((start, value), at: 0)
             if index == 0 {
                 let midpoint = state - value * Float(h / 2)
-                eval(midpoint)
+                try checkedEval(midpoint)
                 value = try velocity(midpoint, Float(middle))
             } else {
                 // Integrate the linear or quadratic velocity interpolant by Gaussian quadrature.
@@ -217,7 +217,7 @@ final class ACEDiT {
                 value = sum
             }
             state = state - value * Float(h)
-            eval(state)
+            try checkedEval(state)
         }
         return state
     }

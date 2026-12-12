@@ -10,11 +10,12 @@ decisions are in [`Architecture/`](Architecture/README.md).
 
 ## Package architecture
 
-Sixteen public modules are published from one Swift package and one tag:
+The root Swift package exposes the following products, depending on the compiler.
 
 | Area | Public products | Dependency boundary |
 | --- | --- | --- |
 | Core and Apple | `AFMKitCore`, `AFMOpenAICompat`, `AFMKitInference`, `AFMEvalKit`, `AFMKitApple`, `AFMKitEmbeddings`, `AFMKitSpeech`, `AFMKitSpeechSynthesis`, `AFMKitVision`, `AFMKitServices` | Provider-neutral contracts and independently selectable Apple services. |
+| Music | `AFMKitMusic`, `AFMKitMusicMLX` | Single songs, continuous jazz and an optional in-process ACE Music renderer for Apple silicon. |
 | DwarfStar | `AFMKitDwarfStar`, `AFMKitFoundationModelsDwarfStar` | Exact-pinned Hub/Xet dependencies, the AFM-owned ds4 adapter/resources, and an Xcode 27-only `LanguageModel` bridge. |
 | MLX | `AFMKitMLX`, `AFMKitMLXAudio`, `AFMKitMLXImage`, `AFMKitFoundationModelsMLX` | The exact AFM-compatible MLX graph, provider-neutral local audio and image generation, and the Xcode 27 bridge. |
 
@@ -22,7 +23,7 @@ The root manifest uses Swift tools 6.1, keeps a macOS 26 deployment floor, and
 declares an iOS 16 deployment floor for the basic provider-neutral layer.
 With Xcode 26 (Swift 6.3), the root package exposes `AFMKitCore`,
 `AFMOpenAICompat`, `AFMKitInference`, `AFMEvalKit`, the five service products,
-`AFMKitMLX`, `AFMKitMLXAudio`, and `AFMKitMLXImage`. Xcode 27 (Swift 6.4)
+`AFMKitMusic`, `AFMKitMusicMLX`, `AFMKitMLX`, `AFMKitMLXAudio`, and `AFMKitMLXImage`. Xcode 27 (Swift 6.4)
 also exposes `AFMKitApple`, `AFMKitFoundationModelsMLX`, and
 `AFMKitFoundationModelsDwarfStar`; those products import
 macOS 27 Foundation Models APIs and remain runtime-gated to macOS 27. CI checks
@@ -31,7 +32,7 @@ both product matrices with `Scripts/check-sdk-product-exposure.sh`.
 The supported iOS surface is intentionally narrow: `AFMKitCore`,
 `AFMOpenAICompat`, and `AFMKitInference`. An arm64 iOS Simulator consumer
 compiles these three products in CI without compiling any concrete provider or
-service module. Speech, Vision, MLXAudio, MLXImage, Services, DwarfStar, MLX, Apple
+service module. Music, Speech, Vision, MLXAudio, MLXImage, Services, DwarfStar, MLX, Apple
 Foundation Models, and their bridges have not completed independent iOS audits
 and must not yet be selected by iOS targets. Their macOS behavior is unchanged.
 Broader iOS work is tracked in
@@ -54,6 +55,55 @@ Consumers select runtime products from that same package dependency:
 .product(name: "AFMKitMLX", package: "AFMKit")
 .product(name: "AFMKitMLXAudio", package: "AFMKit")
 ```
+
+## Generate music in a Swift app (experimental)
+
+Add the `AFMKitMusic` and `AFMKitMusicMLX` products from this package to a macOS 26+
+Apple silicon app. [MusicDemo](Examples/MusicDemo) is a complete standalone SwiftPM
+consumer. It has no AFM executable, web server, Python or service dependency.
+
+```swift
+import Foundation
+import AFMKitMusic
+import AFMKitMusicMLX
+
+func makeSong(models: URL, destination: URL) async throws {
+    let renderer = try NativeACEMusic(modelDirectory: models)
+    let wave = try await renderer.song(prompt: "Mellow acoustic jazz", duration: 30, seed: 1966)
+    try wave.write(to: destination, options: .withoutOverwriting)
+}
+```
+
+For continuous jazz, keep the renderer alive and call
+`try await MusicRadio(generator: renderer).play(bpm: 96)` from a cancellable task.
+Cancel that task to stop. For a finite recording, pass `sections: 3, muted: true, output: url`.
+Radio generates related scores and blends overlapping performances. It can repeat the
+last four bars when rendering falls behind. The progress callback reports repeats and
+underruns. A renderer handles one request at a time. Use `await renderer.unload()` to
+release its references to the models between sessions.
+
+Choose the root of a trusted local Flash installation on a mounted external disk.
+It must contain `lm-mlx-4bit/` with tokenizer and `loop/`, `dit/` with `tokenizer/`,
+and `decoder/`. The SDK loads these on demand and never downloads model files.
+Keep the disk mounted for the session. A sandboxed app should retain access to the
+user-selected directory while generating audio.
+
+```sh
+cd Examples/MusicDemo
+swift run -c release MusicDemo "/Volumes/YourDisk/ACE-Music-V1-Flash" jazz.wav 30
+```
+
+Native songs target 0.08–180 seconds and return 48 kHz stereo 24-bit PCM WAV.
+The model can end a song early. Native generation uses the Flash 4-bit language
+model, full-context diffusion transformer and waveform decoder. Sampling and peak
+handling differ from the reference service, so a seed does not imply identical audio
+across renderers. For a lightweight client of an existing loopback service, link just
+`AFMKitMusic` and use `ACEMusic(port: 23765)` as the generator.
+
+The Swift implementation adapts [ACE Music V1 Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/bcd16f844619e1e64dbceabc0e8018a17cb61d8d)
+under [Apache 2.0](docs/licenses/ACE-Music.txt). The
+[model weights](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) are distributed
+separately under their own terms.
 
 ## Apple service host requirements
 

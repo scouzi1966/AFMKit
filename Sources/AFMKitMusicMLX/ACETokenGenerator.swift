@@ -98,11 +98,18 @@ final class ACETokenGenerator {
         return (text, base)
     }
 
+    static func codeLimit(duration: Double, scored: Bool) -> Int {
+        // Scored sections must reach the final beat even when the tempo does
+        // not divide the 25 Hz token grid. The decoder trims excess frames.
+        if scored { return ((Int((duration * 48_000).rounded()) + 3839) / 3840) * 2 }
+        return Int((duration * 25).rounded(.down)) & ~1
+    }
+
     func generate(prompt: String, lyrics: String, score: String?, duration: Double, seed: UInt32) throws -> ACEMusicPlan {
         try Task.checkCancellation()
         let request = try ACETokenPrompt(prompt: prompt, lyrics: lyrics, score: score, duration: duration)
         defer { model.reset() }
-        let limit = Int((duration * 25).rounded(.down)) & ~1
+        let limit = Self.codeLimit(duration: duration, scored: score != nil)
         let (text, fields) = try plan(request, seed: seed)
         let input = try encode(request.musicPrefix(plan: text))
         guard input.count + limit <= Self.context else { throw ACETokenError.context }

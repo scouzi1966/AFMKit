@@ -11,14 +11,27 @@ final class NativeMusicTests: XCTestCase {
 
     func testStereoGainAndMalformedAudio() throws {
         var samples: [Float] = [-1, 0.5, 0.25, 0]
-        try StereoWave.normalize(&samples)
+        try ACEAudioOutput.normalize(&samples)
         XCTAssertEqual(samples[0], -2 * samples[1])
         XCTAssertLessThanOrEqual(abs(samples[0]), 0.95)
         for var invalid: [Float] in [[], [0, 0], [.nan, 1], [1, .infinity]] {
-            XCTAssertThrowsError(try StereoWave.normalize(&invalid))
+            XCTAssertThrowsError(try ACEAudioOutput.normalize(&invalid))
         }
         XCTAssertThrowsError(try StereoWave.encode([0]))
         XCTAssertThrowsError(try StereoWave.encode([.nan, 0]))
+    }
+
+    func testRadioTokenPairsCoverTheLastBeat() {
+        for bpm in 70...160 {
+            for bars in 16...48 {
+                let seconds = 240 * Double(bars) / Double(bpm)
+                let count = ACETokenGenerator.codeLimit(duration: seconds, scored: true)
+                let frames = Int((seconds * 48_000).rounded())
+                XCTAssertTrue(count.isMultiple(of: 2))
+                XCTAssertTrue((0..<3840).contains(count * 1920 - frames))
+            }
+        }
+        XCTAssertEqual(ACETokenGenerator.codeLimit(duration: 6, scored: false), 150)
     }
 
     func testPCM24StereoWave() throws {

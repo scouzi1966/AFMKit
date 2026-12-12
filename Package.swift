@@ -210,7 +210,7 @@ var targets: [Target] = [
         ]
     ),
     .testTarget(name: "AFMKitMusicTests", dependencies: ["AFMKitMusic"]),
-    .testTarget(name: "AFMKitMusicMLXTests", dependencies: ["AFMKitMusic", "AFMKitMusicMLX", "MLX"]),
+    .testTarget(name: "AFMKitMusicMLXTests", dependencies: ["AFMKitMusic", "AFMKitMusicMLX", "AFMKitMLX", "MLX"]),
     .executableTarget(
         name: "encuda",
         dependencies: [.product(name: "ArgumentParser", package: "swift-argument-parser")],
