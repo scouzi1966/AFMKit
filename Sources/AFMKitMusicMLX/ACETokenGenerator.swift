@@ -110,7 +110,7 @@ final class ACETokenGenerator {
         let request = try ACETokenPrompt(prompt: prompt, lyrics: lyrics, score: score, duration: duration)
         defer { model.reset() }
         let limit = Self.codeLimit(duration: duration, scored: score != nil)
-        let (text, fields) = try plan(request, seed: seed)
+        let (text, fields) = try request.scoredPlan ?? plan(request, seed: seed)
         let input = try encode(request.musicPrefix(plan: text))
         guard input.count + limit <= Self.context else { throw ACETokenError.context }
         model.reset()

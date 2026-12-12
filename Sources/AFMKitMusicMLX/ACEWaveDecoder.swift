@@ -49,6 +49,14 @@ final class ACEWaveDecoder {
             let key = Self.blockName(i) + ".conv1.weight"
             prepared[key] = prepared[key]![0..., .stride(by: -1), .stride(by: -1)]
         }
+        // For frequency-only upsampling, pack each subpixel phase into the
+        // output channels once. This avoids convolving a zero-inserted input.
+        for (index, stride) in Self.strides.enumerated() where stride.0 == 1 && stride.1 > 1 {
+            let key = Self.blockName(index) + ".transposed_conv.weight"
+            if let packed = Self.phaseKernel(prepared[key]!, stride: stride.1) {
+                prepared[key] = packed
+            }
+        }
         weights = prepared
         let angle = MLXArray.arange(4096, dtype: .float32) * (Float.pi / 2048)
         window = 0.5 - 0.5 * MLX.cos(angle)
@@ -136,21 +144,47 @@ final class ACEWaveDecoder {
         )[0]
     }
 
+    /// A [C, 3, 2*S, C] transposed kernel has two input bins per phase.
+    /// Reverse the two spatial axes for correlation, preserving phase order.
+    static func phaseKernel(_ weight: MLXArray, stride: Int) -> MLXArray? {
+        guard weight.ndim == 4, stride == 2 || stride == 4,
+              weight.dim(1) == 3, weight.dim(2) == 2 * stride,
+              weight.dim(0) == weight.dim(3) else { return nil }
+        let c = weight.dim(0)
+        let phases = weight.reshaped(c, 3, 2, stride, c).transposed(3, 0, 1, 2, 4)
+        return phases[0..., 0..., .stride(by: -1), .stride(by: -1), 0...]
+            .reshaped(stride * c, 3, 2, c)
+    }
+
+    static func upsample(_ x: MLXArray, kernel: MLXArray, stride: (Int, Int)) -> MLXArray {
+        let (st, sf) = stride
+        let channels = kernel.dim(3)
+        if kernel.dim(0) != channels {
+            // Padding adds one bin. Drop half of it from each edge after
+            // interleaving phases to match the original symmetric padding.
+            let width = x.dim(2) * sf
+            let expanded = conv2d(x, kernel, padding: 1)
+                .reshaped(x.dim(0), x.dim(1), width + sf, channels)
+            return expanded[0..., 0..., (sf / 2)..<(width + sf / 2), 0...]
+        }
+        return convTransposed2d(
+            x, kernel, stride: [st, sf],
+            padding: [(kernel.dim(1) - st) / 2, (kernel.dim(2) - sf) / 2]
+        )
+    }
+
     private func block(_ x: MLXArray, _ i: Int) throws -> MLXArray {
         let name = Self.blockName(i)
         let (st, sf) = Self.strides[i]
         let batch = x.dim(0), time = x.dim(1), bins = x.dim(2)
         let kernel = weights[name + ".transposed_conv.weight"]!
-        let channels = kernel.dim(0)
+        let channels = kernel.dim(3)
         let shortcut = linear(x, name + ".projection") + weights[name + ".transposed_conv.bias"]!.reshaped(-1)
         let act = name + ".act"
         let conv = convGeneral(snake(x, act), weights[name + ".conv1.weight"]!, padding: 1, flip: true)
         let hidden = snake(conv + weights[name + ".conv1.bias"]!.reshaped(-1), act)
         try checkedEval(shortcut, hidden)
-        let expanded = convTransposed2d(
-            hidden, kernel, stride: [st, sf],
-            padding: [(kernel.dim(1) - st) / 2, (kernel.dim(2) - sf) / 2]
-        )
+        let expanded = Self.upsample(hidden, kernel: kernel, stride: (st, sf))
         // A nearest-neighbor residual broadcasts across both new sub-pixel axes.
         let phases = expanded.reshaped(batch, time, st, bins, sf, channels)
         let sum = phases + shortcut.reshaped(batch, time, 1, bins, 1, channels)
@@ -212,11 +246,22 @@ final class ACEWaveDecoder {
         return audio
     }
 
+    /// Coalesce pairs of full windows on Macs with enough unified memory.
+    /// The kept samples still have the same 16-frame margin on either side.
+    static func chunkSize(total: Int, chunk: Int, overlap: Int, memory: UInt64) -> Int {
+        guard memory >= 48 * 1024 * 1024 * 1024, chunk == 128, overlap == 32,
+              total >= 2 * chunk - overlap, (total - overlap).isMultiple(of: 2 * (chunk - overlap))
+        else { return chunk }
+        return 2 * chunk - overlap
+    }
+
     func decode(_ latent: MLXArray) throws -> [Float] {
         guard latent.ndim == 2, latent.dim(1) == 128 else { throw Failure("Expected [frames, 128] latents.") }
         let total = latent.dim(0)
         guard total > 0 else { return [] }
-        let chunk = config.chunk_frames, hop = chunk - config.chunk_overlap
+        let chunk = Self.chunkSize(total: total, chunk: config.chunk_frames, overlap: config.chunk_overlap,
+                                   memory: ProcessInfo.processInfo.physicalMemory)
+        let hop = chunk - config.chunk_overlap
         let last = max(0, total - chunk)
         let elements = 2 * config.samples_per_latent
         var pcm: [Float] = []

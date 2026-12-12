@@ -77,14 +77,20 @@ func makeSong(models: URL, destination: URL) async throws {
 For continuous jazz, keep the renderer alive and call
 `try await MusicRadio(generator: renderer).play(bpm: 96)` from a cancellable task.
 Cancel that task to stop. For a finite recording, pass `sections: 3, muted: true, output: url`.
-Radio generates related scores and blends overlapping performances. It can repeat the
-last four bars when rendering falls behind. The progress callback reports repeats and
-underruns. A renderer handles one request at a time. Use `await renderer.unload()` to
-release its references to the models between sessions.
+Radio generates related scores and blends overlapping performances. An instrumental
+score that supplies tempo, meter and key goes straight to music token generation with
+the original caption. Songs and incomplete scores still use the language model to plan.
+The player can repeat the last four bars when rendering falls behind. The progress
+callback reports repeats and underruns. A renderer handles one request at a time.
+Use `await renderer.unload()` to release its references to the models between sessions.
 
 Choose the root of a trusted local Flash installation on a mounted external disk.
-It must contain `lm-mlx-4bit/` with tokenizer and `loop/`, `dit/` with `tokenizer/`,
-and `decoder/`. The SDK loads these on demand and never downloads model files.
+The default language model is `lm-mlx-4bit/`. Set `AFMKIT_MUSIC_BITS=8` before
+launch to use `lm-mlx-8bit/` instead. Set it to `4` or unset it to switch back.
+Both models can share a root. The selected folder must contain its tokenizer and
+`loop/`. The root must also contain `dit/` with `tokenizer/` and `decoder/`.
+The SDK reads the selection at initialization and fails if the requested assets
+are missing. It never downloads model files.
 Keep the disk mounted for the session. A sandboxed app should retain access to the
 user-selected directory while generating audio.
 
@@ -94,7 +100,7 @@ swift run -c release MusicDemo "/Volumes/YourDisk/ACE-Music-V1-Flash" jazz.wav 3
 ```
 
 Native songs target 0.08–180 seconds and return 48 kHz stereo 24-bit PCM WAV.
-The model can end a song early. Native generation uses the Flash 4-bit language
+The model can end a song early. Native generation uses the selected Flash language
 model, full-context diffusion transformer and waveform decoder. Sampling and peak
 handling differ from the reference service, so a seed does not imply identical audio
 across renderers. For a lightweight client of an existing loopback service, link just

@@ -45,6 +45,28 @@ struct ACETokenPrompt {
             + "<|im_start|>assistant\n"
     }
 
+    /// A complete instrumental score already fixes all the musical metadata.
+    /// Keep the requested sound and section role instead of sampling a second
+    /// description that can introduce an ending in the middle of a set.
+    var scoredPlan: (String, [String: String])? {
+        guard score != nil, lyrics.isEmpty,
+              given["bpm"] != nil, given["keyscale"] != nil, given["timesignature"] != nil
+        else { return nil }
+        var fields = given
+        fields["language"] = "unknown"
+        fields["caption"] = caption
+        // Quote the caption as one scalar, even when the prompt contains a
+        // newline, quotation mark or a string that looks like a metadata key.
+        guard let data = try? JSONEncoder().encode(caption),
+              let quoted = String(data: data, encoding: .utf8) else { return nil }
+        var text = "<think>\n"
+        for key in Self.order {
+            guard let value = fields[key] else { return nil }
+            text += "\(key): \(key == "caption" ? quoted : value)\n"
+        }
+        return (text, fields)
+    }
+
     var planPrefix: String {
         "<think>\n" + (given["bpm"].map { "bpm: \($0)\n" } ?? "")
     }

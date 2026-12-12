@@ -11,7 +11,7 @@ public actor NativeACEMusic: MusicGenerating {
 
         public var errorDescription: String? {
             switch self {
-            case .missingAssets: "Select a local ACE Music V1 Flash directory with lm-mlx-4bit, dit and decoder."
+            case .missingAssets: "Select a local ACE Music V1 Flash directory with the selected MLX language model, dit and decoder."
             case .invalid: "Expected ACE Music V1 Flash, a nonempty prompt, 0.08–180 seconds and WAV output."
             case .busy: "This ACE Music renderer is busy."
             case .badAudio: "Native ACE Music produced invalid audio."
@@ -24,10 +24,11 @@ public actor NativeACEMusic: MusicGenerating {
 
     /// Checks the local asset layout. Weights load on the first request. No downloads.
     public init(modelDirectory: URL) throws {
+        let language = try Self.languageFolder(bits: ProcessInfo.processInfo.environment["AFMKIT_MUSIC_BITS"])
         let assets = [
-            "lm-mlx-4bit/config.json", "lm-mlx-4bit/model.safetensors",
-            "lm-mlx-4bit/tokenizer.json", "lm-mlx-4bit/tokenizer_config.json",
-            "lm-mlx-4bit/loop/config.json", "lm-mlx-4bit/loop/weights.safetensors",
+            "\(language)/config.json", "\(language)/model.safetensors",
+            "\(language)/tokenizer.json", "\(language)/tokenizer_config.json",
+            "\(language)/loop/config.json", "\(language)/loop/weights.safetensors",
             "dit/config.json", "dit/weights.safetensors",
             "dit/tokenizer/tokenizer.json", "dit/tokenizer/tokenizer_config.json",
             "decoder/config.json", "decoder/weights.safetensors"
@@ -37,7 +38,19 @@ public actor NativeACEMusic: MusicGenerating {
             return FileManager.default.isReadableFile(atPath: file.path) &&
                 (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }) else { throw Failure.missingAssets }
-        engine = Engine(root: modelDirectory)
+        engine = Engine(root: modelDirectory, language: language)
+    }
+
+    private struct ACELanguagePrecisionError: LocalizedError {
+        var errorDescription: String? { "AFMKIT_MUSIC_BITS must be 4 or 8." }
+    }
+
+    static func languageFolder(bits: String?) throws -> String {
+        switch bits {
+        case nil, "4": return "lm-mlx-4bit"
+        case "8": return "lm-mlx-8bit"
+        default: throw ACELanguagePrecisionError()
+        }
     }
 
     /// Drop the loaded models after any in-flight generation finishes.
@@ -81,7 +94,13 @@ private actor Engine {
     let root: URL
     private var models: (ACETokenGenerator, ACEDiT, ACEWaveDecoder)?
     private let tracing = ProcessInfo.processInfo.environment["AFMKIT_MUSIC_TRACE"] == "1"
-    init(root: URL) { self.root = root }
+    private let language: String
+
+    init(root: URL, language: String) {
+        self.root = root
+        self.language = language
+    }
+
     func unload() { models = nil }
 
     private func trace(_ stage: String) {
@@ -92,9 +111,9 @@ private actor Engine {
              _ seed: UInt32) throws -> [Float] {
         try Task.checkCancellation()
         if models == nil {
-            trace("loading local weights")
+            trace("loading local weights from \(language)")
             try MLXMetalLibrary.ensureAvailable(verbose: false)
-            let lm = try ACETokenGenerator(directory: root.appendingPathComponent("lm-mlx-4bit"))
+            let lm = try ACETokenGenerator(directory: root.appendingPathComponent(language))
             let dit = try ACEDiT(directory: root.appendingPathComponent("dit"))
             let decoder = try ACEWaveDecoder(assets: root.appendingPathComponent("decoder"))
             models = (lm, dit, decoder)
