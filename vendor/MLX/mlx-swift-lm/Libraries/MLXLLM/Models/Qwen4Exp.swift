@@ -4817,7 +4817,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: SelectiveShardedEmbedding?
     private var mappedNGramTable: Qwen4ExpMappedNGramTable?
 
-    init(_ config: Qwen4ExpTextConfiguration, pleLayerIndex: Int) {
+    init(_ config: Qwen4ExpTextConfiguration, pleLayerIndex: Int, perHeadTables: Bool? = nil) {
         ngramSize = config.ngramSize
         headsPerNgram = config.headsPerNgram
         eosTokenID = config.eosTokenID
@@ -4838,8 +4838,8 @@ final class Qwen4ExpNGramEmbedding: Module {
         // mlx-community serializes one unpadded table per hash head. Give
         // each a virtual address range of equal width so the existing gather
         // can select a shard by division. Hashing still uses each prime size.
-        let perHead = config.modelType == "qwen4_moe_text"
-        perHeadTables = perHead
+        let perHead = perHeadTables ?? (config.modelType == "qwen4_moe_text")
+        self.perHeadTables = perHead
         let stride = sizes.max() ?? 0
         if perHead {
             offsets = sizes.indices.map { $0 * stride }
@@ -6877,18 +6877,18 @@ private struct Qwen4ExpEmbeddedMTPCheckpoint {
               !name.split(separator: "/").contains("..")
         else { throw error("Unsafe Qwen Next shard path in safetensor index") }
 
-        let root = modelDirectory.resolvingSymlinksInPath()
-            .standardizedFileURL.path + "/"
+        let root = modelDirectory.resolvingSymlinksInPath().standardizedFileURL
         let candidate = modelDirectory.appendingPathComponent(name)
             .standardizedFileURL
         guard FileManager.default.fileExists(atPath: candidate.path) else {
             throw error("Qwen Next MTP tensor shard is missing: \(name)")
         }
         let resolved = candidate.resolvingSymlinksInPath()
-        guard resolved.path.hasPrefix(root) else {
+        guard qwenNGramPathIsInsideCheckpointBoundary(resolved, modelRoot: root) else {
             throw error("Qwen Next shard path escapes the model directory")
         }
-        return resolved
+        // MLX dispatches on the .safetensors extension of the snapshot entry.
+        return candidate
     }
 
     private static func error(_ message: String) -> NSError {
@@ -7137,14 +7137,32 @@ public final class Qwen4ExpMTPHead: Module {
         let checkpoint = try Qwen4ExpEmbeddedMTPCheckpoint(
             modelDirectory: modelDirectory)
         let raw = try checkpoint.loadArrays()
-        let weights = checkpoint.nativeLayout
+        // The top-level oQ mtp.* tensors preserve the native delta norms
+        // even when fc_embedding is packed. AFM conversions use folded norms.
+        let community = config.modelType == "qwen4_moe_text" && raw["mtp.fc_embedding.scales"] != nil
+        let weights = checkpoint.nativeLayout || community
             ? prepareCheckpointWeights(raw)
             : prepareEmbeddedCheckpointWeights(raw)
         let head = Qwen4ExpMTPHead(config)
+        var overrides: BaseConfiguration.PerLayerQuantization?
+        if community {
+            let data = try Data(contentsOf: modelDirectory.appendingPathComponent("config.json"))
+            overrides = try JSONDecoder().decode(BaseConfiguration.self, from: data).perLayerQuantization
+            guard let overrides else {
+                throw Qwen4ExpMappedNGramTableError.invalidHeader("Missing MTP quantization")
+            }
+            for key in weights.keys where key.hasSuffix(".scales") {
+                let path = String(key.dropLast(".scales".count))
+                guard let q = overrides.quantization(layer: "mtp." + path),
+                      q.mode == .affine, [2, 3, 4, 5, 6, 8].contains(q.bits),
+                      [32, 64, 128].contains(q.groupSize) else {
+                    throw Qwen4ExpMappedNGramTableError.invalidHeader("Invalid MTP quantization: " + path)
+                }
+            }
+        }
         quantize(model: head, filter: { path, _ in
-            weights["\(path).scales"] != nil
-                ? (groupSize, bits, mode)
-                : nil
+            guard weights["\(path).scales"] != nil else { return nil }
+            return overrides?.quantization(layer: "mtp." + path)?.asTuple ?? (groupSize, bits, mode)
         })
         try head.update(
             parameters: ModuleParameters.unflattened(weights), verify: [.all])
@@ -7153,7 +7171,7 @@ public final class Qwen4ExpMTPHead: Module {
     }
 }
 
-public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, RetainedRequestOwnedDecodeBatchModel, InteriorPrefillCaptureModel {
+public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, KVCacheDimensionProvider, RetainedRequestOwnedDecodeBatchModel, InteriorPrefillCaptureModel {
     /// Qwen Next's native predictor is precision-sensitive. Quantizing the
     /// raw sidecar below q8 materially reduces draft acceptance, so every
     /// public loading path uses this floor unless a higher precision is
@@ -7886,6 +7904,72 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
         }
     }
 
+    /// The per-layer projection cache limit cannot account for forty copies
+    /// across the stack. Leave headroom for Metal, the KV cache and macOS.
+    static func canCacheExpertProjections(
+        modelBytes: UInt64, projectionBytes: UInt64,
+        memory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if environment["VMLX_FUSED_GATE_UP_CACHE_LIMIT_BYTES"].flatMap(Int.init) != nil
+            || environment["VMLX_FUSED_GATE_UP_CACHE_LIMIT_MB"].flatMap(Int.init) != nil {
+            return true // let SwitchGLU apply the caller's explicit limit
+        }
+        let budget = memory / 5 * 4
+        return modelBytes <= budget && projectionBytes <= budget - modelBytes
+    }
+
+    package func prepareCheckpointLayout(weights: [String: MLXArray]) throws {
+        guard configuration.modelType == "qwen4_moe_text", !usesMappedNGramTable else { return }
+        for (index, layerID) in configuration.pleLayerIDs.enumerated() {
+            guard model.layers.indices.contains(layerID - 1),
+                  let ple = model.layers[layerID - 1].ple else { continue }
+            let path = "model.layers.\(layerID - 1).ple.ple_embedding.ngram_embedding."
+            let prefix = weights["language_model." + path + "shards.0.weight"] == nil
+                ? path : "language_model." + path
+            let shards = prefix + "shards."
+            // The original community export stores one prime-sized matrix per
+            // hash head as ngram_embedding.N. oQ slices one padded, contiguous
+            // table into equal pieces. Its hash offsets must be cumulative.
+            guard weights.keys.contains(where: { $0.hasPrefix(shards) }) else { continue }
+            let parts = configuration.splitNgramParts
+            let divisor = configuration.ngramVocabularyDivisor
+            let rows = ple.pleEmbedding.hostHeadSizes.reduce(0, +)
+            guard parts > 0, divisor > 0, parts <= weights.count,
+                  weights.keys.filter({ $0.hasPrefix(shards) && $0.hasSuffix(".weight") }).count == parts
+            else { throw Qwen4ExpMappedNGramTableError.invalidHeader("Incomplete PLE shards for " + path) }
+            let padded = ((rows + Int64(divisor) - 1) / Int64(divisor)) * Int64(divisor)
+            guard padded.isMultiple(of: Int64(parts)),
+                  (0..<parts).allSatisfy({ part in
+                      guard let w = weights[shards + "\(part).weight"] else { return false }
+                      return w.ndim == 2 && w.dim(0) == Int(padded) / parts
+                  }) else {
+                throw Qwen4ExpMappedNGramTableError.invalidHeader("Invalid PLE shard rows for " + path)
+            }
+            if let scale = weights[prefix + "weight_scale"],
+               scale.size != 1 || scale.item(Float.self) != 1 {
+                throw Qwen4ExpMappedNGramTableError.invalidHeader("Unsupported PLE weight scale")
+            }
+            let embedding = Qwen4ExpNGramEmbedding(
+                configuration, pleLayerIndex: index, perHeadTables: false)
+            var replacement = ModuleChildren()
+            replacement["ple_embedding"] = .value(embedding)
+            ple.update(modules: replacement)
+        }
+        if weights.keys.contains(where: { $0.contains(".ple.ple_embedding.ngram_embedding.shards.") }) {
+            var total: UInt64 = 0
+            var projections: UInt64 = 0
+            for (key, value) in weights {
+                total += UInt64(value.nbytes)
+                if key.contains(".switch_mlp.gate_proj.") || key.contains(".switch_mlp.up_proj.") {
+                    projections += UInt64(value.nbytes)
+                }
+            }
+            let cache = Self.canCacheExpertProjections(modelBytes: total, projectionBytes: projections)
+            for layer in model.layers { layer.mlp.switchMLP.allowsFusedGateUpCache = cache }
+        }
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var result = [String: MLXArray]()
         // The native MLX sharded-embedding layout preserves Qwen's zero-centered
@@ -7933,6 +8017,10 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
             }
             guard !normalizedKey.hasSuffix(".ngram_heads_offsets"),
                   !normalizedKey.hasSuffix(".ngram_heads_vocab_sizes") else { continue }
+            if nativeShardedLayout, configuration.modelType == "qwen4_moe_text",
+               normalizedKey.hasSuffix(".ple.ple_embedding.ngram_embedding.weight_scale") {
+                continue // validated identity scale, not a learnable parameter
+            }
             var key = normalizedKey
             if key.contains(".ple.ple_embedding.ngram_embedding.shard_") {
                 key = key.replacingOccurrences(

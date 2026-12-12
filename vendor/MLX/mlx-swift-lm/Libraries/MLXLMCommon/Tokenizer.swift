@@ -29,6 +29,7 @@ public func loadTokenizerConfig(configuration: ModelConfiguration, hub: HubApi) 
     case .directory(let directory):
         modelDir = directory
     }
+    if let native = try qwen4TiktokenConfiguration(modelDir) { return native }
     convertTiktokenIfNeeded(modelDirectory: modelDir)
 
     // from AutoTokenizer.from() -- this lets us override parts of the configuration
@@ -143,6 +144,7 @@ public class TokenizerReplacementRegistry: @unchecked Sendable {
         "InternLM2Tokenizer": "PreTrainedTokenizer",
         "Qwen2Tokenizer": "PreTrainedTokenizer",
         "Qwen3Tokenizer": "PreTrainedTokenizer",
+        "Qwen4Tokenizer": "PreTrainedTokenizer",
         "CohereTokenizer": "PreTrainedTokenizer",
         "GPTNeoXTokenizer": "PreTrainedTokenizer",
         "TokenizersBackend": "PreTrainedTokenizer",
@@ -235,6 +237,73 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
 
 // MARK: - TikToken → tokenizer.json conversion
 
+// Some Qwen4 exports ship only ranks, added tokens and a Python renderer.
+// Build their BPE in memory so a read-only Hub snapshot also works. An explicit
+// tokenizer or template supplied by the model always takes precedence.
+private func qwen4TiktokenConfiguration(_ directory: URL) throws -> (Config, Config)? {
+    let ranks = directory.appendingPathComponent("tiktoken.model")
+    guard FileManager.default.fileExists(atPath: ranks.path),
+          !FileManager.default.fileExists(atPath: directory.appendingPathComponent("tokenizer.json").path)
+    else { return nil }
+    let configURL = directory.appendingPathComponent("tokenizer_config.json")
+    guard let data = try? Data(contentsOf: configURL),
+          var config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          config["tokenizer_class"] as? String == "Qwen4Tokenizer",
+          let pattern = config["pretokenize_regex"] as? String, !pattern.isEmpty
+    else { return nil }
+    let tokenizer = try tiktokenDictionary(
+        tiktokenURL: ranks, configURL: configURL, splitPattern: pattern)
+    if config["chat_template"] == nil {
+        let templateURL = directory.appendingPathComponent("chat_template.jinja")
+        config["chat_template"] = (try? String(contentsOf: templateURL, encoding: .utf8))
+            ?? qwen4ChatTemplate
+    }
+    return (updateTokenizerConfig(Config(config as [NSString: Any])),
+            Config(tokenizer as [NSString: Any]))
+}
+
+private let qwen4ChatTemplate = #"""
+{%- set effort = reasoning_effort | default('high') -%}
+{%- if enable_thinking is defined and not enable_thinking -%}{%- set effort = 'off' -%}{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.<|im_end|>\n' -}}
+{%- if tools -%}
+    {{- '<|im_start|>system\n# Tools\n\n<tools>\n' -}}
+    {%- for tool in tools -%}{{- tool | tojson -}}{{- '\n' -}}{%- endfor -%}
+    {{- '</tools>\nUse <tool_call> with <function=name> and <parameter=name> tags for function calls.<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {{- '<|im_start|>' ~ message.role ~ '\n' -}}
+    {%- if message.role == 'assistant' -%}
+        {{- '<think>' ~ (message.reasoning_content | default('') | trim) ~ '</think>' -}}
+    {%- endif -%}
+    {%- if message.content is string -%}{{- message.content -}}
+    {%- elif message.content is iterable -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'image' or part.type == 'image_url' -%}{{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif part.type == 'video' -%}{{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif part.type == 'text' -%}{{- part.text -}}{%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- if message.tool_calls -%}
+        {%- for entry in message.tool_calls -%}
+            {{- '<tool_call>\n<function=' ~ entry.function.name ~ '>\n' -}}
+            {%- for key, value in entry.function.arguments.items() -%}
+                {{- '<parameter=' ~ key ~ '>\n' -}}
+                {%- if value is string -%}{{- value -}}{%- else -%}{{- value | tojson -}}{%- endif -%}
+                {{- '\n</parameter>\n' -}}
+            {%- endfor -%}
+            {{- '</function>\n</tool_call>' -}}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- if message.role == 'tool' -%}{{- '\n' -}}{%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
+"""#
+
 /// Check if the model directory has tiktoken.model but no tokenizer.json,
 /// and auto-convert if needed. This supports models like mlx-community/Kimi-K2.5-3bit
 /// that ship with a TikTokenTokenizer instead of a standard HuggingFace tokenizer.
@@ -253,9 +322,9 @@ private func convertTiktokenIfNeeded(modelDirectory: URL) {
     let configURL = modelDirectory.appending(path: "tokenizer_config.json")
 
     do {
-        try tiktokenToTokenizerJson(
-            tiktokenURL: tiktokenModelURL, configURL: configURL,
-            outputURL: tokenizerJsonURL)
+        let tokenizer = try tiktokenDictionary(tiktokenURL: tiktokenModelURL, configURL: configURL)
+        let data = try JSONSerialization.data(withJSONObject: tokenizer, options: [.sortedKeys])
+        try data.write(to: tokenizerJsonURL, options: .atomic)
     } catch {
         // Non-fatal: if conversion fails, the normal error path will handle it
         print("[MLXLMCommon] tiktoken conversion failed: \(error)")
@@ -266,12 +335,12 @@ private func convertTiktokenIfNeeded(modelDirectory: URL) {
 ///
 /// tiktoken.model format: each line is "base64_encoded_token rank\n"
 /// The output is a standard HuggingFace BPE tokenizer.json with byte-level encoding.
-private func tiktokenToTokenizerJson(
-    tiktokenURL: URL, configURL: URL, outputURL: URL
-) throws {
+private func tiktokenDictionary(
+    tiktokenURL: URL, configURL: URL, splitPattern: String? = nil
+) throws -> [String: Any] {
     // 1. Read tiktoken.model: base64_token rank
     let content = try String(contentsOf: tiktokenURL, encoding: .utf8)
-    let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+    let lines = content.split(whereSeparator: \.isNewline)
 
     struct TokenEntry {
         let bytes: [UInt8]
@@ -320,27 +389,15 @@ private func tiktokenToTokenizerJson(
             continue
         }
 
-        // Find valid split: both halves must already exist
-        var found = false
+        // Qwen4 ranks the merged bytes, so every valid pair producing that
+        // token must have its priority. Taking only the first split changes
+        // even the role strings "user" and "assistant".
         for i in 1 ..< entry.bytes.count {
             let left = Array(entry.bytes[..<i])
             let right = Array(entry.bytes[i...])
             if existingTokens.contains(left) && existingTokens.contains(right) {
                 merges.append((bytesToUnicodeStr(left), bytesToUnicodeStr(right)))
-                found = true
-                break
-            }
-        }
-        if !found {
-            // Try from right (longer left part)
-            for i in stride(from: entry.bytes.count - 1, through: 1, by: -1) {
-                let left = Array(entry.bytes[..<i])
-                let right = Array(entry.bytes[i...])
-                if existingTokens.contains(left) && existingTokens.contains(right) {
-                    merges.append((bytesToUnicodeStr(left), bytesToUnicodeStr(right)))
-                    found = true
-                    break
-                }
+                if splitPattern == nil { break }
             }
         }
         existingTokens.insert(entry.bytes)
@@ -369,10 +426,13 @@ private func tiktokenToTokenizerJson(
     }
 
     // 6. Build tokenizer.json
-    let vocabDict = Dictionary(uniqueKeysWithValues: vocabPairs)
+    let vocabDict = Dictionary(vocabPairs, uniquingKeysWith: min)
+    guard !vocabDict.isEmpty, vocabDict.count == vocabPairs.count else {
+        throw TokenizerError(message: "Malformed tiktoken vocabulary")
+    }
     let mergeStrings = merges.map { "\($0.0) \($0.1)" }
 
-    let tokenizerJson: [String: Any] = [
+    var tokenizerJson: [String: Any] = [
         "version": "1.0",
         "added_tokens": addedTokensList,
         "pre_tokenizer": [
@@ -396,9 +456,17 @@ private func tiktokenToTokenizerJson(
         ] as [String: Any],
     ]
 
-    let jsonData = try JSONSerialization.data(
-        withJSONObject: tokenizerJson, options: [.sortedKeys])
-    try jsonData.write(to: outputURL)
+    if let splitPattern {
+        tokenizerJson["pre_tokenizer"] = [
+            "type": "Sequence",
+            "pretokenizers": [
+                ["type": "Split", "pattern": ["Regex": splitPattern],
+                 "behavior": "Isolated", "invert": false] as [String: Any],
+                ["type": "ByteLevel", "add_prefix_space": false, "use_regex": false],
+            ],
+        ] as [String: Any]
+    }
+    return tokenizerJson
 }
 
 /// Build the byte-to-unicode mapping used by HuggingFace byte-level BPE.

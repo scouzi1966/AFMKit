@@ -5,7 +5,7 @@ import MLXLMCommon
 import XCTest
 
 final class AFMMLXMTPRuntimePolicyTests: XCTestCase {
-    func testQwen4CommunityUsesExplicitSidecarOnlyWhenEnabled() {
+    func testQwen4CommunityRequiresQualifiedEmbeddedAssetsOrSidecar() {
         XCTAssertNil(AFMMLXMTPRuntimePolicy.compatibleModelKind(
             mtpEnabled: false, factory: .llm, canonicalModelType: "qwen4_moe"))
         XCTAssertEqual(AFMMLXMTPRuntimePolicy.compatibleModelKind(
@@ -13,6 +13,8 @@ final class AFMMLXMTPRuntimePolicyTests: XCTestCase {
         XCTAssertEqual(AFMMLXMTPRuntimePolicy.compatibleModelKind(
             mtpEnabled: true, factory: .vlm, canonicalModelType: "qwen4_moe"), .qwenNextVision)
         XCTAssertFalse(AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
+            canonicalModelType: "qwen4_moe", embeddedAssetsPresent: false))
+        XCTAssertTrue(AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
             canonicalModelType: "qwen4_moe", embeddedAssetsPresent: true))
     }
 

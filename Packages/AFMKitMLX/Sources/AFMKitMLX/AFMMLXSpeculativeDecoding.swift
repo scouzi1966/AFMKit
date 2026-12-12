@@ -1,5 +1,6 @@
 import Foundation
 import AFMKitCore
+import MLXLMCommon
 
 public enum AFMMLXSpeculativeDecodingMode: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case off
@@ -160,16 +161,27 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
         let hasMTPSidecar = FileManager.default.fileExists(
             atPath: modelDirectory.appendingPathComponent("mtp.safetensors").path
         )
-        let hasEmbeddedAssets = hasCompleteEmbeddedGLMMTP(
+        return evaluate(
+            config: config,
+            hasMTPSidecar: hasMTPSidecar,
+            embeddedAssetsPresent: hasEmbeddedAssets(modelDirectory: modelDirectory, config: config))
+    }
+
+    static func hasEmbeddedAssets(modelDirectory: URL) -> Bool {
+        let url = modelDirectory.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: url),
+              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return hasEmbeddedAssets(modelDirectory: modelDirectory, config: config)
+    }
+
+    private static func hasEmbeddedAssets(modelDirectory: URL, config: [String: Any]) -> Bool {
+        hasCompleteEmbeddedGLMMTP(
             modelDirectory: modelDirectory, config: config)
             || hasCompleteEmbeddedQwenNextMTP(
                 modelDirectory: modelDirectory, config: config)
             || hasCompleteEmbeddedDeepseekDSpark(
                 modelDirectory: modelDirectory, config: config)
-        return evaluate(
-            config: config,
-            hasMTPSidecar: hasMTPSidecar,
-            embeddedAssetsPresent: hasEmbeddedAssets)
     }
 
     private static func isMTPCompatibleConfiguration(_ config: [String: Any]) -> Bool {
@@ -209,7 +221,8 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
             text["model_type"] as? String ?? "")
         let mtp = text["mtp"] as? [String: Any]
         let layers = (mtp?["num_hidden_layers"] as? NSNumber)?.intValue ?? 0
-        return (topLevelType == "qwen4_exp" || textType == "qwen4_exp_text")
+        return (topLevelType == "qwen4_exp" || textType == "qwen4_exp_text"
+            || (topLevelType == "qwen4_moe" && textType == "qwen4_moe_text"))
             && layers == 1
     }
 
@@ -331,7 +344,9 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
         nativeLayout: Bool
     ) -> Bool {
         guard hasEmbeddedMTPConfiguration(config) else { return false }
-        let prefixes = nativeLayout ? ["mtp."] : ["language_model.mtp.", "mtp."]
+        let community = config["model_type"] as? String == "qwen4_moe"
+        guard !community || !nativeLayout else { return false }
+        let prefixes = (nativeLayout || community) ? ["mtp."] : ["language_model.mtp.", "mtp."]
         guard let expected = embeddedQwenNextMTPExpectedTensors(
             config: config, nativeLayout: nativeLayout) else {
             return false
@@ -351,23 +366,29 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
                 })
             else { return false }
 
-            for suffix in requiredSuffixes {
-                let key = prefix + suffix
-                guard let shard = map[key],
-                      let shardURL = containedShardURL(
-                        named: shard, modelDirectory: modelDirectory),
-                      let header = safeTensorHeader(at: shardURL),
-                      hasSaneOffsets(header),
-                      header.tensors.contains(where: {
-                          $0.name == key && $0.dtype == expected[suffix]?.0
-                              && $0.shape == expected[suffix]?.1
-                      })
+            if community {
+                // Prefer no predictor to binding a partial or ambiguous head.
+                guard !map.keys.contains(where: { $0.hasPrefix("language_model.mtp.") }),
+                      map.keys.filter({ $0.hasPrefix(prefix) }).count == expected.count
                 else { return false }
+            }
+            let byShard = Dictionary(grouping: requiredSuffixes) { map[prefix + $0]! }
+            for (shard, suffixes) in byShard {
+                guard let shardURL = containedShardURL(
+                        named: shard, modelDirectory: modelDirectory, allowHubBlob: community),
+                      let header = safeTensorHeader(at: shardURL), hasSaneOffsets(header)
+                else { return false }
+                let tensors = Dictionary(uniqueKeysWithValues: header.tensors.map { ($0.name, $0) })
+                for suffix in suffixes {
+                    guard let tensor = tensors[prefix + suffix], let spec = expected[suffix],
+                          tensor.dtype == spec.0, tensor.shape == spec.1 else { return false }
+                }
             }
             return true
         }
 
-        guard let tensorURL = containedShardURL(
+        // The Qwen4 loader opens only indexed predictor shards.
+        guard !community, let tensorURL = containedShardURL(
             named: "model.safetensors", modelDirectory: modelDirectory),
             let header = safeTensorHeader(at: tensorURL),
             hasSaneOffsets(header)
@@ -461,6 +482,18 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
               groupSize > 0, bits > 0, bits <= 8
         else { return nil }
 
+        let community = !rawSidecar && config["model_type"] as? String == "qwen4_moe"
+        let mixed: BaseConfiguration.PerLayerQuantization?
+        if community {
+            guard let quantization = config["quantization"] as? [String: Any],
+                  let data = try? JSONSerialization.data(withJSONObject: quantization),
+                  let plan = try? JSONDecoder().decode(
+                    BaseConfiguration.QuantizationContainer.self, from: data)
+            else { return nil }
+            mixed = plan.perLayerQuantization
+        } else {
+            mixed = nil
+        }
         let hcWidth = hidden * hcCount
         var expected = [String: (AFMSafetensorHeader.DType, [Int])]()
         func affine(_ base: String, output: Int, input: Int, leading: [Int] = []) {
@@ -482,7 +515,12 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
                 expected[base + ".weight"] = (.bfloat16, leading + [output, input])
                 return
             }
-            guard input.isMultiple(of: groupSize), (input * bits).isMultiple(of: 32) else {
+            let layer = mixed?.quantization(layer: "mtp." + base)
+            let groupSize = layer?.groupSize ?? groupSize
+            let bits = layer?.bits ?? bits
+            guard (!community || (layer?.mode == .affine && [32, 64, 128].contains(groupSize)
+                && [2, 3, 4, 5, 6, 8].contains(bits))),
+                input.isMultiple(of: groupSize), (input * bits).isMultiple(of: 32) else {
                 return
             }
             expected[base + ".weight"] = (.uint32, leading + [output, input * bits / 32])
@@ -498,7 +536,11 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
             affine(base + ".input_mix_weight_down", output: hcLowRank, input: hcWidth)
             affine(base + ".input_mix_weight_up", output: hcWidth, input: hcLowRank)
         }
-        affine("layers.0.mlp.gate", output: experts, input: hidden)
+        if community {
+            expected["layers.0.mlp.gate.weight"] = (.bfloat16, [experts, hidden])
+        } else {
+            affine("layers.0.mlp.gate", output: experts, input: hidden)
+        }
         affine("layers.0.mlp.shared_expert.down_proj", output: hidden, input: shared)
         affine("layers.0.mlp.shared_expert.gate_proj", output: shared, input: hidden)
         affine("layers.0.mlp.shared_expert.up_proj", output: shared, input: hidden)
@@ -530,10 +572,18 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
             "pre_fc_norm_hidden.weight": [hcWidth],
         ]
         for (name, shape) in bf16 { expected[name] = (.bfloat16, shape) }
-        if nativeLayout {
+        if community {
+            affine("layers.0.mlp.shared_expert_gate", output: 1, input: hidden)
+        }
+        if nativeLayout || community {
             for base in ["layers.0.attn_hyper_connection", "layers.0.mlp_hyper_connection"] {
                 affine(base + ".block_inject_weight", output: hcCount, input: hcWidth)
             }
+        }
+        if community {
+            // 22 affine triples and 10 BF16 tensors. Invalid/missing
+            // quantization metadata above cannot shorten the requirement.
+            return expected.count == 76 ? expected : nil
         }
         guard rawSidecar || nativeLayout || Set(expected.keys) == Set(embeddedQwenNextMTPRequiredSuffixes) else {
             return nil
@@ -607,7 +657,9 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
         return dimensions.validate(tensors: tensors, prefix: prefix)
     }
 
-    static func containedShardURL(named name: String, modelDirectory: URL) -> URL? {
+    static func containedShardURL(
+        named name: String, modelDirectory: URL, allowHubBlob: Bool = false
+    ) -> URL? {
         guard !name.hasPrefix("/"), !name.split(separator: "/").contains("..") else {
             return nil
         }
@@ -615,6 +667,10 @@ public struct AFMMLXSpeculativeModelCompatibility: Equatable, Sendable {
         let url = modelDirectory.appendingPathComponent(name).standardizedFileURL
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let resolved = url.resolvingSymlinksInPath()
+        if allowHubBlob, qwenNGramPathIsInsideCheckpointBoundary(
+            resolved, modelRoot: modelDirectory.resolvingSymlinksInPath().standardizedFileURL) {
+            return resolved
+        }
         return resolved.path.hasPrefix(root) ? resolved : nil
     }
 

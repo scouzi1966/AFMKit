@@ -975,6 +975,9 @@ public class SwitchGLU: Module, SwitchGLULayer {
     private var fusedBits: Int = 4
     private var fusedMode: QuantizationMode = .affine
     private var fusionAttempted: Bool = false
+    // Model loaders can decline the derived cache when the aggregate cost
+    // across all experts would exceed the device budget.
+    package var allowsFusedGateUpCache = true
 
     private static var profileStages: Bool {
         ProcessInfo.processInfo.environment["VMLX_DSV4_STAGE_PROFILE"] == "1"
@@ -1027,7 +1030,7 @@ public class SwitchGLU: Module, SwitchGLULayer {
     /// call multiple times — guarded by `fusionAttempted` so the work runs
     /// exactly once per SwitchGLU instance.
     private func ensureFusedGateUp() {
-        if fusionAttempted { return }
+        if fusionAttempted || !allowsFusedGateUpCache { return }
         fusionAttempted = true
 
         // Feature flag — opt out for A/B comparison.

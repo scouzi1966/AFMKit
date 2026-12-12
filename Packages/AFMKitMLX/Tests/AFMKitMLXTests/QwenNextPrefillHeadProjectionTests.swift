@@ -134,7 +134,8 @@ final class QwenNextPrefillHeadProjectionTests: XCTestCase {
     /// rounded once to BF16, then the SAME materialized array feeds both arms.
     private func syntheticHidden(width: Int, dimensions: Int, dtype: DType = .bfloat16) -> MLXArray {
         let values = (0..<(width * dimensions)).map { index in
-            Float((index * 17 + 11) % 257 - 128) / 64
+            let sample: Int = (index * 17 + 11) % 257
+            return Float(sample - 128) / 64
         }
         return MLXArray(values).reshaped(1, width, dimensions).asType(dtype)
     }
