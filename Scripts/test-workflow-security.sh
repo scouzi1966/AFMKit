@@ -350,6 +350,10 @@ with open(sys.argv[1], encoding="utf-8") as handle:
 
 products = {product["name"] for product in package["products"]}
 targets = {target["name"] for target in package["targets"]}
+for module in ("AFMKitMusic", "AFMKitMusicMLX", "AFMKitMLXAudio", "AFMKitMLXImage"):
+    assert module in products and module in targets, f"Private qualification omits {module}"
+    if module != "AFMKitMLXImage":
+        assert module + "Tests" in targets, f"Private qualification omits {module} tests"
 assert "AFMEvalKit" in products, "Private qualification omits AFMEvalKit product"
 assert "AFMEvalKit" in targets, "Private qualification omits AFMEvalKit target"
 assert "AFMEvalKitTests" in targets, "Private qualification omits AFMEvalKit tests"
