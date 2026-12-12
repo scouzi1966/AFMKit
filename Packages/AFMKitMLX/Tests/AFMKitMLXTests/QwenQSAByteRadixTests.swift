@@ -8,8 +8,8 @@ import XCTest
 /// Isolated screen of two changes in mlx-serve v26.9.6's MIT-licensed
 /// src/transformer.zig QSA_SELECT_RADIX_BODY (1745ffe89e4670f1e0c6de22c75a9875b27399de):
 /// decode-width byte digits and SIMD compaction offsets. Source attribution and
-/// license remain in the canonical selector. Rejected serving schedule is now
-/// test-only: the component gain did not reproduce in the live API experiment.
+/// license remain in the canonical selector. The byte schedule is qualified
+/// for short singleton Qwen4 decode. SIMD offsets remain test-only.
 final class QwenQSAByteRadixTests: XCTestCase {
     private typealias Selector = (MLXArray, MLXArray, Int, Int) -> MLXArray
     private let layers = 12
@@ -35,18 +35,6 @@ final class QwenQSAByteRadixTests: XCTestCase {
             return String(swift[start.upperBound..<finish.lowerBound])
         }
         var source = try section("source")
-        func replaceExactlyOnce(_ old: String, with new: String) throws {
-            guard source.components(separatedBy: old).count == 2 else {
-                throw NSError(domain: "QSAByteRadixSource", code: 2,
-                              userInfo: [NSLocalizedDescriptionKey: "Canonical source changed: \(old)"])
-            }
-            source = source.replacingOccurrences(of: old, with: new)
-        }
-        if byteDigits {
-            try replaceExactlyOnce("constexpr uint BINS  = 2048u;", with: "constexpr uint BINS  = 256u;")
-            try replaceExactlyOnce("lv < 3u", with: "lv < 4u")
-            try replaceExactlyOnce("const uint width = (lv == 2u) ? 10u : 11u;", with: "const uint width = 8u;")
-        }
         if simdOffsets {
             let start = try XCTUnwrap(source.range(of: "for (uint j = 0u; j < NSIMD; ++j) {"))
             let finish = try XCTUnwrap(source.range(of: "const uint gb =", range: start.upperBound..<source.endIndex))
@@ -70,7 +58,7 @@ final class QwenQSAByteRadixTests: XCTestCase {
             inputNames: ["scores", "bounds"], outputNames: ["ids"],
             source: source, header: try section("header"), ensureRowContiguous: true)
         return { scores, bounds, topK, threads in
-            kernel([scores, bounds], template: [("TGS", threads), ("K", topK)],
+            kernel([scores, bounds], template: [("TGS", threads), ("K", topK), ("BYTE_PASS", byteDigits)],
                    grid: (threads, scores.dim(1), 1), threadGroup: (threads, 1, 1),
                    outputShapes: [[1, scores.dim(1), topK]], outputDTypes: [.int32],
                    cacheConfiguration: true)[0]

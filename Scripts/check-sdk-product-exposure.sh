@@ -42,8 +42,8 @@ if mode == "xcode27" and compiler < (6, 4):
 
 document = json.loads((root / "root.json").read_text(encoding="utf-8"))
 expected = {
-    "xcode26": {"AFMKitCore", "AFMOpenAICompat", "AFMKitInference", "AFMKitEmbeddings", "AFMKitSpeech", "AFMKitSpeechSynthesis", "AFMKitVision", "AFMKitServices", "AFMEvalKit", "AFMKitDwarfStar", "AFMKitMLX", "AFMKitMLXAudio", "AFMKitMLXImage"},
-    "xcode27": {"AFMKitCore", "AFMOpenAICompat", "AFMKitInference", "AFMKitEmbeddings", "AFMKitSpeech", "AFMKitSpeechSynthesis", "AFMKitVision", "AFMKitServices", "AFMEvalKit", "AFMKitApple", "AFMKitDwarfStar", "AFMKitFoundationModelsDwarfStar", "AFMKitMLX", "AFMKitMLXAudio", "AFMKitMLXImage", "AFMKitFoundationModelsMLX"},
+    "xcode26": {"AFMKitCore", "AFMOpenAICompat", "AFMKitInference", "AFMKitEmbeddings", "AFMKitSpeech", "AFMKitSpeechSynthesis", "AFMKitVision", "AFMKitMusic", "AFMKitMusicMLX", "AFMKitServices", "AFMEvalKit", "AFMKitDwarfStar", "AFMKitMLX", "AFMKitMLXAudio", "AFMKitMLXImage"},
+    "xcode27": {"AFMKitCore", "AFMOpenAICompat", "AFMKitInference", "AFMKitEmbeddings", "AFMKitSpeech", "AFMKitSpeechSynthesis", "AFMKitVision", "AFMKitMusic", "AFMKitMusicMLX", "AFMKitServices", "AFMEvalKit", "AFMKitApple", "AFMKitDwarfStar", "AFMKitFoundationModelsDwarfStar", "AFMKitMLX", "AFMKitMLXAudio", "AFMKitMLXImage", "AFMKitFoundationModelsMLX"},
 }[mode]
 
 products = {product["name"] for product in document.get("products", [])}
@@ -62,6 +62,12 @@ if not any(
     raise SystemExit("The root package does not declare the iOS 16 deployment floor.")
 
 targets = {target["name"] for target in document.get("targets", [])}
+music_targets = {"AFMKitMusic", "AFMKitMusicTests", "AFMKitMusicMLX", "AFMKitMusicMLXTests"}
+if not music_targets.issubset(targets):
+    raise SystemExit(f"{mode} manifest omits music targets: {sorted(music_targets - targets)}.")
+music = next(target for target in document["targets"] if target["name"] == "AFMKitMusic")
+if music.get("dependencies"):
+    raise SystemExit("AFMKitMusic must remain independent of provider targets.")
 macos27_targets = {"AFMKitApple", "AFMKitAppleTests"}
 fmmlx_targets = {"AFMKitFoundationModelsMLX", "AFMKitFoundationModelsMLXTests"}
 fmdwarf_targets = {

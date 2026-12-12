@@ -12,6 +12,16 @@ import MLX
 import MLXFast
 import MLXLMCommon
 import MLXNN
+#if canImport(Metal)
+import Metal
+#endif
+
+// Read diagnostic switches once, outside the per-layer decode loop.
+private enum QwenDecodeDiagnostics {
+    static let attention = ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_ATTN"] == "all"
+    static let attentionHost = ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_ATTN_HOST"] == "all"
+    static let qsa = ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_QSA"] == "1"
+}
 
 // MARK: - Configuration
 
@@ -327,6 +337,16 @@ func qwen4ExpCanFuseVerificationHC(
         && input.dtype == .bfloat16
 }
 
+/// Submit groups of complete layers while Swift builds the rest of the prompt.
+/// Limit this to the tested 35B stream layout and ordinary single-request prefill.
+func qwen4ExpPrefillDispatchStride(
+    shape: [Int], layerCount: Int, policy: MTPVerificationPolicy?, enabled: Bool
+) -> Int {
+    guard enabled, policy == nil, layerCount == 40, shape.count == 3,
+          shape[0] == 1, shape[1] >= 128, shape[2] == 8192 else { return 0 }
+    return 4
+}
+
 /// Scheduling-only selection. Preserve the existing singleton control and
 /// bound the separate shared experiment to the owner's qualified geometry.
 func qwen4ExpVerificationDispatchStride(
@@ -492,6 +512,12 @@ final class Qwen4ExpGatedResidual: Module {
         residual: MLXArray,
         verificationPolicy: MTPVerificationPolicy?
     ) -> (MLXArray, MLXArray, MLXArray) {
+        if verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
+           let (mixed, gates) = Qwen4ExpHyperConnectionFusion.decodeProjections(
+               normalized, down: inputMixWeightDown, up: inputMixWeightUp, inject: blockInjectWeight)
+        {
+            return (mixed, residual, gates)
+        }
         let down = qwen4ExpVerificationLinear(
             inputMixWeightDown, normalized, verificationPolicy: verificationPolicy,
             role: .hyperConnection)
@@ -568,7 +594,8 @@ final class Qwen4ExpGatedResidual: Module {
         residual: MLXArray,
         weights: MLXArray,
         verificationPolicy: MTPVerificationPolicy? = nil,
-        matchFusedInjection: Bool = false
+        matchFusedInjection: Bool = false,
+        compiledDecode: Bool = false
     ) -> (MLXArray, MLXArray, MLXArray) {
         if verificationPolicy == nil || qwen4ExpCanFuseVerificationHC(
             residual, policy: verificationPolicy, enabled: Self.fusedVerificationEnabled,
@@ -591,6 +618,12 @@ final class Qwen4ExpGatedResidual: Module {
         {
             return (fused.mixed, fused.stream, fused.injection)
         }
+        if verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
+           let decoded = Qwen4ExpHyperConnectionFusion.normalizePendingDecode(
+               input: residual, normWeight: hcNorm.weight, output: output, weights: weights,
+               epsilon: hcNorm.eps, compiled: compiledDecode) {
+            return mixNormalized(decoded.normalized, residual: decoded.stream, verificationPolicy: nil)
+        }
         if verificationPolicy == nil,
            let prefill = Qwen4ExpHyperConnectionFusion.normalizeGroupedPrefillAfterInjection(
                input: residual,
@@ -603,9 +636,14 @@ final class Qwen4ExpGatedResidual: Module {
             return mixNormalized(
                 prefill.normalized, residual: prefill.stream, verificationPolicy: nil)
         }
-        return mix(
-            inject(output, residual: residual, weights: weights, verificationPolicy: verificationPolicy),
-            verificationPolicy: verificationPolicy)
+        let stream = inject(
+            output, residual: residual, weights: weights, verificationPolicy: verificationPolicy)
+        if compiledDecode, verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
+           let normalized = Qwen4ExpHyperConnectionFusion.normalizeCompiledDecode(
+               input: stream, normWeight: hcNorm.weight, epsilon: hcNorm.eps) {
+            return mixNormalized(normalized, residual: stream, verificationPolicy: nil)
+        }
+        return mix(stream, verificationPolicy: verificationPolicy)
     }
 
     /// Co-schedule only the fused, row-independent HC path. Unsupported
@@ -1695,7 +1733,7 @@ enum Qwen4ExpQSASelection {
 private final class Qwen4ExpAttentionProfiler {
     static func make(sequenceLength: Int) -> Qwen4ExpAttentionProfiler? {
         guard sequenceLength == 1,
-              ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_ATTN"] == "all"
+              QwenDecodeDiagnostics.attention
         else { return nil }
         _ = Stream.gpu.commandBufferProfileSinceReport()
         return Qwen4ExpAttentionProfiler()
@@ -1741,9 +1779,7 @@ private final class Qwen4ExpAttentionHostProfiler {
 
     static func make(sequenceLength: Int) -> Qwen4ExpAttentionHostProfiler? {
         guard sequenceLength == 1,
-              ProcessInfo.processInfo.environment[
-                  "AFM_QWEN_PROFILE_ATTN_HOST"
-              ] == "all"
+              QwenDecodeDiagnostics.attentionHost
         else { return nil }
         return Qwen4ExpAttentionHostProfiler()
     }
@@ -2147,6 +2183,7 @@ final class Qwen4ExpQSAIndexer: Module {
     private(set) var compiledVerificationPipelineCalls = 0
     private(set) var compiledVerificationPipelineTraces = 0
 
+    private let useDecodeByteDigits: Bool
     let heads: Int
     let kvHeads: Int
     let headDim: Int
@@ -2258,6 +2295,8 @@ final class Qwen4ExpQSAIndexer: Module {
     }()
 
     init(_ config: Qwen4ExpTextConfiguration) {
+        useDecodeByteDigits = config.hiddenSize == 2048 && config.indexerBudget == 2048
+            && config.indexerCompressRatio == 4
         heads = config.indexerHeads
         kvHeads = config.indexerKVHeads
         headDim = config.indexerHeadDim
@@ -2541,7 +2580,7 @@ final class Qwen4ExpQSAIndexer: Module {
             previousOffset: previousOffset,
             totalLength: totalLength)
 
-        if ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_QSA"] == "1" {
+        if QwenDecodeDiagnostics.qsa {
             print(
                 "[qwen4-qsa-prof] route-candidate "
                     + "batch=\(batch) S=\(length) kv=\(totalLength) "
@@ -2670,6 +2709,10 @@ final class Qwen4ExpQSAIndexer: Module {
             queries: queries,
             blockKeys: blockKeys,
             previousOffset: previousOffset)
+        if useDecodeByteDigits, blockTopK == 512, scores.dim(1) == visibleBlocks,
+           let ids = Qwen4CompactSelection.call(scores) {
+            return ids
+        }
         let blockIDs = MLX.arange(visibleBlocks, dtype: .int32)
         let biasedScores = scores
             - blockIDs.asType(.float32) * Self.tieBreakScale
@@ -2682,7 +2725,8 @@ final class Qwen4ExpQSAIndexer: Module {
             visibleBlockCounts: Array(
                 repeating: visibleBlocks,
                 count: biasedScores.dim(0)),
-            topK: blockTopK)
+            topK: blockTopK,
+            decodeByteDigits: useDecodeByteDigits && visibleBlocks <= 2048)
         {
             return fused.reshaped(biasedScores.dim(0), 1, blockTopK)
         }
@@ -2838,6 +2882,7 @@ final class Qwen4ExpQSAIndexer: Module {
 }
 
 private final class Qwen4ExpAttention: Module {
+    private let communityDecode: Bool
     static let sharedRequestProjections =
         ProcessInfo.processInfo.environment["AFM_QWEN_BATCH_ATTENTION_PROJECTIONS"] == "1"
 
@@ -2896,13 +2941,13 @@ private final class Qwen4ExpAttention: Module {
         let l = x.dim(1)
         let qProjection = qwen4ExpVerificationLinear(
             self.qProj, x, verificationPolicy: nil,
-            role: .attention)
+            role: .attention, communityDecode: self.communityDecode)
         let kProjection = qwen4ExpVerificationLinear(
             self.kProj, x, verificationPolicy: nil,
-            role: .attention)
+            role: .attention, communityDecode: self.communityDecode)
         let vProjection = qwen4ExpVerificationLinear(
             self.vProj, x, verificationPolicy: nil,
-            role: .attention)
+            role: .attention, communityDecode: self.communityDecode)
         let qParts = MLX.split(
             qProjection.reshaped(b, l, self.heads, self.headDim * 2),
             parts: 2,
@@ -2949,13 +2994,14 @@ private final class Qwen4ExpAttention: Module {
                     * sigmoid(gate)
                 return [qwen4ExpVerificationLinear(
                     self.oProj, output, verificationPolicy: nil,
-                    role: .attention)]
+                    role: .attention, communityDecode: self.communityDecode)]
             }
         }
         return compile(shapeless: false, body)
     }()
 
     init(_ config: Qwen4ExpTextConfiguration) {
+        communityDecode = config.modelType == "qwen4_moe_text"
         heads = config.attentionHeads
         kvHeads = config.kvHeads
         headDim = config.headDim
@@ -3477,6 +3523,7 @@ func qwen4ExpSupportsCompiledGDNPrework(
 }
 
 private final class Qwen4ExpGatedDeltaNet: Module {
+    private let communityDecode: Bool
     let captureRecurrentStates: Bool
     // Match MLX RMSNorm's FP32 prefill reduction and BF16 scaling boundaries.
     // Decode and verifier widths retain their existing arithmetic.
@@ -3534,47 +3581,58 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                 let l = x.dim(1)
                 let projected = qwen4ExpVerificationLinear(
                     self.inProjQKV, x, verificationPolicy: nil,
-                    role: .gatedDelta)
+                    role: .gatedDelta, communityDecode: self.communityDecode)
                 let projectedA = qwen4ExpVerificationLinear(
                     self.inProjA, x, verificationPolicy: nil,
                     role: .gatedDelta)
                 let projectedB = qwen4ExpVerificationLinear(
                     self.inProjB, x, verificationPolicy: nil,
                     role: .gatedDelta)
-                let prework = Qwen4ExpGatedDeltaPrework.call(
-                    projected: projected,
-                    prior: prior,
-                    convolutionWeight: self.conv1d.weight,
-                    projectedA: projectedA,
-                    projectedB: projectedB,
-                    aLog: self.aLog,
-                    dtBias: self.dtBias,
-                    keyHeads: self.keyHeads,
-                    valueHeads: self.valueHeads,
-                    keyHeadDimension: self.keyHeadDim,
-                    valueHeadDimension: self.valueHeadDim,
-                    convolutionKernel: self.convKernel)
-                precondition(
-                    prework != nil,
-                    "compiled Qwen GDN decode requires the fused one-token prework")
-                let prepared = prework!
-                let delta = gatedDeltaKernel(
-                    q: prepared.queries,
-                    k: prepared.keys,
-                    v: prepared.values,
-                    g: prepared.gate,
-                    beta: prepared.beta,
-                    state: recurrentState)
+                let step: (output: MLXArray, convolution: MLXArray, state: MLXArray)
+                if self.keyHeads == 16, self.valueHeads == 32,
+                   self.keyHeadDim == 128, self.valueHeadDim == 128, self.convKernel == 4,
+                   let fused = Qwen4ExpGatedDeltaPrework.decodeStep(
+                       projected: projected, prior: prior, convolutionWeight: self.conv1d.weight,
+                       projectedA: projectedA, projectedB: projectedB, aLog: self.aLog,
+                       dtBias: self.dtBias, state: recurrentState) {
+                    step = fused
+                } else {
+                    let prework = Qwen4ExpGatedDeltaPrework.call(
+                        projected: projected,
+                        prior: prior,
+                        convolutionWeight: self.conv1d.weight,
+                        projectedA: projectedA,
+                        projectedB: projectedB,
+                        aLog: self.aLog,
+                        dtBias: self.dtBias,
+                        keyHeads: self.keyHeads,
+                        valueHeads: self.valueHeads,
+                        keyHeadDimension: self.keyHeadDim,
+                        valueHeadDimension: self.valueHeadDim,
+                        convolutionKernel: self.convKernel)
+                    precondition(
+                        prework != nil,
+                        "compiled Qwen GDN decode requires the fused one-token prework")
+                    let prepared = prework!
+                    let delta = gatedDeltaKernel(
+                        q: prepared.queries,
+                        k: prepared.keys,
+                        v: prepared.values,
+                        g: prepared.gate,
+                        beta: prepared.beta,
+                        state: recurrentState)
+                    step = (delta.0, prepared.convolutionState, delta.1)
+                }
                 let z = qwen4ExpVerificationLinear(
                     self.inProjZ, x, verificationPolicy: nil,
-                    role: .gatedDelta)
+                    role: .gatedDelta, communityDecode: self.communityDecode)
                     .reshaped(b, l, self.valueHeads, self.valueHeadDim)
                 let output = qwen4ExpVerificationLinear(
                     self.outProj,
-                    self.norm(delta.0, gate: z).reshaped(b, l, self.valueDim),
+                    self.norm(step.output, gate: z).reshaped(b, l, self.valueDim),
                     verificationPolicy: nil,
-                    role: .gatedDelta)
-                return [output, prepared.convolutionState, delta.1]
+                    role: .gatedDelta, communityDecode: self.communityDecode)
+                return [output, step.convolution, step.state]
             }
         }
         return compile(shapeless: false, body)
@@ -3613,6 +3671,7 @@ private final class Qwen4ExpGatedDeltaNet: Module {
     }
 
     init(_ config: Qwen4ExpTextConfiguration, captureRecurrentStates: Bool? = nil) {
+        communityDecode = config.modelType == "qwen4_moe_text"
         self.captureRecurrentStates = captureRecurrentStates
             ?? (ProcessInfo.processInfo.environment["AFM_QWEN_MTP_STATE_SNAPSHOTS"] == "1")
         keyHeads = config.linearNumKeyHeads
@@ -4088,7 +4147,311 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
     }
 }
 
+enum Qwen4SharedDecode {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_DECODE"] != "0"
+        && ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_GATE"] != "0"
+
+    private static let header = Qwen4SharedDown.projectionHeader
+    private static let gateUp = MLXFast.metalKernel(
+        name: "qwen4_shared_gate_up",
+        inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub", "sw", "ss", "sb", "table"],
+        outputNames: ["active"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint group = thread_position_in_grid.x / 32;
+            if (group == 0) {
+                const T z = shared_projection<T,2048,8>(x, sw, ss, sb, 0, lane);
+                if (!lane) active[512] = table[as_type<ushort>(z)];
+            } else {
+                const uint row = group - 1;
+                const T a = shared_projection<T,2048,16>(x, gw, gs, gb, row, lane);
+                const T b = shared_projection<T,2048,16>(x, uw, us, ub, row, lane);
+                if (!lane) {
+                    const T s = a * table[as_type<ushort>(a)];
+                    active[row] = s * b;
+                }
+            }
+        """, header: header)
+    private static let parallelEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PARALLEL_SHARED"] != "0"
+
+    // Two SIMD groups own the same row. Keep each dot product's original
+    // traversal, then join the BF16 values once before the down projection.
+    private static let parallelGateUp = MLXFast.metalKernel(
+        name: "qwen4_shared_pair",
+        inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub", "sw", "ss", "sb", "table"],
+        outputNames: ["active"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.x;
+            threadgroup T pair[2];
+            if (row == 512) {
+                if (sg == 0) {
+                    const T z = shared_projection<T,2048,8>(x, sw, ss, sb, 0, lane);
+                    if (!lane) active[512] = table[as_type<ushort>(z)];
+                }
+                return;
+            }
+            const T value = shared_projection<T,2048,16>(
+                x, sg ? uw : gw, sg ? us : gs, sg ? ub : gb, row, lane);
+            if (!lane) pair[sg] = value;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!sg && !lane) {
+                const T gate = pair[0];
+                const T silu = gate * table[as_type<ushort>(gate)];
+                active[row] = silu * pair[1];
+            }
+        """, header: header)
+
+    private static let downKernel = MLXFast.metalKernel(
+        name: "qwen4_shared_down",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            const T a = shared_projection<T,512,16>(x, w, scales, biases, row, lane);
+            if (!lane) result[row] = x[512] * a;
+        """, header: header)
+
+    static func call(_ x: MLXArray, routed: MLXArray, gate: Linear, up: Linear,
+                     down: Linear, score: Linear, parallelForTesting: Bool? = nil) -> MLXArray? {
+        guard routed.shape == x.shape, routed.dtype == x.dtype,
+              let shared = prepare(x, gate: gate, up: up, down: down, score: score,
+                                   parallelForTesting: parallelForTesting) else { return nil }
+        let d = shared.projection
+        let b = downKernel([shared.activation, d.weight, d.scales, d.biases!],
+            template: [("T", x.dtype)],
+            grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [x.shape], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        return routed + b
+    }
+
+    static func prepare(_ x: MLXArray, gate: Linear, up: Linear, down: Linear, score: Linear,
+                        parallelForTesting: Bool? = nil) -> Qwen4SharedDown? {
+        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+              Device.defaultDevice().deviceType == .gpu,
+              let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
+              let d = down as? QuantizedLinear, let s = score as? QuantizedLinear
+        else { return nil }
+        for (layer, n, k) in [(g, 512, 2048), (u, 512, 2048), (d, 2048, 512), (s, 1, 2048)] {
+            guard type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
+                  layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
+                  layer.weight.dtype == .uint32, layer.weight.shape == [n, k / 8],
+                  layer.scales.dtype == x.dtype, layer.scales.shape == [n, k / 64],
+                  layer.biases?.dtype == x.dtype, layer.biases?.shape == layer.scales.shape
+            else { return nil }
+        }
+        // The last element holds the scalar sigmoid gate. Leave the
+        // routed sum independent until both branches have finished.
+        let parallel = parallelForTesting ?? parallelEnabled
+        let threads = parallel ? 64 : 32
+        let a = (parallel ? parallelGateUp : gateUp)(
+            [x, g.weight, g.scales, g.biases!, u.weight, u.scales, u.biases!,
+             s.weight, s.scales, s.biases!, Qwen4ExpHyperConnectionFusion.sigmoidTableBF16],
+            template: [("T", x.dtype)],
+            grid: (513 * threads, 1, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[513]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        return Qwen4SharedDown(activation: a, projection: d)
+    }
+}
+
+enum Qwen4ExpSharedExpertGate {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SHARED_GATE"] != "0"
+
+    // Affine Q4 qmv arithmetic from Apple's MLX quantized.h (MIT).
+    private static let singleGate = MLXFast.metalKernel(
+        name: "qwen4_shared_gate",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["gateOut"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const device ushort* packed = (const device ushort*)w;
+            float result = 0.0f;
+            for (uint k = lane * 8; k < 2048; k += 256) {
+                float sum = 0.0f, dot = 0.0f;
+                for (uint j = 0; j < 8; j += 4) {
+                    const uint p = k + j;
+                    const ushort code = packed[p / 4];
+                    sum += x[p] + x[p+1] + x[p+2] + x[p+3];
+                    dot += float(x[p]) * (code & 15) + (float(x[p+1]) / 16.0f) * (code & 240)
+                        + (float(x[p+2]) / 256.0f) * (code & 3840)
+                        + (float(x[p+3]) / 4096.0f) * (code & 61440);
+                }
+                result += float(scales[k / 64]) * dot + sum * float(biases[k / 64]);
+            }
+            result = simd_sum(result);
+            if (lane == 0) gateOut[0] = T(result);
+        """)
+
+    static func call(_ x: MLXArray, _ sharedExpertGate: Linear) -> MLXArray? {
+        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+              Device.defaultDevice().deviceType == .gpu,
+              let layer = sharedExpertGate as? QuantizedLinear,
+              type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
+              layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
+              layer.weight.dtype == .uint32, layer.weight.shape == [1, 256],
+              layer.scales.dtype == x.dtype, layer.scales.shape == [1, 32],
+              let biases = layer.biases, biases.dtype == x.dtype, biases.shape == [1, 32]
+        else { return nil }
+        return Self.singleGate(
+            [x, layer.weight, layer.scales, biases], template: [("T", x.dtype)],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 1, 1]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+    }
+}
+
+// The oMLX qwen35_moe_router schedule spreads rows across the GPU.
+// Keep MLX gemv's lane traversal and shuffle tree for each expert.
+enum Qwen4RouterProjection {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_ROUTER_PROJECTION"] != "0"
+
+    private static let projection = MLXFast.metalKernel(
+        name: "qwen4_router_gemv", inputNames: ["input", "matrix"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            float acc = 0.0f;
+            for (uint column = 4 * lane; column < 2048; column += 128) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    acc += float(input[column + j]) * float(matrix[2048 * row + column + j]);
+            }
+            #pragma unroll
+            for (ushort k = 16; k > 0; k >>= 1) acc += simd_shuffle_down(acc, k);
+            if (lane == 0) result[row] = T(acc);
+        """)
+    private static let vectorEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_VECTOR_ROUTER"] != "0"
+
+    // Each load is four adjacent BF16 values. Retain the exact lane
+    // traversal and ordered 64-term dot before the shuffle reduction.
+    private static let vectorProjection = MLXFast.metalKernel(
+        name: "qwen4_router_vec", inputNames: ["input", "matrix"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            using Vec = metal::vec<T, 4>;
+            const device Vec* x = (const device Vec*)input;
+            const device Vec* w = (const device Vec*)matrix + 512 * row;
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                const float4 a = float4(x[32 * i + lane]);
+                const float4 b = float4(w[32 * i + lane]);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) acc += a[j] * b[j];
+            }
+            #pragma unroll
+            for (ushort k = 16; k > 0; k >>= 1) acc += simd_shuffle_down(acc, k);
+            if (lane == 0) result[row] = T(acc);
+        """)
+
+    static func call(
+        _ x: MLXArray, _ gate: Linear, vectorForTesting: Bool? = nil
+    ) -> MLXArray? {
+        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+              type(of: gate) == Linear.self, gate.bias == nil,
+              gate.weight.dtype == .bfloat16, gate.weight.shape == [256, 2048],
+              Device.defaultDevice().deviceType == .gpu else { return nil }
+        let kernel = (vectorForTesting ?? vectorEnabled) ? vectorProjection : projection
+        return kernel([x, gate.weight], template: [("T", x.dtype)],
+            grid: (256 * 32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 1, 256]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+    }
+}
+
+enum Qwen4RegisterRouter {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_REGISTER_ROUTER"] != "0"
+        && ProcessInfo.processInfo.environment["AFM_QWEN_FUSED_MOE_ROUTER"] != "0"
+
+    private static let registerRouter = MLXFast.metalKernel(
+        name: "qwen4_register_router", inputNames: ["logits"], outputNames: ["indices", "scores"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            float values[8];
+            uint keys[8];
+            float best = -INFINITY;
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+                const uint index = (j / 4) * 128 + lane * 4 + j % 4;
+                const float v = float(logits[index]);
+                values[j] = v;
+                best = max(best, v);
+                // Encode the BF16 ordinal and reverse expert index as
+                // a single key. The smallest index wins equal logits.
+                const uint raw = as_type<uint>(v) >> 16;
+                const uint ord = v == 0.0f ? 32768u : ((raw & 32768u) ? 65535u - raw : raw | 32768u);
+                keys[j] = v > -INFINITY ? (ord << 8) | (255u - index) : 0u;
+            }
+            const float peak = simd_max(best);
+            // Match the two 128-value reductions of the precise softmax.
+            float subtotal = 0.0f;
+            #pragma unroll
+            for (uint g = 0; g < 2; ++g) {
+                float acc = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) acc += fast::exp(values[4 * g + j] - peak);
+                const float group_sum = simd_sum(acc);
+                if (lane == g) subtotal = group_sum;
+            }
+            const float norm = 1.0f / simd_sum(subtotal);
+            uint index = 0u;
+            #pragma unroll
+            for (uint rank = 0; rank < 8; ++rank) {
+                uint candidate = keys[0];
+                #pragma unroll
+                for (uint j = 1; j < 8; ++j) candidate = max(candidate, keys[j]);
+                const uint winner = simd_max(candidate);
+                if (lane == rank) index = 255u - (winner & 255u);
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    if (keys[j] == winner) keys[j] = 0u;
+                }
+            }
+            float w = float(T(fast::exp(float(logits[index]) - peak) * norm));
+            float total = 0.0f;
+            #pragma unroll
+            for (ushort i = 0; i < 8; ++i) total = float(T(simd_shuffle(w,i) + total));
+            if (lane < 8) {
+                indices[lane] = index;
+                scores[lane] = T(w / float(T(total)));
+            }
+        """)
+
+    static func call(logits: MLXArray, topK: Int) -> (indices: MLXArray, scores: MLXArray)? {
+        guard enabled, topK == 8, logits.shape == [1, 1, 256],
+              logits.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let out = registerRouter([logits], template: [("T", logits.dtype)],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 1, 8], [1, 1, 8]], outputDTypes: [.uint32, logits.dtype],
+            cacheConfiguration: true)
+        return (out[0], out[1])
+    }
+}
+
 private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
+    private static let confirmCombined: Void = {
+        if ProcessInfo.processInfo.environment["AFM_QWEN4_TRACE_EXPERTS"] == "1" {
+            print("Qwen4 combined expert down active")
+        }
+    }()
+    private static let combinedDownEnabled: Bool = {
+        if let override = ProcessInfo.processInfo.environment["AFM_QWEN4_COMBINED_DOWN"] {
+            return override == "1"
+        }
+        #if canImport(Metal)
+        return MTLCreateSystemDefaultDevice()?.name == "Apple M3 Ultra"
+        #else
+        return false
+        #endif
+    }()
+
     private static let fusedSharedExpert =
         ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_FUSED_SHARED_EXPERT"] == "1"
     private static let reportSharedExpertTrace =
@@ -4223,11 +4586,13 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
         _ x: MLXArray,
         verificationPolicy: MTPVerificationPolicy?
     ) -> MLXArray {
-        let logits = qwen4ExpVerificationLinear(
+        let projectedGate = verificationPolicy == nil ? Qwen4RouterProjection.call(x, gate) : nil
+        let logits = projectedGate ?? qwen4ExpVerificationLinear(
             gate, x, verificationPolicy: verificationPolicy, role: .expert)
         let fusedRouting: (indices: MLXArray, scores: MLXArray)?
         if normalize && verificationPolicy == nil {
-            fusedRouting = qwenFusedSoftmaxTopK(logits: logits, topK: topK)
+            fusedRouting = Qwen4RegisterRouter.call(logits: logits, topK: topK)
+                ?? qwenFusedSoftmaxTopK(logits: logits, topK: topK)
         } else if normalize && verificationPolicy == .batched && Self.fusedVerifyRouter {
             fusedRouting = qwenFusedVerifySoftmaxTopK(logits: logits, topK: topK)
         } else {
@@ -4249,9 +4614,20 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
             }
             scores = stockScores
         }
+        if Self.combinedDownEnabled, verificationPolicy == nil,
+           let shared = Qwen4SharedDecode.prepare(x, gate: sharedExpert.gateProj,
+               up: sharedExpert.upProj, down: sharedExpert.downProj, score: sharedExpertGate),
+           let output = switchMLP.qwenAffineDecode(x, indices: indices, scores: scores,
+               communityDecode: true, communityShared: shared) {
+            _ = Self.confirmCombined
+            return output
+        }
+
         let fusedRouted: MLXArray?
         if verificationPolicy == nil {
-            fusedRouted = switchMLP.qwenAffineDecode(x, indices: indices, scores: scores)
+            fusedRouted = switchMLP.qwenAffineDecode(
+                x, indices: indices, scores: scores, communityDecode: true)
+                ?? switchMLP.qwen4Prefill(x, indices: indices, scores: scores)
         } else if verificationPolicy == .batched && Self.group64FusedVerifyExperts {
             fusedRouted = switchMLP.qwenIndependentAffineRows(
                 x, indices: indices, scores: scores, allowGroup64: true)
@@ -4269,9 +4645,15 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
                     : switchMLP(x, indices))
             routed = (routedExperts * scores[.ellipsis, .newAxis]).sum(axis: -2)
         }
-        let sharedGate = qwen4ExpVerificationLinear(
-            sharedExpertGate, x, verificationPolicy: verificationPolicy,
-            role: .expert)
+        if verificationPolicy == nil, let output = Qwen4SharedDecode.call(
+            x, routed: routed, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+            down: sharedExpert.downProj, score: sharedExpertGate) {
+            return output
+        }
+        let sharedGate = (verificationPolicy == nil
+            ? Qwen4ExpSharedExpertGate.call(x, sharedExpertGate) : nil)
+            ?? qwen4ExpVerificationLinear(sharedExpertGate, x,
+                verificationPolicy: verificationPolicy, role: .expert)
         let shared = sharedExpert(x, verificationPolicy: verificationPolicy)
         return routed + sigmoid(sharedGate) * shared
     }
@@ -4427,6 +4809,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     let contextLength: Int
     let headSizes: MLXArray
     let headOffsets: MLXArray
+    let perHeadTables: Bool
     let hostHeadSizes: [Int64]
     let hostHeadOffsets: [Int64]
     private(set) var hostMultipliers: [Int64]
@@ -4434,7 +4817,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: SelectiveShardedEmbedding?
     private var mappedNGramTable: Qwen4ExpMappedNGramTable?
 
-    init(_ config: Qwen4ExpTextConfiguration, pleLayerIndex: Int) {
+    init(_ config: Qwen4ExpTextConfiguration, pleLayerIndex: Int, perHeadTables: Bool? = nil) {
         ngramSize = config.ngramSize
         headsPerNgram = config.headsPerNgram
         eosTokenID = config.eosTokenID
@@ -4452,6 +4835,15 @@ final class Qwen4ExpNGramEmbedding: Module {
         }
         let padded = ((total + config.ngramVocabularyDivisor - 1) / config.ngramVocabularyDivisor)
             * config.ngramVocabularyDivisor
+        // mlx-community serializes one unpadded table per hash head. Give
+        // each a virtual address range of equal width so the existing gather
+        // can select a shard by division. Hashing still uses each prime size.
+        let perHead = perHeadTables ?? (config.modelType == "qwen4_moe_text")
+        self.perHeadTables = perHead
+        let stride = sizes.max() ?? 0
+        if perHead {
+            offsets = sizes.indices.map { $0 * stride }
+        }
         hostHeadSizes = sizes.map(Int64.init)
         hostHeadOffsets = offsets.map(Int64.init)
         headSizes = MLXArray(sizes)
@@ -4466,9 +4858,10 @@ final class Qwen4ExpNGramEmbedding: Module {
         hostMultipliers = multipliers
         _layerMultipliers.wrappedValue = MLXArray(multipliers)
         _ngramEmbedding.wrappedValue = SelectiveShardedEmbedding(
-            rows: padded,
+            rows: perHead ? stride * heads : padded,
             dimensions: config.pleEmbedDim / heads,
-            parts: config.splitNgramParts)
+            parts: perHead ? heads : config.splitNgramParts,
+            shardSizes: perHead ? sizes : nil)
     }
 
     func applyCheckpointMultipliers(_ multipliers: MLXArray) {
@@ -4661,6 +5054,15 @@ final class Qwen4ExpNGramEmbedding: Module {
         let allNgramIDs = concatenated(blocks, axis: -1)
         let outputStart = allNgramIDs.dim(1) - ids.dim(1)
         let ngramIDs = allNgramIDs[0..., outputStart...]
+        if perHeadTables, let table = ngramEmbedding, table.selectiveLookupEnabled {
+            // Head h always addresses shard h. Remove its virtual base on device,
+            // preserving batch and sequence axes without a host read or scatter.
+            let local = (ngramIDs - headOffsets).asType(.int32)
+            let rows = table.shards.enumerated().map { index, shard in
+                shard(local[.ellipsis, index])
+            }
+            return concatenated(rows, axis: -1)
+        }
         return ngramEmbedding!(ngramIDs).flattened(start: -2)
     }
 
@@ -5300,7 +5702,7 @@ final class Qwen4ExpDecoderLayer: Module {
                     output: arguments[0],
                     residual: arguments[1],
                     weights: arguments[2],
-                    verificationPolicy: nil)
+                    verificationPolicy: nil, compiledDecode: true)
                 return [
                     self.mlp(mlpRead.0, verificationPolicy: nil),
                     mlpRead.1,
@@ -5518,6 +5920,7 @@ final class Qwen4ExpDecoderLayer: Module {
         verificationAttentionRows: [KVCache]? = nil,
         verificationAngles: [MLXArray]? = nil,
         headAttentionRows: [KVCache]? = nil,
+        draftCapture: Qwen4DraftContext? = nil,
         qsaPositionTables: Qwen4ExpQSAPositionTables? = nil
     ) -> MLXArray {
         let arrayCache = cache as? ArraysCache
@@ -5538,6 +5941,7 @@ final class Qwen4ExpDecoderLayer: Module {
             hidden, policy: verificationPolicy,
             compiled: compiledHCReadOverrideForTesting ?? Self.compileStrictAttentionRead)
         profiler?.lap(mixed, block: .hyperConnectionRead)
+        draftCapture?.record(mixed)
         hostProfiler?.lap(.hyperConnectionRead)
         let attended: MLXArray
         if let headAttentionRows {
@@ -5815,6 +6219,7 @@ final class Qwen4ExpDecoderLayer: Module {
         retainedLayerIndex: Int = 0,
         verificationAttentionRows: [KVCache]? = nil,
         verificationAngles: [MLXArray]? = nil,
+        draftCapture: Qwen4DraftContext? = nil,
         qsaPositionTables: Qwen4ExpQSAPositionTables? = nil
     ) -> (stream: MLXArray, pending: Qwen4ExpPendingHyperConnectionWrite) {
         let arrayCache = cache as? ArraysCache
@@ -5870,6 +6275,7 @@ final class Qwen4ExpDecoderLayer: Module {
             attentionRead = attentionHyperConnection.mix(
                 hidden, verificationPolicy: nil)
         }
+        draftCapture?.record(attentionRead.0)
         hostProfiler?.lap(.hyperConnectionRead)
 
         let attended: MLXArray
@@ -5990,6 +6396,9 @@ private final class Qwen4ExpModelInner: Module {
     private static let deferInterLayerHyperConnectionWritePrefill =
         ProcessInfo.processInfo.environment["AFM_QWEN_PREFILL_DEFER_HC"] != "0"
 
+    private static let prefillAsyncLadderEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PREFILL_ASYNC_LADDER"] != "0"
+
     /// Decode-side submission ladder. A completed layer prefix is
     /// handed to MLX while Swift continues constructing the rest of the token
     /// graph, allowing CPU graph construction and GPU execution to overlap.
@@ -6075,6 +6484,7 @@ private final class Qwen4ExpModelInner: Module {
         verificationPolicy: MTPVerificationPolicy? = nil,
         combineWithFinalMixer: Bool = false,
         verificationLadderOverride: Int? = nil,
+        draftContext: Qwen4DraftContext? = nil,
         verificationAttentionRows: [[KVCache]]? = nil
     ) -> MLXArray {
         var hidden = MLX.tiled(
@@ -6121,6 +6531,10 @@ private final class Qwen4ExpModelInner: Module {
         let useDecodeAsyncLadder = decodeAsyncLadderStride > 0
             && verificationPolicy == nil
             && hidden.dim(1) == 1
+        let prefillStride = hidden.dim(1) >= 128 ? qwen4ExpPrefillDispatchStride(
+            shape: hidden.shape, layerCount: layers.count, policy: verificationPolicy,
+            enabled: Self.prefillAsyncLadderEnabled && hidden.dtype == .bfloat16
+                && !CompiledDecodeTrace.isActive) : 0
         let verifyStride = qwen4ExpVerificationDispatchStride(
             batchSize: hidden.dim(0), width: hidden.dim(1), policy: verificationPolicy,
             singletonStride: verificationLadderOverride ?? Self.verificationAsyncLadderStride,
@@ -6158,6 +6572,7 @@ private final class Qwen4ExpModelInner: Module {
                     deferredPLE: deferredPLE,
                     verificationAttentionRows: layer.isLinear ? nil : verificationAttentionRows?.map { $0[index] },
                     verificationAngles: verificationAngles,
+                    draftCapture: draftContext?.capture(at: index),
                     qsaPositionTables: qsaPositionTables)
                 hidden = result.stream
                 pending = result.pending
@@ -6173,14 +6588,15 @@ private final class Qwen4ExpModelInner: Module {
                     deferredPLE: deferredPLE,
                     verificationAttentionRows: layer.isLinear ? nil : verificationAttentionRows?.map { $0[index] },
                     verificationAngles: verificationAngles,
+                    draftCapture: draftContext?.capture(at: index),
                     qsaPositionTables: qsaPositionTables)
             }
             let dispatchDecode = useDecodeAsyncLadder
                 && (index + 1).isMultiple(of: decodeAsyncLadderStride)
             let dispatchVerify = useVerifyAsyncLadder
                 && (index + 1).isMultiple(of: verifyStride)
-            if index + 1 < layers.count, dispatchDecode || dispatchVerify
-            {
+            let dispatchPrefill = prefillStride > 0 && (index + 1).isMultiple(of: prefillStride)
+            if index + 1 < layers.count, dispatchDecode || dispatchVerify || dispatchPrefill {
                 if dispatchVerify {
                     deferredPLE?.flush()
                     hostProfiler?.lap(.pleFill)
@@ -6468,18 +6884,18 @@ private struct Qwen4ExpEmbeddedMTPCheckpoint {
               !name.split(separator: "/").contains("..")
         else { throw error("Unsafe Qwen Next shard path in safetensor index") }
 
-        let root = modelDirectory.resolvingSymlinksInPath()
-            .standardizedFileURL.path + "/"
+        let root = modelDirectory.resolvingSymlinksInPath().standardizedFileURL
         let candidate = modelDirectory.appendingPathComponent(name)
             .standardizedFileURL
         guard FileManager.default.fileExists(atPath: candidate.path) else {
             throw error("Qwen Next MTP tensor shard is missing: \(name)")
         }
         let resolved = candidate.resolvingSymlinksInPath()
-        guard resolved.path.hasPrefix(root) else {
+        guard qwenNGramPathIsInsideCheckpointBoundary(resolved, modelRoot: root) else {
             throw error("Qwen Next shard path escapes the model directory")
         }
-        return resolved
+        // MLX dispatches on the .safetensors extension of the snapshot entry.
+        return candidate
     }
 
     private static func error(_ message: String) -> NSError {
@@ -6728,14 +7144,32 @@ public final class Qwen4ExpMTPHead: Module {
         let checkpoint = try Qwen4ExpEmbeddedMTPCheckpoint(
             modelDirectory: modelDirectory)
         let raw = try checkpoint.loadArrays()
-        let weights = checkpoint.nativeLayout
+        // The top-level oQ mtp.* tensors preserve the native delta norms
+        // even when fc_embedding is packed. AFM conversions use folded norms.
+        let community = config.modelType == "qwen4_moe_text" && raw["mtp.fc_embedding.scales"] != nil
+        let weights = checkpoint.nativeLayout || community
             ? prepareCheckpointWeights(raw)
             : prepareEmbeddedCheckpointWeights(raw)
         let head = Qwen4ExpMTPHead(config)
+        var overrides: BaseConfiguration.PerLayerQuantization?
+        if community {
+            let data = try Data(contentsOf: modelDirectory.appendingPathComponent("config.json"))
+            overrides = try JSONDecoder().decode(BaseConfiguration.self, from: data).perLayerQuantization
+            guard let overrides else {
+                throw Qwen4ExpMappedNGramTableError.invalidHeader("Missing MTP quantization")
+            }
+            for key in weights.keys where key.hasSuffix(".scales") {
+                let path = String(key.dropLast(".scales".count))
+                guard let q = overrides.quantization(layer: "mtp." + path),
+                      q.mode == .affine, [2, 3, 4, 5, 6, 8].contains(q.bits),
+                      [32, 64, 128].contains(q.groupSize) else {
+                    throw Qwen4ExpMappedNGramTableError.invalidHeader("Invalid MTP quantization: " + path)
+                }
+            }
+        }
         quantize(model: head, filter: { path, _ in
-            weights["\(path).scales"] != nil
-                ? (groupSize, bits, mode)
-                : nil
+            guard weights["\(path).scales"] != nil else { return nil }
+            return overrides?.quantization(layer: "mtp." + path)?.asTuple ?? (groupSize, bits, mode)
         })
         try head.update(
             parameters: ModuleParameters.unflattened(weights), verify: [.all])
@@ -6744,7 +7178,7 @@ public final class Qwen4ExpMTPHead: Module {
     }
 }
 
-public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, RetainedRequestOwnedDecodeBatchModel, InteriorPrefillCaptureModel {
+public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, KVCacheDimensionProvider, RetainedRequestOwnedDecodeBatchModel, InteriorPrefillCaptureModel {
     /// Qwen Next's native predictor is precision-sensitive. Quantizing the
     /// raw sidecar below q8 materially reduces draft acceptance, so every
     /// public loading path uses this floor unless a higher precision is
@@ -7081,6 +7515,15 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
         verificationPolicy: MTPVerificationPolicy? = nil,
         hostTokenIDs: [Int]? = nil
     ) -> (stream: MLXArray, hidden: MLXArray) {
+        forwardCapturing(inputIDs: inputIDs, inputEmbeddings: inputEmbeddings, positionIDs: positionIDs,
+            cache: cache, verificationPolicy: verificationPolicy, hostTokenIDs: hostTokenIDs, draftContext: nil)
+    }
+
+    fileprivate func forwardCapturing(
+        inputIDs: MLXArray, inputEmbeddings: MLXArray? = nil, positionIDs: MLXArray? = nil,
+        cache: [KVCache]?, verificationPolicy: MTPVerificationPolicy? = nil,
+        hostTokenIDs: [Int]? = nil, draftContext: Qwen4DraftContext?
+    ) -> (stream: MLXArray, hidden: MLXArray) {
         if verificationPolicy != nil, let cache {
             let width = inputIDs.dim(1)
             for cacheEntry in cache {
@@ -7097,12 +7540,14 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
             positionIDs: positionIDs,
             cache: cache,
             hostTokenIDs: hostTokenIDs,
-            verificationPolicy: verificationPolicy
+            verificationPolicy: verificationPolicy,
+            combineWithFinalMixer: draftContext != nil, draftContext: draftContext
         )
-        return (
-            stream,
-            model.combineStream(
-                stream, verificationPolicy: verificationPolicy))
+        // DFlash consumes the ordinary target mixer output directly. Only
+        // the embedded MTP head needs the uncombined residual stream.
+        let hidden = draftContext != nil ? stream : model.combineStream(stream, verificationPolicy: verificationPolicy)
+        draftContext?.capture(at: configuration.hiddenLayers)?.record(hidden)
+        return (stream, hidden)
     }
 
     func layerStreamsForTesting(
@@ -7477,6 +7922,72 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
         }
     }
 
+    /// The per-layer projection cache limit cannot account for forty copies
+    /// across the stack. Leave headroom for Metal, the KV cache and macOS.
+    static func canCacheExpertProjections(
+        modelBytes: UInt64, projectionBytes: UInt64,
+        memory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if environment["VMLX_FUSED_GATE_UP_CACHE_LIMIT_BYTES"].flatMap(Int.init) != nil
+            || environment["VMLX_FUSED_GATE_UP_CACHE_LIMIT_MB"].flatMap(Int.init) != nil {
+            return true // let SwitchGLU apply the caller's explicit limit
+        }
+        let budget = memory / 5 * 4
+        return modelBytes <= budget && projectionBytes <= budget - modelBytes
+    }
+
+    package func prepareCheckpointLayout(weights: [String: MLXArray]) throws {
+        guard configuration.modelType == "qwen4_moe_text", !usesMappedNGramTable else { return }
+        for (index, layerID) in configuration.pleLayerIDs.enumerated() {
+            guard model.layers.indices.contains(layerID - 1),
+                  let ple = model.layers[layerID - 1].ple else { continue }
+            let path = "model.layers.\(layerID - 1).ple.ple_embedding.ngram_embedding."
+            let prefix = weights["language_model." + path + "shards.0.weight"] == nil
+                ? path : "language_model." + path
+            let shards = prefix + "shards."
+            // The original community export stores one prime-sized matrix per
+            // hash head as ngram_embedding.N. oQ slices one padded, contiguous
+            // table into equal pieces. Its hash offsets must be cumulative.
+            guard weights.keys.contains(where: { $0.hasPrefix(shards) }) else { continue }
+            let parts = configuration.splitNgramParts
+            let divisor = configuration.ngramVocabularyDivisor
+            let rows = ple.pleEmbedding.hostHeadSizes.reduce(0, +)
+            guard parts > 0, divisor > 0, parts <= weights.count,
+                  weights.keys.filter({ $0.hasPrefix(shards) && $0.hasSuffix(".weight") }).count == parts
+            else { throw Qwen4ExpMappedNGramTableError.invalidHeader("Incomplete PLE shards for " + path) }
+            let padded = ((rows + Int64(divisor) - 1) / Int64(divisor)) * Int64(divisor)
+            guard padded.isMultiple(of: Int64(parts)),
+                  (0..<parts).allSatisfy({ part in
+                      guard let w = weights[shards + "\(part).weight"] else { return false }
+                      return w.ndim == 2 && w.dim(0) == Int(padded) / parts
+                  }) else {
+                throw Qwen4ExpMappedNGramTableError.invalidHeader("Invalid PLE shard rows for " + path)
+            }
+            if let scale = weights[prefix + "weight_scale"],
+               scale.size != 1 || scale.item(Float.self) != 1 {
+                throw Qwen4ExpMappedNGramTableError.invalidHeader("Unsupported PLE weight scale")
+            }
+            let embedding = Qwen4ExpNGramEmbedding(
+                configuration, pleLayerIndex: index, perHeadTables: false)
+            var replacement = ModuleChildren()
+            replacement["ple_embedding"] = .value(embedding)
+            ple.update(modules: replacement)
+        }
+        if weights.keys.contains(where: { $0.contains(".ple.ple_embedding.ngram_embedding.shards.") }) {
+            var total: UInt64 = 0
+            var projections: UInt64 = 0
+            for (key, value) in weights {
+                total += UInt64(value.nbytes)
+                if key.contains(".switch_mlp.gate_proj.") || key.contains(".switch_mlp.up_proj.") {
+                    projections += UInt64(value.nbytes)
+                }
+            }
+            let cache = Self.canCacheExpertProjections(modelBytes: total, projectionBytes: projections)
+            for layer in model.layers { layer.mlp.switchMLP.allowsFusedGateUpCache = cache }
+        }
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var result = [String: MLXArray]()
         // The native MLX sharded-embedding layout preserves Qwen's zero-centered
@@ -7524,11 +8035,34 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
             }
             guard !normalizedKey.hasSuffix(".ngram_heads_offsets"),
                   !normalizedKey.hasSuffix(".ngram_heads_vocab_sizes") else { continue }
+            if nativeShardedLayout, configuration.modelType == "qwen4_moe_text",
+               normalizedKey.hasSuffix(".ple.ple_embedding.ngram_embedding.weight_scale") {
+                continue // validated identity scale, not a learnable parameter
+            }
             var key = normalizedKey
             if key.contains(".ple.ple_embedding.ngram_embedding.shard_") {
                 key = key.replacingOccurrences(
                     of: ".ple.ple_embedding.ngram_embedding.shard_",
                     with: ".ple.ple_embedding.ngram_embedding.shards.")
+            }
+            if configuration.modelType == "qwen4_moe_text" {
+                let table = ".ple.ple_embedding.ngram_embedding."
+                if let range = key.range(of: table),
+                   key[range.upperBound...].first?.isNumber == true {
+                    key.insert(contentsOf: "shards.", at: range.upperBound)
+                }
+                // mlx-lm appends the four injection rows to the down
+                // projection. Keep packed weights and affine metadata aligned.
+                if key.contains("_hyper_connection.input_mix_weight_down."),
+                   value.ndim == 2,
+                   value.dim(0) == configuration.hcLowRank + configuration.hcCount {
+                    let split = configuration.hcLowRank
+                    result[key] = value[0 ..< split]
+                    let inject = key.replacingOccurrences(
+                        of: ".input_mix_weight_down.", with: ".block_inject_weight.")
+                    result[inject] = value[split...]
+                    continue
+                }
             }
             result[key] = !nativeShardedLayout
                 && zeroCenteredNormSuffixes.contains(where: key.hasSuffix) ? value - 1 : value
@@ -7538,6 +8072,13 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Re
         // authoritative three-value tensor once during model loading. The
         // deterministic initializer remains only a fallback for synthetic
         // models that do not load checkpoint weights.
+        if configuration.modelType == "qwen4_moe_text" {
+            // mlx-lm omits the deterministic hash constants from the index.
+            for (layer, values) in zip(configuration.pleLayerIDs, model.hostNGramMultipliers) {
+                let key = "model.layers.\(layer - 1).ple.ple_embedding.layer_multipliers"
+                if result[key] == nil { result[key] = MLXArray(values) }
+            }
+        }
         model.applyCheckpointMultipliers(result)
         if configuration.tieWordEmbeddings { result["lm_head.weight"] = nil }
         return result
@@ -7851,7 +8392,8 @@ public final class Qwen4ExpMTPPromptState {
 
 public final class Qwen4ExpMTPGenerator {
     private let model: Qwen4ExpModel
-    private let head: Qwen4ExpMTPHead
+    private let head: Qwen4ExpMTPHead?
+    private let drafter: Qwen4DFlashWeights?
     private let draftDispatchStride: Int
     private let retainHeadAnchor: Bool
     private let sampledProposalOverride: Bool?
@@ -7880,6 +8422,20 @@ public final class Qwen4ExpMTPGenerator {
                 "AFM_QWEN_MTP_ONE_PASS_CAPTURE"] == "1")
     }
 
+    public init(model: Qwen4ExpModel, dflashDirectory: URL, depth: Int, promptBackoff: Int = 0,
+                verificationPolicy: MTPVerificationPolicy) throws {
+        self.model = model
+        head = nil
+        drafter = try Qwen4DFlashWeights(directory: dflashDirectory, target: model.configuration,
+            promptBackoff: promptBackoff)
+        self.depth = min(7, max(1, depth))
+        self.verificationPolicy = verificationPolicy
+        draftDispatchStride = 0
+        retainHeadAnchor = false
+        sampledProposalOverride = false
+        onePassPromptCapture = false
+    }
+
     // Internal stride injection allows request-isolation/cancellation tests
     // without mutating process-global environment settings.
     init(
@@ -7889,6 +8445,7 @@ public final class Qwen4ExpMTPGenerator {
         onePassPromptCapture: Bool = false
     ) {
         self.model = model
+        drafter = nil
         self.head = head
         self.depth = max(1, depth)
         self.verificationPolicy = verificationPolicy
@@ -7913,6 +8470,7 @@ public final class Qwen4ExpMTPGenerator {
         precondition(prefillStepSize == nil || prefillStepSize! > 0)
         precondition(promptSnapshotBackoffTokens >= 0)
         guard !promptIds.isEmpty, maxTokens > 0 else { return nil }
+        if drafter != nil && promptState != nil { return nil }
         if let promptState {
             guard promptState.identity == replayIdentity,
                   promptState.prefillStepSize == prefillStepSize,
@@ -7921,13 +8479,13 @@ public final class Qwen4ExpMTPGenerator {
             else { return nil }
         }
         return Qwen4ExpMTPSession(
-            model: model, head: head, depth: depth,
+            model: model, head: head, drafter: drafter, depth: depth,
             verificationPolicy: verificationPolicyOverride ?? verificationPolicy,
             draftDispatchStride: draftDispatchStride, retainHeadAnchor: retainHeadAnchor,
             promptIds: promptIds, maxTokens: maxTokens, eosIds: eosIds,
             temperature: temperature, topP: topP, seed: seed,
             replayIdentity: replayIdentity, promptState: promptState,
-            retainPromptState: retainPromptState, adaptiveDepth: adaptiveDepth,
+            retainPromptState: retainPromptState && drafter == nil, adaptiveDepth: adaptiveDepth,
             prefillStepSize: prefillStepSize, promptSnapshotBackoffTokens: promptSnapshotBackoffTokens,
             sampledProposalOverride: sampledProposalOverride,
             onePassPromptCapture: onePassPromptCapture)
@@ -7940,7 +8498,7 @@ public final class Qwen4ExpMTPGenerator {
         prefillStepSize: Int
     ) -> Qwen4ExpMTPSession {
         Qwen4ExpMTPSession(
-            model: model, head: head, depth: depth,
+            model: model, head: head, drafter: drafter, depth: depth,
             verificationPolicy: verificationPolicy,
             draftDispatchStride: draftDispatchStride, retainHeadAnchor: retainHeadAnchor,
             promptIds: promptIds, maxTokens: maxTokens, eosIds: [],
@@ -8003,6 +8561,7 @@ public final class Qwen4ExpMTPSession {
         let verifiedStream: MLXArray
         let snapshot: [Qwen3MTPCacheSnapshot.Layer]
         let usedSequentialVerifier: Bool
+        var exactDecision: Qwen4ExpMTPCycleDecision? = nil
     }
 
     private struct Verification {
@@ -8014,7 +8573,8 @@ public final class Qwen4ExpMTPSession {
     }
 
     private let model: Qwen4ExpModel
-    private let head: Qwen4ExpMTPHead
+    private let head: Qwen4ExpMTPHead?
+    private let draftContext: Qwen4DraftContext?
     private let targetCache: [KVCache]
     private let mtpCache: [KVCache]
     private let sampler: LogitSampler?
@@ -8111,7 +8671,7 @@ public final class Qwen4ExpMTPSession {
     private var reportedDiagnostics = false
 
     fileprivate init(
-        model: Qwen4ExpModel, head: Qwen4ExpMTPHead, depth: Int,
+        model: Qwen4ExpModel, head: Qwen4ExpMTPHead?, drafter: Qwen4DFlashWeights?, depth: Int,
         verificationPolicy: MTPVerificationPolicy, draftDispatchStride: Int,
         retainHeadAnchor: Bool, promptIds: [Int], maxTokens: Int, eosIds: Set<Int>,
         temperature: Float, topP: Float, seed: UInt64?, replayIdentity: UUID,
@@ -8143,7 +8703,9 @@ public final class Qwen4ExpMTPSession {
             return sampler.sample(logits: logits)
         }
         let targetCache = model.newCache(parameters: nil)
-        let mtpCache = head.newCache()
+        let mtpCache = head?.newCache() ?? []
+        let context = drafter.map { Qwen4DraftContext(weights: $0) }
+        self.draftContext = context
         var lastHidden = promptState?.hidden
         var lastStream = promptState?.stream
         let primary: Int
@@ -8175,6 +8737,10 @@ public final class Qwen4ExpMTPSession {
         }
         while offset < promptIds.count {
             var end = offset + min(step, promptIds.count - offset)
+            if let drafter {
+                end = Qwen4DFlashWeights.prefillEnd(offset: offset, end: end,
+                    count: promptIds.count, backoff: drafter.promptBackoff)
+            }
             if !onePassPromptCapture, let prefixCaptureEnd, prefixCaptureEnd > offset {
                 end = min(end, prefixCaptureEnd)
             }
@@ -8187,10 +8753,11 @@ public final class Qwen4ExpMTPSession {
                 }
             }
             let ids = Self.tokens(Array(promptIds[offset..<end]))
-            let initial = model.forwardStreamState(inputIDs: ids, cache: targetCache)
+            let initial = model.forwardCapturing(inputIDs: ids, cache: targetCache, draftContext: context)
+            context?.commit(count: end - offset)
             let width = end - offset
             let headStart = max(1, offset)
-            if end > headStart {
+            if let head, end > headStart {
                 let streams: MLXArray
                 if let previous = lastStream {
                     streams = width == 1 ? previous : concatenated([
@@ -8317,7 +8884,7 @@ public final class Qwen4ExpMTPSession {
     public static func prepareCompatibleDraftBatch(_ sessions: [Qwen4ExpMTPSession]) -> Int {
         guard (2...8).contains(sessions.count),
               Set(sessions.map(ObjectIdentifier.init)).count == sessions.count,
-              let first = sessions.first,
+              let first = sessions.first, let batchHead = first.head,
               sessions.allSatisfy({ session in
                   !session.finished && !session.firstPrimaryPending && !session.repairedPrimaryPending
                       && session.pendingVerification == nil && session.preparedDraft == nil
@@ -8339,7 +8906,7 @@ public final class Qwen4ExpMTPSession {
         for index in 0..<depth {
             let positions = MLXArray(sessions.map { Int32($0.primaryPosition + index) }).reshaped(sessions.count, 1)
             // All eligibility is established before any cache is advanced.
-            let output = first.head.forwardRequestBatch(hiddenStream: stream,
+            let output = batchHead.forwardRequestBatch(hiddenStream: stream,
                 tokenEmbeddings: first.model.embedTokens(token), tokenIDs: token,
                 positionIDs: positions, caches: sessions.map(\.mtpCache))!
             token = (first.model.projectDraftShortlistGreedyBatch(output.hidden)
@@ -8376,7 +8943,7 @@ public final class Qwen4ExpMTPSession {
         }
         var batches = 0
         var rows = 0
-        while let first = eligible.first {
+        while let first = eligible.first, let batchHead = first.head {
             let width = first.pendingVerification!.decision.acceptedDraftCount + 1
             let group = Array(eligible.filter { $0.head === first.head && $0.model === first.model
                 && $0.pendingVerification!.decision.acceptedDraftCount + 1 == width }.prefix(min(8, max(2, maximumRows))))
@@ -8398,7 +8965,7 @@ public final class Qwen4ExpMTPSession {
                 if trim > 0 { _ = session.mtpCache[0].trim(trim) }
             }
             let input = concatenated(inputs, axis: 0)
-            let output = first.head.forwardRequestBatch(hiddenStream: concatenated(streams, axis: 0),
+            let output = batchHead.forwardRequestBatch(hiddenStream: concatenated(streams, axis: 0),
                 tokenEmbeddings: first.model.embedTokens(input), tokenIDs: input,
                 positionIDs: concatenated(positions, axis: 0), caches: group.map(\.mtpCache))
             precondition(output != nil)
@@ -8432,11 +8999,11 @@ public final class Qwen4ExpMTPSession {
         for (index, session) in sessions.enumerated() {
             guard !session.finished, !session.firstPrimaryPending, !session.repairedPrimaryPending,
                   session.pendingVerification == nil, session.preparedVerification == nil,
-                  session.verificationPolicy == .batched else {
+                  session.verificationPolicy == .batched, let head = session.head else {
                 groups.append([index])
                 continue
             }
-            let key = Key(model: ObjectIdentifier(session.model), head: ObjectIdentifier(session.head),
+            let key = Key(model: ObjectIdentifier(session.model), head: ObjectIdentifier(head),
                 depth: session.activeDraftDepth, position: independentAttention ? 0 : session.primaryPosition)
             let limit = session.activeDraftDepth <= 3 ? maximumLimit : min(4, maximumLimit)
             if let location = locations[key], groups[location].count < limit {
@@ -8468,7 +9035,7 @@ public final class Qwen4ExpMTPSession {
         else { return (0, 0) }
         let eligible = sessions.filter {
             !$0.finished && !$0.firstPrimaryPending && !$0.repairedPrimaryPending && $0.pendingVerification == nil
-                && $0.preparedVerification == nil && $0.preparedDraft != nil
+                && $0.head != nil && $0.preparedVerification == nil && $0.preparedDraft != nil
                 && $0.verificationPolicy == .batched
         }
         var consumed = Set<ObjectIdentifier>()
@@ -8694,6 +9261,15 @@ public final class Qwen4ExpMTPSession {
         let depth = activeDraftDepth
 
         startPhase()
+        if let draftContext {
+            let ids = draftContext.propose(model: model, primary: primary, depth: depth)
+            asyncEval(ids)
+            totalDrafted += depth
+            endPhase(0)
+            return PreparedDraft(headOffset: 0, tokens: MLX.split(ids, parts: depth, axis: 1),
+                tokenIDs: ids, proposalProbabilities: nil)
+        }
+        guard let head else { preconditionFailure("Missing Qwen draft source") }
         let roundHeadOffset = mtpCache[0].offset
         var draftTokens: [MLXArray] = []
         var proposalRows: [MLXArray] = []
@@ -8788,6 +9364,32 @@ public final class Qwen4ExpMTPSession {
             ? [primary] + draftTokenIDs.asArray(Int32.self).map(Int.init) : nil
         let verifyTokenIDs = concatenated(
             [Self.tokens([primary]), draftTokenIDs], axis: 1)
+        if let draftContext, verificationPolicy == .strictSingletonEquivalent
+            || ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_SEQUENTIAL"] == "1" {
+            // Consume only the accepted prefix. Feeding a rejected row into
+            // recurrent state and then replaying it at another width can
+            // change subsequent greedy tokens. Keep the target on its AR path.
+            stateRevision += 1
+            let proposals = draftTokenIDs.asArray(Int32.self).map(Int.init)
+            var predictions = [Int]()
+            var streams = [MLXArray]()
+            for (i, id) in ([primary] + proposals).enumerated() {
+                let state = model.forwardCapturing(inputIDs: Self.tokens([id]),
+                    cache: targetCache, hostTokenIDs: model.consumesHostTokenIDs ? [id] : nil,
+                    draftContext: draftContext)
+                let prediction = targetTokens(state.hidden).item(Int.self)
+                predictions.append(prediction)
+                streams.append(state.stream)
+                if i == proposals.count || prediction != proposals[i] { break }
+            }
+            let exact = Qwen4ExpMTPCycleDecision(targetTokens: predictions,
+                draftTokens: proposals, acceptedDraftCount: predictions.count - 1)
+            endPhase(1)
+            return PreparedVerification(headOffset: 0, draftTokenIDs: draftTokenIDs,
+                targetTokenIDs: Self.tokens(predictions), targetProbabilities: nil,
+                proposalProbabilities: nil, verifiedStream: concatenated(streams, axis: 1),
+                snapshot: [], usedSequentialVerifier: true, exactDecision: exact)
+        }
         let targetSnapshot = Qwen3MTPCacheSnapshot.capture(targetCache)
         stateRevision += 1
         sharedFinalStateReusable = false
@@ -8821,9 +9423,9 @@ public final class Qwen4ExpMTPSession {
             targetTokenIDs = sampledProposal ? MLXArray.zeros([0], dtype: .int32)
                 : concatenated(sampledRows, axis: 1)
         } else {
-            let verified = model.forwardStreamState(
+            let verified = model.forwardCapturing(
                 inputIDs: verifyTokenIDs, cache: targetCache,
-                verificationPolicy: verificationPolicy, hostTokenIDs: hostTokenIDs)
+                verificationPolicy: verificationPolicy, hostTokenIDs: hostTokenIDs, draftContext: draftContext)
             verifiedStream = verified.stream
             if sampledProposal {
                 targetProbabilities = Qwen4ExpMTPProbability.filtered(
@@ -8849,7 +9451,9 @@ public final class Qwen4ExpMTPSession {
     private func resolveVerification(_ prepared: PreparedVerification) -> Verification {
         startPhase()
         let decision: Qwen4ExpMTPCycleDecision
-        if let target = prepared.targetProbabilities,
+        if let exact = prepared.exactDecision {
+            decision = exact
+        } else if let target = prepared.targetProbabilities,
            let proposal = prepared.proposalProbabilities {
             decision = Qwen4ExpMTPCycleDecision.resolve(
                 targetProbabilities: target, proposalProbabilities: proposal,
@@ -8867,7 +9471,7 @@ public final class Qwen4ExpMTPSession {
             acceptedByDepth[index] += 1
         }
         totalAccepted += decision.acceptedDraftCount
-        let targetCacheCommitted = !prepared.usedSequentialVerifier
+        let targetCacheCommitted = prepared.exactDecision != nil || !prepared.usedSequentialVerifier
             && model.finishMTPVerification(
                 cache: targetCache,
                 acceptedDrafts: decision.acceptedDraftCount,
@@ -8899,7 +9503,7 @@ public final class Qwen4ExpMTPSession {
         // stream. The experimental path keeps it and repairs only the
         // suffix. Never retain subsequent rows based on token equality:
         // their predicted hidden streams can still be wrong.
-        if !headAlreadyRepaired {
+        if let head, !headAlreadyRepaired {
             startPhase()
             let speculativeRows = mtpCache[0].offset - roundHeadOffset
             let repair = Qwen4ExpMTPHeadRepairPlan(
@@ -8951,15 +9555,17 @@ public final class Qwen4ExpMTPSession {
             sharedFinalStateReusable = false
             totalBackboneReplayFallbacks += 1
             Qwen3MTPCacheSnapshot.restore(targetSnapshot, into: targetCache)
-            _ = model.forwardStreamState(
+            draftContext?.discardPending()
+            _ = model.forwardCapturing(
                 inputIDs: committedTokenArray, cache: targetCache,
-                verificationPolicy: verificationPolicy)
+                verificationPolicy: verificationPolicy, draftContext: draftContext)
             _ = model.finishMTPVerification(
                 cache: targetCache,
                 acceptedDrafts: max(0, committedTokens.count - 1),
                 draftedTokens: max(0, committedTokens.count - 1))
         }
 
+        draftContext?.commit(count: committedTokens.count)
         primary = decision.nextPrimary
         primaryStream = verifiedStream[
             0..., decision.acceptedDraftCount ..< (decision.acceptedDraftCount + 1),

@@ -76,6 +76,8 @@ public enum AFMMLXModelFactoryPolicy {
         if forceVLM || architecture.requiresVisionModelFactory {
             return .vlm
         }
+        // Qwen4 has a standalone text trunk. --vlm and media select VLM above.
+        if architecture.canonicalModelType == "qwen4_moe" { return .llm }
         if visionQualification?.isUsableStrictConditionalGeneration == true {
             return .vlm
         }

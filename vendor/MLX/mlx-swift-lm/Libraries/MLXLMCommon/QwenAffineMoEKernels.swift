@@ -39,6 +39,42 @@ package struct QwenSharedExpertGateUpInputs {
     }
 }
 
+package struct Qwen4SharedDown {
+    package let activation: MLXArray
+    package let projection: QuantizedLinear
+
+    package init(activation: MLXArray, projection: QuantizedLinear) {
+        self.activation = activation
+        self.projection = projection
+    }
+
+    // Follow MLX affine qmv for the scalar gate and qmv_fast for the
+    // matrices. Keep the BF16 four-value sums before FP32 accumulation.
+    package static let projectionHeader = """
+        template<typename U, uint K, uint W>
+        inline U shared_projection(const device U* x, const device uint* weights,
+            const device U* scales, const device U* biases, uint row, uint lane) {
+            const device ushort* codes = (const device ushort*)weights + row * (K / 4);
+            float total = 0.0f;
+            for (uint k = lane * W; k < K; k += 32 * W) {
+                float sum = 0.0f, dot = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < W; j += 4) {
+                    const uint i = k + j;
+                    const ushort v = codes[i / 4];
+                    const U a = x[i], b = x[i+1], c = x[i+2], d = x[i+3];
+                    sum += a + b + c + d;
+                    dot += float(a) * (v & 15) + (float(b) / 16.0f) * (v & 240)
+                        + (float(c) / 256.0f) * (v & 3840) + (float(d) / 4096.0f) * (v & 61440);
+                }
+                const uint g = row * (K / 64) + k / 64;
+                total += float(scales[g]) * dot + sum * float(biases[g]);
+            }
+            return U(simd_sum(total));
+        }
+        """
+}
+
 enum QwenAffineMoEKernels {
     private static let enabled =
         ProcessInfo.processInfo.environment["AFM_QWEN_FUSED_AFFINE_MOE"] != "0"
@@ -89,6 +125,147 @@ enum QwenAffineMoEKernels {
 
     private static let chainPlanLock = NSLock()
     nonisolated(unsafe) private static var chainPlans: [ChainKey: ChainPlan] = [:]
+
+    private static let communityEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_EXPERT_DECODE"] != "0"
+
+    // The group-64 path dequantizes each nibble before multiplying by x.
+    // Retain the four FP32 accumulators and lane order of gateUpSource and
+    // downReduceSource. MLX's group-32 bias correction rounds differently.
+    private static let dotHeader = """
+        inline float4 afm_unpack(uint word, float scale, float bias) {
+            uint4 fields = (uint4(word) >> uint4(0, 4, 8, 12)) & 15u;
+            return float4(fields) * scale + bias;
+        }
+        """
+    private static let expertGate = MLXFast.metalKernel(
+        name: "afm_expert_gate_vector",
+        inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub", "ids", "table"],
+        outputNames: ["active"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.y;
+            const uint slot = thread_position_in_grid.z;
+            const uint base = (ids[slot] * 512 + row) * 256;
+            float4 g = 0.0f, u = 0.0f;
+            #pragma unroll
+            for (uint i = lane; i < 256; i += 32) {
+                float4 lo, hi;
+                #pragma unroll
+                for (uint c = 0; c < 4; ++c) {
+                    lo[c] = float(x[8 * i + c]);
+                    hi[c] = float(x[8 * i + 4 + c]);
+                }
+                const uint p = base + i;
+                const uint group = p / 8;
+                const uint a = gw[p], b = uw[p];
+                const float sa = float(gs[group]), ba = float(gb[group]);
+                const float sb = float(us[group]), bb = float(ub[group]);
+                g += lo * afm_unpack(a, sa, ba);
+                u += lo * afm_unpack(b, sb, bb);
+                g += hi * afm_unpack(a >> 16, sa, ba);
+                u += hi * afm_unpack(b >> 16, sb, bb);
+            }
+            const T gate = T(simd_sum((g.x + g.y) + (g.z + g.w)));
+            const T up = T(simd_sum((u.x + u.y) + (u.z + u.w)));
+            if (!lane) {
+                const T silu = gate * table[as_type<ushort>(gate)];
+                active[slot * 512 + row] = silu * up;
+            }
+        """, header: dotHeader)
+
+    private static let expertDown = makeExpertDown(includeShared: false)
+    private static let combinedDown = makeExpertDown(includeShared: true)
+
+    private static func makeExpertDown(includeShared: Bool) -> MLXFast.MLXFastKernel {
+        var names = ["active", "w", "scales", "biases", "ids", "scores"]
+        if includeShared { names += ["shared", "sw", "ss", "sb"] }
+        let routed = """
+            const uint base = ids[slot] * 2048 + row;
+            float4 sums[ROWS];
+            #pragma unroll
+            for (uint j = 0; j < ROWS; ++j) sums[j] = 0.0f;
+            #pragma unroll
+            for (uint i = lane; i < 64; i += 32) {
+                float4 lo, hi;
+                #pragma unroll
+                for (uint c = 0; c < 4; ++c) {
+                    lo[c] = float(active[slot * 512 + 8 * i + c]);
+                    hi[c] = float(active[slot * 512 + 8 * i + 4 + c]);
+                }
+                #pragma unroll
+                for (uint j = 0; j < ROWS; ++j) {
+                    const uint p = (base + j) * 64 + i;
+                    const uint word = w[p];
+                    const float s = float(scales[p / 8]), b = float(biases[p / 8]);
+                    sums[j] += lo * afm_unpack(word, s, b);
+                    sums[j] += hi * afm_unpack(word >> 16, s, b);
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < ROWS; ++j) {
+                const float4 v = sums[j];
+                const float sum = simd_sum((v.x + v.y) + (v.z + v.w));
+                if (!lane) values[slot * ROWS + j] = T(sum);
+            }
+            """
+        let compute: String
+        if includeShared {
+            compute = """
+                if (slot == 8) {
+                    #pragma unroll
+                    for (uint j = 0; j < ROWS; ++j) {
+                        const T v = shared_projection<T,512,16>(shared, sw, ss, sb, row + j, lane);
+                        if (lane == 0) values[8 * ROWS + j] = T(shared[512] * v);
+                    }
+                } else {
+                    \(routed)
+                }
+                """
+        } else {
+            compute = routed
+        }
+        return MLXFast.metalKernel(
+            name: includeShared ? "afm_combined_expert_down" : "afm_expert_down_vector",
+            inputNames: names, outputNames: ["result"],
+            source: """
+                constexpr uint ROWS = 2;
+                const uint lane = thread_index_in_simdgroup;
+                const uint slot = simdgroup_index_in_threadgroup;
+                const uint row = threadgroup_position_in_grid.x * ROWS;
+                threadgroup T values[ROWS * \(includeShared ? 9 : 8)];
+                \(compute)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (!slot && lane < ROWS) {
+                    T sum = T(0);
+                    #pragma unroll
+                    for (uint i = 0; i < 8; ++i) {
+                        const T product = values[i * ROWS + lane] * scores[i];
+                        sum = sum + product;
+                    }
+                    result[row + lane] = \(includeShared ? "T(sum + values[8 * ROWS + lane])" : "sum");
+                }
+                """, header: includeShared ? dotHeader + "\n" + Qwen4SharedDown.projectionHeader : dotHeader)
+    }
+
+    static func communityGateUp(_ inputs: [MLXArray]) -> MLXArray {
+        expertGate(inputs, template: [("T", DType.bfloat16)],
+            grid: (32, 512, 8), threadGroup: (32, 2, 1),
+            outputShapes: [[8, 512]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+
+    static func communityDown(_ inputs: [MLXArray], shared: Qwen4SharedDown? = nil) -> MLXArray {
+        let threads = shared == nil ? 256 : 288
+        var operands = inputs
+        if let shared {
+            let projection = shared.projection
+            operands += [shared.activation, projection.weight, projection.scales, projection.biases!]
+        }
+        return (shared == nil ? expertDown : combinedDown)(operands,
+            template: [("T", DType.bfloat16)], grid: (1024 * threads, 1, 1),
+            threadGroup: (threads, 1, 1), outputShapes: [[1, 1, 2048]],
+            outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
 
     static let gateUpKernel = MLXFast.metalKernel(
         name: "qwen_affine_moe_gate_up_swiglu",
@@ -592,6 +769,8 @@ enum QwenAffineMoEKernels {
         gate: QuantizedSwitchLinear,
         up: QuantizedSwitchLinear,
         down: QuantizedSwitchLinear,
+        communityDecode: Bool = false,
+        communityShared: Qwen4SharedDown? = nil,
         independentRows: Bool = false,
         allowGroup64Independent: Bool = false,
         sharedExpertDown: QwenSharedExpertDownInputs? = nil,
@@ -698,6 +877,7 @@ enum QwenAffineMoEKernels {
             ? concatenated([scoreValues, MLXArray.zeros([8 - scoreValues.size], dtype: input.dtype)])
             : scoreValues
         if nativeChainEnabled && !independentRows {
+            guard communityShared == nil else { return nil }
             let key = ChainKey(
                 inputDimensions: gate.inputDims,
                 intermediateDimensions: gate.outputDims,
@@ -717,6 +897,22 @@ enum QwenAffineMoEKernels {
             ])[0]
             return reduced.reshaped(1, 1, down.outputDims)
         }
+
+        if communityDecode, communityEnabled, !independentRows, topK == 8,
+           gate.groupSize == 64, gate.inputDims == 2048, gate.outputDims == 512,
+           gate.numExperts == 256, up.numExperts == 256, down.numExperts == 256,
+           gate.scales.dtype == .bfloat16, up.scales.dtype == .bfloat16,
+           down.scales.dtype == .bfloat16, gateBiases.dtype == .bfloat16,
+           upBiases.dtype == .bfloat16, downBiases.dtype == .bfloat16 {
+            let active = communityGateUp([
+                flatInput, gate.weight, gate.scales, gateBiases,
+                up.weight, up.scales, upBiases, flatIndices, sigmoidTableBF16,
+            ])
+            return communityDown([
+                active, down.weight, down.scales, downBiases, flatIndices, flatScores,
+            ], shared: communityShared)
+        }
+        guard communityShared == nil else { return nil }
 
         let activationKernel = sharedExpertGateUp != nil ? independentSharedGateUpKernel
             : (independentRows ? independentGateUpKernel : gateUpKernel)
@@ -812,6 +1008,15 @@ public extension SwitchGLU {
         indices: MLXArray,
         scores: MLXArray
     ) -> MLXArray? {
+        qwenAffineDecode(input, indices: indices, scores: scores, communityDecode: false)
+    }
+}
+
+package extension SwitchGLU {
+    func qwenAffineDecode(
+        _ input: MLXArray, indices: MLXArray, scores: MLXArray, communityDecode: Bool,
+        communityShared: Qwen4SharedDown? = nil
+    ) -> MLXArray? {
         guard let gate = gateProj as? QuantizedSwitchLinear,
               let up = upProj as? QuantizedSwitchLinear,
               let down = downProj as? QuantizedSwitchLinear
@@ -822,11 +1027,10 @@ public extension SwitchGLU {
             scores: scores,
             gate: gate,
             up: up,
-            down: down)
+            down: down,
+            communityDecode: communityDecode, communityShared: communityShared)
     }
-}
 
-package extension SwitchGLU {
     /// Experimental independent-row launch; Qwen's strict-tail opt-in only.
     /// Each token keeps its own input, routes, scores and BF16 route reduction.
     func qwenIndependentAffineRows(

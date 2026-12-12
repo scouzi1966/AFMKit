@@ -7,6 +7,25 @@ import MLXNN
 import XCTest
 
 final class QwenResidentNGramLookupTests: XCTestCase {
+    func testCommunityPerHeadGatherMatchesGenericLookup() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        var config = try makeConfiguration().textConfig
+        config.modelType = "qwen4_moe_text"
+        let embedding = Qwen4ExpNGramEmbedding(config, pleLayerIndex: 0)
+        let table = try XCTUnwrap(embedding.ngramEmbedding)
+        quantizeResident(table)
+        for tokens in [
+            MLXArray([5]).reshaped(1, 1),
+            MLXArray([5, 5, 31, 7, 2, 1, 2, 3, 4, 5]).reshaped(2, 5),
+        ] {
+            let ids = embedding.rowIDsForTesting(tokens)
+            let reference = table.lookup(ids, useSelective: false).flattened(start: -2)
+            let actual = embedding(tokens, cache: nil)
+            XCTAssertEqual(actual.shape, reference.shape)
+            XCTAssertTrue(arrayEqual(actual, reference).item(Bool.self))
+        }
+    }
+
     func testSnapshotRestoreInvalidatesDerivedStateButOrdinaryUpdatesDoNot() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let cache = Qwen4ExpLayerCache()

@@ -1060,6 +1060,9 @@ MTL::ComputePipelineState* get_gather_qmm_kernel(
     std::string kernel_source;
     concatenate(
         kernel_source, metal::utils(), metal::quantized_utils(), metal::gemm());
+    if (kernel_name.find("_expert_tiles") != std::string::npos) {
+      kernel_source += "\n#define AFM_EXPERT_TILES 1\n";
+    }
     bool is_affine = mode == "affine";
     concatenate(
         kernel_source,

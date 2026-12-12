@@ -7,7 +7,7 @@ mkdir -p "$BUILD_ROOT"
 SANDBOX="$(mktemp -d "$BUILD_ROOT/evalkit-isolation.XXXXXX")"
 trap 'find "$SANDBOX" -depth -delete' EXIT
 
-if grep -ERn 'import (AFMKitCore|AFMKitInference|AFMKitApple|AFMKitMLX|AFMKitDwarfStar|AFMKitServices)' \
+if grep -ERn 'import (AFMKitCore|AFMKitInference|AFMKitApple|AFMKitMLX|AFMKitMusic|AFMKitDwarfStar|AFMKitServices)' \
     "$ROOT/Sources/AFMEvalKit"; then
     echo "AFMEvalKit imports a provider or service module." >&2
     exit 1
@@ -46,7 +46,7 @@ cp "$ROOT/Package.resolved" "$SANDBOX/Package.resolved"
     --product Consumer
 
 for forbidden in AFMKitCore AFMKitInference AFMKitApple AFMKitEmbeddings \
-    AFMKitSpeech AFMKitSpeechSynthesis AFMKitVision AFMKitServices; do
+    AFMKitSpeech AFMKitSpeechSynthesis AFMKitVision AFMKitServices AFMKitMusic AFMKitMusicMLX; do
     if find "$SCRATCH" -name "$forbidden.swiftmodule" -print -quit | grep -q .; then
         echo "AFMEvalKit consumer compiled forbidden module $forbidden." >&2
         exit 1

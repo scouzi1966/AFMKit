@@ -84,7 +84,7 @@ expected = {
     "AFMKitCore", "AFMOpenAICompat", "AFMKitInference", "AFMKitApple",
     "AFMKitEmbeddings", "AFMKitSpeech", "AFMKitSpeechSynthesis",
     "AFMKitVision", "AFMKitServices", "AFMEvalKit", "AFMKitMLX", "AFMKitMLXAudio",
-    "AFMKitMLXImage",
+    "AFMKitMLXImage", "AFMKitMusic", "AFMKitMusicMLX",
     "AFMKitFoundationModelsMLX", "AFMKitDwarfStar",
     "AFMKitFoundationModelsDwarfStar",
 }

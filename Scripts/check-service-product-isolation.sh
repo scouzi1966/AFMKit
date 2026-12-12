@@ -12,7 +12,7 @@ cleanup() {
 trap cleanup EXIT
 
 FEATURE_MODULES=(AFMKitEmbeddings AFMKitSpeech AFMKitSpeechSynthesis AFMKitVision)
-PRODUCTS=("${FEATURE_MODULES[@]}" AFMKitServices)
+PRODUCTS=("${FEATURE_MODULES[@]}" AFMKitServices AFMKitMusic AFMKitMusicMLX)
 
 for PRODUCT in "${PRODUCTS[@]}"; do
     CONSUMER="$SANDBOX/$PRODUCT"
@@ -46,20 +46,33 @@ SWIFT
         --disable-automatic-resolution \
         --product Consumer
 
-    find "$SCRATCH" -name "$PRODUCT.swiftmodule" -print -quit | grep -q . || {
-        echo "$PRODUCT consumer did not compile its selected module." >&2
-        exit 1
-    }
-
-    if [[ "$PRODUCT" != "AFMKitServices" ]]; then
-        for OTHER in "${FEATURE_MODULES[@]}"; do
-            [[ "$OTHER" == "$PRODUCT" ]] && continue
-            if find "$SCRATCH" -name "$OTHER.swiftmodule" -print -quit | grep -q .; then
-                echo "$PRODUCT consumer unexpectedly compiled $OTHER." >&2
-                exit 1
-            fi
-        done
-    fi
+    case "$PRODUCT" in
+        AFMKitServices)
+            REQUIRED=("$PRODUCT" "${FEATURE_MODULES[@]}")
+            FORBIDDEN=(AFMKitMusic AFMKitMusicMLX)
+            ;;
+        AFMKitMusicMLX)
+            REQUIRED=("$PRODUCT" AFMKitMusic AFMKitMLX MLX)
+            FORBIDDEN=("${FEATURE_MODULES[@]}" AFMKitServices AFMKitMLXImage AFMKitMLXAudio)
+            ;;
+        *)
+            REQUIRED=("$PRODUCT")
+            FORBIDDEN=("${FEATURE_MODULES[@]}" AFMKitServices AFMKitMusic AFMKitMusicMLX AFMKitMLX MLX)
+            ;;
+    esac
+    for OTHER in "${REQUIRED[@]}"; do
+        find "$SCRATCH" -name "$OTHER.swiftmodule" -print -quit | grep -q . || {
+            echo "$PRODUCT consumer did not compile its dependency $OTHER." >&2
+            exit 1
+        }
+    done
+    for OTHER in "${FORBIDDEN[@]}"; do
+        [[ "$OTHER" == "$PRODUCT" ]] && continue
+        if find "$SCRATCH" -name "$OTHER.swiftmodule" -print -quit | grep -q .; then
+            echo "$PRODUCT consumer unexpectedly compiled $OTHER." >&2
+            exit 1
+        fi
+    done
 done
 
-echo "Every Apple service product builds independently; the umbrella builds all four."
+echo "Apple service and music products build with their expected dependencies."

@@ -310,3 +310,117 @@ enum Qwen4ExpGatedDeltaPrework {
             beta: outputs[5])
     }
 }
+
+extension Qwen4ExpGatedDeltaPrework {
+    private static let fusedStepEnabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_FUSED_RECURRENCE"] != "0"
+
+    // Decode scheduling inspired by ddalcu/mlx-serve (MIT), decode_k1.metal.
+    // Retain AFM's BF16 L2 normalization and its FP32 recurrence.
+    private static let stepKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_single_step",
+        inputNames: ["projected", "prior", "conv", "a", "b", "a_log", "dt_bias", "state"],
+        outputNames: ["result", "next_prior", "next_state"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint head = threadgroup_position_in_grid.y;
+            const uint chunk = threadgroup_position_in_grid.x;
+            // One SIMD group per state row. Within each 16-row block only
+            // the first four groups prepare Q, K, V and the scalar gates.
+            const uint row = chunk * 16 + sg;
+            threadgroup float shared_qkv[384];
+            threadgroup float factors[2];
+            float memory[4];
+            {
+                const uint base = (head * 128 + row) * 128 + lane * 4;
+                for (uint i = 0; i < 4; ++i) memory[i] = state[base + i];
+            }
+            if (sg < 3) {
+                const uint start = sg == 2 ? 4096 + 128 * head : sg * 2048 + 128 * (head / 2);
+                T act[4];
+                T squares = T(0);
+                for (uint i = 0; i < 4; ++i) {
+                    const uint ch = start + lane * 4 + i;
+                    float acc = 0.0f;
+                    for (uint tap = 0; tap < 3; ++tap)
+                        acc += float(prior[8192 * tap + ch]) * float(conv[ch * 4 + tap]);
+                    acc += float(projected[ch]) * float(conv[ch * 4 + 3]);
+                    const T x = T(acc);
+                    const T t = T(1) / (T(1) + metal::exp(metal::abs(x)));
+                    act[i] = x * (x < T(0) ? t : T(1) - t);
+                    const T square = act[i] * act[i];
+                    squares = square + squares;
+                }
+                if (sg != 2) {
+                    const T inv = metal::precise::rsqrt(simd_sum(squares) + T(1.0e-6f));
+                    for (uint i = 0; i < 4; ++i) {
+                        const T n = act[i] * inv;
+                        act[i] = sg == 0 ? n * T(metal::precise::rsqrt(128.0f)) : n;
+                    }
+                }
+                for (uint i = 0; i < 4; ++i)
+                    shared_qkv[sg * 128 + lane * 4 + i] = float(act[i]);
+                // Adjacent value heads share Q and K. Give each channel
+                // exactly one writer even though every block reads history.
+                if (chunk == 0 && (sg == 2 || (head % 2 == 0))) {
+                    for (uint i = 0; i < 4; ++i) {
+                        const uint ch = start + lane * 4 + i;
+                        next_prior[ch] = prior[8192 + ch];
+                        next_prior[8192 + ch] = prior[16384 + ch];
+                        next_prior[16384 + ch] = projected[ch];
+                    }
+                }
+            }
+            if (sg == 3 && lane == 0) {
+                const T bv = b[head];
+                const T tail = T(1) / (T(1) + metal::exp(metal::abs(bv)));
+                factors[1] = float(bv < T(0) ? tail : T(1) - tail);
+                const T biased = T(float(a[head]) + float(dt_bias[head]));
+                const float ex = metal::precise::exp(float(biased));
+                const float one = 1.0f + ex;
+                const float sp = one == 1.0f ? ex : (one == metal::numeric_limits<float>::max()
+                    ? metal::numeric_limits<float>::max() : ex * (metal::log(one) / (one - 1.0f)));
+                factors[0] = float(T(metal::precise::exp(-(metal::precise::exp(float(a_log[head])) * sp))));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                float kv = 0.0f;
+                for (uint i = 0; i < 4; ++i) {
+                    memory[i] *= factors[0];
+                    kv += memory[i] * shared_qkv[128 + lane * 4 + i];
+                }
+                const float d = (shared_qkv[256 + row] - simd_sum(kv)) * factors[1];
+                float y = 0.0f;
+                for (uint i = 0; i < 4; ++i) {
+                    memory[i] += shared_qkv[128 + lane * 4 + i] * d;
+                    y += memory[i] * shared_qkv[lane * 4 + i];
+                }
+                y = simd_sum(y);
+                if (lane == 0) result[head * 128 + row] = T(y);
+                const uint base = (head * 128 + row) * 128 + lane * 4;
+                for (uint i = 0; i < 4; ++i) next_state[base + i] = memory[i];
+            }
+        """)
+
+    static func decodeStep(
+        projected: MLXArray, prior: MLXArray, convolutionWeight: MLXArray,
+        projectedA: MLXArray, projectedB: MLXArray, aLog: MLXArray,
+        dtBias: MLXArray, state: MLXArray
+    ) -> (output: MLXArray, convolution: MLXArray, state: MLXArray)? {
+        guard enabled, fusedStepEnabled, Device.defaultDevice().deviceType == .gpu,
+              projected.shape == [1, 1, 8192], prior.shape == [1, 3, 8192],
+              convolutionWeight.shape == [8192, 4, 1],
+              projectedA.shape == [1, 1, 32], projectedB.shape == projectedA.shape,
+              aLog.shape == [32], dtBias.shape == [32],
+              state.shape == [1, 32, 128, 128], state.dtype == .float32 else { return nil }
+        let inputs = [projected, prior, convolutionWeight, projectedA, projectedB, aLog, dtBias]
+        guard inputs.allSatisfy({ $0.dtype == .bfloat16 }) else { return nil }
+        let values = stepKernel(
+            inputs + [state], template: [("T", DType.bfloat16)],
+            grid: (32 * 128, 32, 1), threadGroup: (32 * 16, 1, 1),
+            outputShapes: [[1, 1, 32, 128], prior.shape, state.shape],
+            outputDTypes: [.bfloat16, .bfloat16, .float32], cacheConfiguration: true)
+        return (values[0], values[1], values[2])
+    }
+}

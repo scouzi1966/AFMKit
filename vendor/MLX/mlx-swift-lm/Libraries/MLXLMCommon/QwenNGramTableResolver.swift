@@ -79,7 +79,7 @@ public func resolveQwenNGramTableURL(
     return candidate
 }
 
-private func qwenNGramPathIsInsideCheckpointBoundary(
+package func qwenNGramPathIsInsideCheckpointBoundary(
     _ candidate: URL,
     modelRoot: URL
 ) -> Bool {
@@ -101,7 +101,9 @@ private func qwenNGramPathIsInsideCheckpointBoundary(
     let blobsRoot = repositoryRoot.appendingPathComponent("blobs")
         .standardizedFileURL
         .resolvingSymlinksInPath()
-    return qwenNGramPath(candidate, isUnder: blobsRoot)
+    return blobsRoot.deletingLastPathComponent().path == repositoryRoot.path
+        && blobsRoot.lastPathComponent == "blobs"
+        && qwenNGramPath(candidate, isUnder: blobsRoot)
 }
 
 private func qwenNGramPath(_ candidate: URL, isUnder root: URL) -> Bool {

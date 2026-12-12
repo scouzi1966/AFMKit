@@ -65,7 +65,7 @@ enum AFMMLXMTPRuntimePolicy {
         if canonicalModelType == "deepseek_v4" {
             return .deepseekEmbedded
         }
-        if canonicalModelType == "qwen4_exp" {
+        if canonicalModelType == "qwen4_exp" || canonicalModelType == "qwen4_moe" {
             return factory == .vlm ? .qwenNextVision : .qwenNextText
         }
         guard canonicalModelType == "qwen3_5" || canonicalModelType == "qwen3_5_moe"
@@ -78,7 +78,7 @@ enum AFMMLXMTPRuntimePolicy {
         embeddedAssetsPresent: Bool
     ) -> Bool {
         (canonicalModelType == "glm5_next" || canonicalModelType == "qwen4_exp"
-            || canonicalModelType == "deepseek_v4")
+            || canonicalModelType == "qwen4_moe" || canonicalModelType == "deepseek_v4")
             && embeddedAssetsPresent
     }
 

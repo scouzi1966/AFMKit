@@ -55,6 +55,8 @@ unsupported_modules=(
     AFMKitMLX
     AFMKitMLXAudio
     AFMKitMLXImage
+    AFMKitMusic
+    AFMKitMusicMLX
     AFMKitServices
     AFMKitSpeech
     AFMKitSpeechSynthesis

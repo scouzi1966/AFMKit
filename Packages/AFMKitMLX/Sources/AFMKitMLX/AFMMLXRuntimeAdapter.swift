@@ -33,7 +33,7 @@ public struct AFMMLXRuntimeAdapter: Sendable {
         // Qwen Next owns aspect-ratio and pixel-budget selection in its processor.
         // Pre-resizing to 1024 upscales small images before that selection and
         // changes both their vision positions and the prefill workload.
-        if modelType == "qwen4_exp" { return .init() }
+        if modelType == "qwen4_exp" || modelType == "qwen4_moe" { return .init() }
         return .init(resize: .init(width: imageProcessingSize, height: imageProcessingSize))
     }
 
@@ -491,6 +491,21 @@ public struct AFMMLXRuntimeAdapter: Sendable {
                 let head = try qwen.loadMTPHead(sidecarPath: sidecarPath)
                 // Likewise retain the previously qualified vision depth.
                 return .mtpVLM(MTPGenerator(model: qwen, head: head, depth: 3))
+            }
+            if sidecarPath == nil, context.model is Qwen4ExpModel || context.model is Qwen4ExpVL {
+                let directory = context.configuration.modelDirectory()
+                guard AFMMLXSpeculativeModelCompatibility.hasEmbeddedAssets(modelDirectory: directory)
+                else { return nil }
+                let policy = AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy()
+                if let qwen = context.model as? Qwen4ExpVL {
+                    return .qwenNextMTP(try qwen.makeEmbeddedMTPGenerator(
+                        modelDirectory: directory, depth: qwenDepth, verificationPolicy: policy))
+                }
+                if let qwen = context.model as? Qwen4ExpModel {
+                    let head = try qwen.loadEmbeddedMTPHead(modelDirectory: directory)
+                    return .qwenNextMTP(Qwen4ExpMTPGenerator(
+                        model: qwen, head: head, depth: qwenDepth, verificationPolicy: policy))
+                }
             }
             if let qwen = context.model as? Qwen4ExpModel {
                 guard let sidecarPath else { return nil }

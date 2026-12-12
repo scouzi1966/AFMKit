@@ -951,7 +951,7 @@ public final class MLXModelService:
                 schedulerModelID: schedulerModelID,
                 currentModelID: currentModelID,
                 modelSwitchInProgress: modelSwitchInProgress)
-                ? scheduler
+                ? self.scheduler
                 : nil
             return (matchingScheduler, accepts)
         }
@@ -2286,11 +2286,19 @@ public final class MLXModelService:
         // Explicit MTP resolves synchronously and fails closed. Disabled-MTP
         // startup only checks local resources; a missing sidecar is prefetched
         // asynchronously after the base model is ready.
-        let embeddedCompatibility = AFMMLXSpeculativeModelCompatibility.evaluate(
-            modelDirectory: directory)
-        let usesEmbeddedMTP = AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
+        // A local DFlash2 directory explicitly overrides an embedded head.
+        // Never infer this from a target name or download a drafter implicitly.
+        let draftDirectory: URL? = {
+            guard mtpEnabled, modelArchitecture.canonicalModelType == "qwen4_moe",
+                  let id = mtpModelID,
+                  let url = resolver.localFilesystemURLIfExists(NSString(string: id).expandingTildeInPath),
+                  Qwen4ExpMTPGenerator.isDFlashDirectory(url) else { return nil }
+            return url
+        }()
+        let usesEmbeddedMTP = draftDirectory == nil && AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
             canonicalModelType: modelArchitecture.canonicalModelType,
-            embeddedAssetsPresent: embeddedCompatibility.mtpCompatible)
+            embeddedAssetsPresent: AFMMLXSpeculativeModelCompatibility.hasEmbeddedAssets(
+                modelDirectory: directory))
         if mtpEnabled && usesEmbeddedMTP,
            modelArchitecture.canonicalModelType == "glm5_next",
            mtpDepth != 1
@@ -2300,7 +2308,9 @@ public final class MLXModelService:
             )
         }
         let resolvedMTPSidecar: String?
-        if usesEmbeddedMTP {
+        if let draftDirectory {
+            resolvedMTPSidecar = draftDirectory.appendingPathComponent("model.safetensors").path
+        } else if usesEmbeddedMTP {
             resolvedMTPSidecar = nil
         } else {
             do {
@@ -2324,6 +2334,14 @@ public final class MLXModelService:
             throw MLXServiceError.loadFailed(
                 "MTP was requested, but no compatible sidecar could be resolved for \(modelID)"
             )
+        }
+
+        if mtpEnabled, draftDirectory == nil, modelArchitecture.canonicalModelType == "qwen4_moe",
+           let path = resolvedMTPSidecar,
+           !AFMMLXSpeculativeModelCompatibility.validQwen4Sidecar(
+               URL(fileURLWithPath: path), base: directory) {
+            throw MLXServiceError.loadFailed(
+                "Qwen4 requires a matching native BF16 mtp.* head. Check --mtp-model.")
         }
 
         var config = Self.modelConfiguration(
@@ -2437,7 +2455,27 @@ public final class MLXModelService:
             // checkpoint. Earlier Qwen generations continue using sidecars.
             var loadedMTPBinding: MTPGeneratorBinding?
             if mtpEnabled {
-                if usesEmbeddedMTP {
+                if let draftDirectory {
+                    let backoff = enablePrefixCaching && kvBits == nil
+                        ? BatchScheduler.qwenARReplayBackoffTokenCount(
+                            ProcessInfo.processInfo.environment["AFM_QWEN_PREFIX_REPLAY_BACKOFF"]) : 0
+                    let policy = AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy()
+                    loadedMTPBinding = try await loaded.perform {
+                        (context: ModelContext) async throws -> MTPGeneratorBinding in
+                        let generator: Qwen4ExpMTPGenerator
+                        if let qwen = context.model as? Qwen4ExpModel {
+                            generator = try Qwen4ExpMTPGenerator(model: qwen,
+                                dflashDirectory: draftDirectory, depth: mtpDepth, promptBackoff: backoff, verificationPolicy: policy)
+                        } else if let vlm = context.model as? Qwen4ExpVL {
+                            generator = try vlm.makeDFlashGenerator(directory: draftDirectory,
+                                depth: mtpDepth, promptBackoff: backoff, verificationPolicy: policy)
+                        } else {
+                            throw MLXServiceError.loadFailed("DFlash2 requires the Qwen4 MoE target")
+                        }
+                        print("[MTP] Qwen4 DFlash2 loaded for text, depth \(generator.depth), verifier \(policy)")
+                        return MTPGeneratorBinding(modelID: modelID, generator: .qwenNext(generator))
+                    }
+                } else if usesEmbeddedMTP {
                     guard let runtimeModelKind = AFMMLXMTPRuntimePolicy.compatibleModelKind(
                         mtpEnabled: mtpEnabled,
                         factory: actualFactory,
@@ -2630,9 +2668,17 @@ public final class MLXModelService:
                                     generator: .qwenNext(generator)
                                 )
                             case .qwenNextVision:
-                                throw MLXServiceError.loadFailed(
-                                    "Qwen Next vision MTP is embedded and must not resolve a sidecar"
-                                )
+                                guard let qwen = context.model as? Qwen4ExpVL else {
+                                    throw MLXServiceError.loadFailed("Expected a Qwen Next vision container")
+                                }
+                                let generator = try qwen.makeSidecarMTPGenerator(
+                                    path: sidecar, depth: mtpDepth, groupSize: quantization.groupSize,
+                                    bits: AFMMLXMTPRuntimePolicy.qwenNextMTPHeadBits(
+                                        configuredBits: quantization.bits),
+                                    mode: quantization.mode,
+                                    verificationPolicy: AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy())
+                                print("[MTP] Qwen vision sidecar enabled for text only, depth \(mtpDepth)")
+                                return MTPGeneratorBinding(modelID: modelID, generator: .qwenNext(generator))
                             case .glmEmbedded:
                                 throw MLXServiceError.loadFailed(
                                     "GLM embedded MTP must not resolve a sidecar"
@@ -2832,6 +2878,18 @@ public final class MLXModelService:
                             print("[\(ts())] [ResponseTemplate] Detected Muse response channels — routing to=self to reasoning_content and to=user to content")
                         }
                     }
+                    if modelType == "qwen4_moe",
+                       let template = try? String(
+                        contentsOf: modelDir.appendingPathComponent("chat_template.jinja"),
+                        encoding: .utf8),
+                       template.contains("for call in message.get('tool_calls')") {
+                        // swift-jinja reserves call. Rename only the loop variable
+                        // and its references, preserving the model's prompt text.
+                        self.builtinChatTemplate = template
+                            .replacingOccurrences(of: "for call in message.get", with: "for entry in message.get")
+                            .replacingOccurrences(of: "if call is mapping and call.get", with: "if entry is mapping and entry.get")
+                            .replacingOccurrences(of: "[call.id | string]", with: "[entry.id | string]")
+                    }
                     if modelType == "glm5_next" || modelType == "glm5_next_text" {
                         self.builtinChatTemplate = Self.swiftJinjaCompatibleGLM5NextTemplate(
                             directory: modelDir)
@@ -2958,7 +3016,7 @@ public final class MLXModelService:
             let qwenReplayMiB = min(4096, max(0,
                 Int(qwenReplayEnvironment["AFM_QWEN_MTP_REPLAY_MIB"] ?? "0") ?? 0))
             if self.enablePrefixCaching && mtpEnabled
-                && modelArchitecture.canonicalModelType == "qwen4_exp"
+                && ["qwen4_exp", "qwen4_moe"].contains(modelArchitecture.canonicalModelType)
                 && qwenReplayMiB > 0
             {
                 // The serial Codex/tool prompt commonly exceeds the scheduler's
@@ -4104,6 +4162,7 @@ public final class MLXModelService:
                         restoredPrefix: cachedTokenCount, prefillStepSize: params.prefillStepSize,
                         promptSnapshotBackoffTokens: replayBackoff,
                         captureFinalCheckpoint: false,
+                        serialTextReplay: true,
                         checkpoint: { boundary, states, metadata in
                             self.radixCache?.insert(tokens: Array(inputTokens.prefix(boundary)),
                                 layerStates: states, layerMetaStates: metadata,
@@ -5258,6 +5317,7 @@ public final class MLXModelService:
                                     prefillStepSize: params.prefillStepSize,
                                     promptSnapshotBackoffTokens: replayBackoff,
                                     captureFinalCheckpoint: false,
+                                    serialTextReplay: true,
                                     checkpoint: { boundary, states, metadata in
                                         self.radixCache?.insert(tokens: Array(inputTokens.prefix(boundary)),
                                             layerStates: states, layerMetaStates: metadata,
@@ -5739,7 +5799,7 @@ public final class MLXModelService:
         // All share Qwen3VLProcessor; do not duplicate its restored metadata
         // in generic fallback text. Both XML and JSON dialects are covered.
         switch canonicalModelType {
-        case "qwen4_exp", "qwen3_5", "qwen3_5_moe", "qwen3_vl":
+        case "qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe", "qwen3_vl":
             return usesModelOwnedToolTemplate(parser: parser)
         default:
             return false
@@ -5915,6 +5975,19 @@ public final class MLXModelService:
         )
         nextIndex += 1
         return chunk
+    }
+
+    // Some XML calls omit the outer brackets around a sequence of objects.
+    // Decode the entire sequence, preserving commas and nested arrays in values.
+    static func objectArrayArgument(_ value: Any, schema: [String: Any]) -> [[String: Any]]? {
+        guard schema["type"] as? String == "array",
+              let items = schema["items"] as? [String: Any],
+              items["type"] as? String == "object" else { return nil }
+        if let object = value as? [String: Any] { return [object] }
+        guard let text = value as? String else { return nil }
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard body.first == "{", body.last == "}" else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data("[\(body)]".utf8)) as? [[String: Any]]
     }
 
     /// Convert a vendor ToolCall to an OpenAI-compatible ResponseToolCall.
@@ -6244,9 +6317,14 @@ public final class MLXModelService:
 
         // Type coercion: "5" → 5, "true" → true, etc.
         for (key, value) in argsDict {
-            guard let stringValue = value as? String,
-                  let propSchema = props[key] as? [String: Any],
+            guard let propSchema = props[key] as? [String: Any],
                   let schemaType = propSchema["type"] as? String else { continue }
+            if let objects = objectArrayArgument(value, schema: propSchema) {
+                argsDict[key] = objects
+                changed = true
+                continue
+            }
+            guard let stringValue = value as? String else { continue }
             if let coerced = coerceStringValue(
                 stringValue,
                 schemaType: schemaType,
@@ -8243,6 +8321,8 @@ public final class MLXModelService:
         forceDisableThinking: Bool
     ) -> (kwargs: [String: any Sendable], note: String?) {
         guard canonicalModelType == "apertus"
+            || canonicalModelType == "qwen4_moe"
+            || canonicalModelType == "qwen4_exp"
             || canonicalModelType == "muse_glimmer"
             || canonicalModelType == "glm5_next"
             || canonicalModelType == "glm5_next_text"
@@ -8256,6 +8336,22 @@ public final class MLXModelService:
         let effort = (normalized["reasoning_effort"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+
+        if canonicalModelType == "qwen4_moe" || canonicalModelType == "qwen4_exp" {
+            // Qwen4 validates effort and the thinking flag together before rendering.
+            if explicitNoThinking || effort == "none" || effort == "off" {
+                normalized["enable_thinking"] = false
+                normalized["reasoning_effort"] = "off"
+            } else if let effort {
+                switch effort {
+                case "minimal", "low": normalized["reasoning_effort"] = "low"
+                case "medium", "high": normalized["reasoning_effort"] = "high"
+                case "max", "xhigh": normalized["reasoning_effort"] = "xhigh"
+                default: normalized.removeValue(forKey: "reasoning_effort")
+                }
+            }
+            return (normalized, nil)
+        }
 
         if canonicalModelType == "apertus" {
             // Apertus has a binary deliberation switch, not graded effort.
@@ -8450,7 +8546,7 @@ public final class MLXModelService:
         let promptModelType = withStateLock {
             currentModelArchitecture?.canonicalModelType
         }
-        if !hasSystemMessage, promptModelType != "qwen4_exp" {
+        if !hasSystemMessage, promptModelType != "qwen4_exp", promptModelType != "qwen4_moe" {
             chatMessages.insert(.system("You are a helpful assistant!"), at: 0)
         }
 

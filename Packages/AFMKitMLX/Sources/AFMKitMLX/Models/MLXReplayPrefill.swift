@@ -1,3 +1,4 @@
+import Foundation
 import MLX
 import MLXLMCommon
 import MLXLLM
@@ -14,6 +15,15 @@ enum MLXReplayPrefill {
     static func supportsSerialTextBackoff(modelType: Any.Type, eligibleInput: Bool) -> Bool {
         eligibleInput && (modelType == Qwen4ExpModel.self || modelType == Qwen4ExpVL.self)
     }
+
+    /// Only the serial text server opts in. Leave other chunk sizes, model
+    /// wrappers and consumers on their existing completion boundaries.
+    static func permitsSerialOverlap(
+        modelType: Any.Type, step: Int, setting: String?
+    ) -> Bool {
+        modelType == Qwen4ExpModel.self && step == 1024 && setting != "0"
+    }
+
     struct Snapshot {
         let boundary: Int
         let states: [[MLXArray]]
@@ -104,6 +114,7 @@ enum MLXReplayPrefill {
         captureCoarseAnchorInline: Bool = false,
         captureFinalSnapshot: Bool = false,
         captureFinalCheckpoint: Bool = true,
+        serialTextReplay: Bool = false,
         checkpoint: ((Int, [[MLXArray]], [[String]]) -> Void)? = nil,
         checkCancellation: (() throws -> Void)? = nil,
         didCompleteChunk: ((Range<Int>) -> Void)? = nil,
@@ -124,6 +135,17 @@ enum MLXReplayPrefill {
             && checkpoints.count == 2 && adapter != nil ? checkpoints.first : nil
         let scheduledCheckpoints = inlineAnchor.map { anchor in checkpoints.filter { $0 != anchor } }
             ?? checkpoints
+        // Only serial text replay has exclusive ownership through the next
+        // forward pass. Batch callbacks must observe a completed chunk.
+        let overlap = serialTextReplay && didCompleteChunk == nil && checkCancellation == nil
+            && !captureCoarseAnchorInline && !captureFinalCheckpoint && !captureFinalSnapshot
+            && promptSnapshotBackoffTokens > 0 && radix == nil && checkpoint != nil
+            && permitsSerialOverlap(
+                modelType: type(of: model), step: prefillStepSize,
+                setting: ProcessInfo.processInfo.environment["AFM_QWEN4_REPLAY_OVERLAP"])
+        var pending: [MLXArray] = []
+        // Cancellation can leave the previous GPU submission in flight.
+        defer { if !pending.isEmpty { eval(pending) } }
         for boundary in scheduledCheckpoints
             + [finalBoundary] {
             try Task.checkCancellation()
@@ -161,6 +183,12 @@ enum MLXReplayPrefill {
                                   cache: cache, state: state,
                                   hostTokenIDs: model.consumesHostTokenIDs ? chunk : nil).state
                 }
+                // Allow at most one preceding chunk. Drain it before saving
+                // any checkpoint, including when this is the final chunk.
+                if !pending.isEmpty {
+                    eval(pending)
+                    pending.removeAll(keepingCapacity: true)
+                }
                 consumed = end
                 if let anchor = inlineAnchor, state == nil,
                    captured != nil || consumed == anchor {
@@ -180,7 +208,12 @@ enum MLXReplayPrefill {
                     var arrays = cache.flatMap { $0.innerState() }
                     if let value = state?.crossAttentionStates { arrays.append(value) }
                     if let value = state?.positionDeltas { arrays.append(value) }
-                    eval(arrays)
+                    if overlap && state == nil {
+                        asyncEval(arrays)
+                        pending = arrays
+                    } else {
+                        eval(arrays)
+                    }
                 }
                 didCompleteChunk?(range)
             }

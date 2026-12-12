@@ -27,12 +27,19 @@ public enum AFMMLXMetalSchedulingPolicy {
     ) -> AFMMLXMetalSchedulingLimits? {
         guard environment[operationsEnvironmentKey] == nil,
               environment[megabytesEnvironmentKey] == nil,
-              canonicalModelType == "deepseek_v4",
               processorBrand.localizedCaseInsensitiveContains("Ultra")
         else {
             return nil
         }
 
+        // The community Qwen4 expert banks trigger the default byte threshold
+        // even for an eight-expert gather. Keep independent user overrides.
+        if canonicalModelType == "qwen4_moe",
+           processorBrand.localizedCaseInsensitiveContains("M3 Ultra") {
+            return AFMMLXMetalSchedulingLimits(
+                maxOperationsPerBuffer: 128, maxMegabytesPerBuffer: 512)
+        }
+        guard canonicalModelType == "deepseek_v4" else { return nil }
         return AFMMLXMetalSchedulingLimits(
             maxOperationsPerBuffer: 200,
             maxMegabytesPerBuffer: 100_000)

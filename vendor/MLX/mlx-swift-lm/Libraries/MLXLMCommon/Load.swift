@@ -114,6 +114,12 @@ public func downloadModel(
     }
 }
 
+/// Some checkpoints share a config but package their embeddings differently.
+/// Inspect the original names before sanitizing or quantizing the module tree.
+package protocol CheckpointLayoutPreparing {
+    func prepareCheckpointLayout(weights: [String: MLXArray]) throws
+}
+
 /// Load model weights.
 ///
 /// This is typically called via ``ModelFactory/load(hub:configuration:progressHandler:)``.
@@ -172,6 +178,7 @@ public func loadWeights(
     // can materialize a full-precision model instead of failing the load.
     let checkpointWeightCount = weights.count
     deepseekV4LoadTrace("sanitize begin")
+    try (model as? CheckpointLayoutPreparing)?.prepareCheckpointLayout(weights: weights)
     weights = model.sanitize(weights: weights)
     deepseekV4LoadTrace("sanitize complete")
     try validateSanitizedModelWeights(

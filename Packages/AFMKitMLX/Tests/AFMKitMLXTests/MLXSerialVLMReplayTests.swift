@@ -4,6 +4,18 @@ import XCTest
 @testable import AFMKitMLX
 
 final class MLXSerialVLMReplayTests: XCTestCase {
+    func testSerialOverlapIsRestrictedToQualifiedTextChunks() {
+        func permits(_ model: Any.Type, _ step: Int, _ setting: String? = nil) -> Bool {
+            MLXReplayPrefill.permitsSerialOverlap(modelType: model, step: step, setting: setting)
+        }
+        XCTAssertTrue(permits(Qwen4ExpModel.self, 1024))
+        XCTAssertFalse(permits(Qwen4ExpModel.self, 1024, "0"))
+        XCTAssertFalse(permits(Qwen4ExpModel.self, 512))
+        XCTAssertFalse(permits(Qwen4ExpModel.self, 2048))
+        XCTAssertFalse(permits(Qwen4ExpVL.self, 1024))
+        XCTAssertFalse(permits(Gemma4VLM.self, 1024))
+    }
+
     func testTextWrapperSharesSerialBackoffPolicyWithoutEnablingIneligibleInputs() {
         for model in [Qwen4ExpModel.self, Qwen4ExpVL.self] as [Any.Type] {
             XCTAssertTrue(MLXReplayPrefill.supportsSerialTextBackoff(
