@@ -492,6 +492,21 @@ public struct AFMMLXRuntimeAdapter: Sendable {
                 // Likewise retain the previously qualified vision depth.
                 return .mtpVLM(MTPGenerator(model: qwen, head: head, depth: 3))
             }
+            if sidecarPath == nil, context.model is Qwen4ExpModel || context.model is Qwen4ExpVL {
+                let directory = context.configuration.modelDirectory()
+                guard AFMMLXSpeculativeModelCompatibility.hasEmbeddedAssets(modelDirectory: directory)
+                else { return nil }
+                let policy = AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy()
+                if let qwen = context.model as? Qwen4ExpVL {
+                    return .qwenNextMTP(try qwen.makeEmbeddedMTPGenerator(
+                        modelDirectory: directory, depth: qwenDepth, verificationPolicy: policy))
+                }
+                if let qwen = context.model as? Qwen4ExpModel {
+                    let head = try qwen.loadEmbeddedMTPHead(modelDirectory: directory)
+                    return .qwenNextMTP(Qwen4ExpMTPGenerator(
+                        model: qwen, head: head, depth: qwenDepth, verificationPolicy: policy))
+                }
+            }
             if let qwen = context.model as? Qwen4ExpModel {
                 guard let sidecarPath else { return nil }
                 let head = try qwen.loadMTPHead(

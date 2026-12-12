@@ -36,7 +36,7 @@ public struct Qwen4ExpVLConfiguration: Decodable, Sendable {
     }
 }
 
-public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
+public final class Qwen4ExpVL: Module, VLMModel, CheckpointLayoutPreparing, KVCacheDimensionProvider,
     RetainedRequestOwnedDecodeBatchModel, InteriorPrefillCaptureModel
 {
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel
@@ -273,6 +273,10 @@ public final class Qwen4ExpVL: Module, VLMModel, KVCacheDimensionProvider,
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         callAsFunction(
             LMInput.Text(tokens: inputs), cache: cache, state: nil).logits
+    }
+
+    package func prepareCheckpointLayout(weights: [String: MLXArray]) throws {
+        try languageModel.prepareCheckpointLayout(weights: weights)
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

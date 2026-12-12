@@ -78,7 +78,7 @@ enum AFMMLXMTPRuntimePolicy {
         embeddedAssetsPresent: Bool
     ) -> Bool {
         (canonicalModelType == "glm5_next" || canonicalModelType == "qwen4_exp"
-            || canonicalModelType == "deepseek_v4")
+            || canonicalModelType == "qwen4_moe" || canonicalModelType == "deepseek_v4")
             && embeddedAssetsPresent
     }
 

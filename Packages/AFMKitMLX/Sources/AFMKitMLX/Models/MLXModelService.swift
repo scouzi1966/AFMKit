@@ -951,7 +951,7 @@ public final class MLXModelService:
                 schedulerModelID: schedulerModelID,
                 currentModelID: currentModelID,
                 modelSwitchInProgress: modelSwitchInProgress)
-                ? scheduler
+                ? self.scheduler
                 : nil
             return (matchingScheduler, accepts)
         }
@@ -2286,11 +2286,10 @@ public final class MLXModelService:
         // Explicit MTP resolves synchronously and fails closed. Disabled-MTP
         // startup only checks local resources; a missing sidecar is prefetched
         // asynchronously after the base model is ready.
-        let embeddedCompatibility = AFMMLXSpeculativeModelCompatibility.evaluate(
-            modelDirectory: directory)
         let usesEmbeddedMTP = AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
             canonicalModelType: modelArchitecture.canonicalModelType,
-            embeddedAssetsPresent: embeddedCompatibility.mtpCompatible)
+            embeddedAssetsPresent: AFMMLXSpeculativeModelCompatibility.hasEmbeddedAssets(
+                modelDirectory: directory))
         if mtpEnabled && usesEmbeddedMTP,
            modelArchitecture.canonicalModelType == "glm5_next",
            mtpDepth != 1

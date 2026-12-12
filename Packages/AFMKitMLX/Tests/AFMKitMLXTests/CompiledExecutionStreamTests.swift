@@ -50,7 +50,8 @@ final class CompiledExecutionStreamTests: XCTestCase {
         }
         let expected = (0..<Self.workerCount).flatMap { worker in
             (0..<Self.callsPerWorker).map { call in
-                Array(repeating: Float((worker * 10 + call) * 2 + 1), count: 4)
+                let input: Int = worker * 10 + call
+                return Array(repeating: Float(input * 2 + 1), count: 4)
             }
         }
         XCTAssertEqual(observations.values, expected)
