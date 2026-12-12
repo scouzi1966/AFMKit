@@ -1,6 +1,7 @@
 // Swift adaptation of the ACE Music V1 Flash MLX audio decoder and inverse STFT.
 // Upstream ACE-Music/ACE-Music-V1-Flash, Apache-2.0. This implementation uses
 // MLX's native transposed convolution and returns stereo frames directly.
+import Darwin
 import Foundation
 import MLX
 
@@ -246,10 +247,26 @@ final class ACEWaveDecoder {
         return audio
     }
 
+    /// A point-in-time estimate after loading the other stages. Fail closed if unavailable.
+    private static func availableMemory() -> UInt64 {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size
+            / MemoryLayout<integer_t>.size)
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        let status = withUnsafeMutablePointer(to: &stats) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return 0 }
+        return (UInt64(stats.free_count) + UInt64(stats.inactive_count)) * UInt64(getpagesize())
+    }
+
     /// Coalesce pairs of full windows on Macs with enough unified memory.
     /// The kept samples still have the same 16-frame margin on either side.
-    static func chunkSize(total: Int, chunk: Int, overlap: Int, memory: UInt64) -> Int {
-        guard memory >= 48 * 1024 * 1024 * 1024, chunk == 128, overlap == 32,
+    static func chunkSize(total: Int, chunk: Int, overlap: Int, memory: UInt64, available: UInt64) -> Int {
+        guard memory >= 48 << 30, available >= 8 << 30, chunk == 128, overlap == 32,
               total >= 2 * chunk - overlap, (total - overlap).isMultiple(of: 2 * (chunk - overlap))
         else { return chunk }
         return 2 * chunk - overlap
@@ -260,7 +277,7 @@ final class ACEWaveDecoder {
         let total = latent.dim(0)
         guard total > 0 else { return [] }
         let chunk = Self.chunkSize(total: total, chunk: config.chunk_frames, overlap: config.chunk_overlap,
-                                   memory: ProcessInfo.processInfo.physicalMemory)
+                                   memory: ProcessInfo.processInfo.physicalMemory, available: Self.availableMemory())
         let hop = chunk - config.chunk_overlap
         let last = max(0, total - chunk)
         let elements = 2 * config.samples_per_latent

@@ -26,6 +26,15 @@ final class ACELanguageModel {
     private var cache: [any KVCache] = []
     private var reducedHead: (rows: [Int], projection: Linear)?
 
+    static func validatePrecision(bits: Int?, folder: String) throws {
+        // The original unquantized checkpoint uses "lm". Engine selects only MLX folders.
+        guard folder != "lm" else { return }
+        guard let bits, [4, 8].contains(bits),
+              try NativeACEMusic.languageFolder(bits: String(bits)) == folder else {
+            throw ACELanguageError("ACE Music quantization does not match the selected model \(folder).")
+        }
+    }
+
     init(directory: URL) throws {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let config = try JSONDecoder().decode(Qwen3_5MoEConfiguration.self, from: data)
@@ -47,6 +56,8 @@ final class ACELanguageModel {
             throw ACELanguageError("Expected \(key) = \(value) for ACE Music V1 Flash.")
         }
 
+        let quantization = raw?["quantization"] as? [String: Any]
+        try Self.validatePrecision(bits: quantization?["bits"] as? Int, folder: directory.lastPathComponent)
         let backbone = Qwen3_5MoEModel(config)
         var weights = [String: MLXArray]()
         let files = try FileManager.default.contentsOfDirectory(
@@ -59,7 +70,7 @@ final class ACELanguageModel {
         }
         guard !weights.isEmpty else { throw ACELanguageError("Missing model weights.") }
         weights = backbone.sanitize(weights: weights)
-        if let quant = raw?["quantization"] as? [String: Any] {
+        if let quant = quantization {
             guard let bits = quant["bits"] as? Int, [4, 8].contains(bits),
                   quant["group_size"] as? Int == 64,
                   (quant["mode"] as? String ?? "affine") == "affine"

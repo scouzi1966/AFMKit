@@ -109,9 +109,23 @@ final class ACETokenGenerator {
         try Task.checkCancellation()
         let request = try ACETokenPrompt(prompt: prompt, lyrics: lyrics, score: score, duration: duration)
         defer { model.reset() }
-        let limit = Self.codeLimit(duration: duration, scored: score != nil)
-        let (text, fields) = try request.scoredPlan ?? plan(request, seed: seed)
-        let input = try encode(request.musicPrefix(plan: text))
+        return try Self.generate(request: request, plan: { try plan(request, seed: seed) }) { prefix in
+            try sample(prefix: prefix, duration: duration, scored: request.score != nil, seed: seed)
+        }
+    }
+
+    static func generate(request: ACETokenPrompt, plan: () throws -> (String, [String: String]),
+                         sample: (String) throws -> [Int]) throws -> ACEMusicPlan {
+        let (text, fields) = try request.scoredPlan ?? plan()
+        let codes = try sample(request.musicPrefix(plan: text))
+        return ACEMusicPlan(codes: codes, caption: fields["caption"] ?? request.caption,
+                            lyrics: request.lyrics, bpm: fields["bpm"].flatMap(Int.init),
+                            key: fields["keyscale"], meter: fields["timesignature"].flatMap(Int.init))
+    }
+
+    private func sample(prefix: String, duration: Double, scored: Bool, seed: UInt32) throws -> [Int] {
+        let limit = Self.codeLimit(duration: duration, scored: scored)
+        let input = try encode(prefix)
         guard input.count + limit <= Self.context else { throw ACETokenError.context }
         model.reset()
         var sampler = ACETokenSampler(seed: UInt64(seed) + 1)
@@ -124,7 +138,7 @@ final class ACETokenGenerator {
             guard scores.count == rows.count else { throw ACETokenError.logits }
             // A supplied score belongs to a continuous set. Hold its time grid even
             // if the language model prefers a cadence before the shared last bars.
-            let count = request.score == nil ? rows.count : Self.vocab
+            let count = scored ? Self.vocab : rows.count
             let index = try sampler.sample(scores, count: count, history: codes, music: true)
             if index >= Self.vocab { break }
             codes.append(index)
@@ -132,9 +146,7 @@ final class ACETokenGenerator {
         }
         if !codes.count.isMultiple(of: 2) { codes.removeLast() }
         guard !codes.isEmpty else { throw ACETokenError.noMusic }
-        return ACEMusicPlan(codes: codes, caption: fields["caption"] ?? request.caption,
-                            lyrics: request.lyrics, bpm: fields["bpm"].flatMap(Int.init),
-                            key: fields["keyscale"], meter: fields["timesignature"].flatMap(Int.init))
+        return codes
     }
 
     private func encode(_ text: String) throws -> [Int] {

@@ -13,10 +13,19 @@ struct ACETokenPrompt {
 
     init(prompt: String, lyrics: String, score: String?, duration: Double) throws {
         let caption = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let words = lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
         let abc = score?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (abc?.utf8.count ?? 0) <= 32_768 else { throw ACETokenError.input }
+        var words = lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
+        // parseScore trims everything after the last complete bar, including trailing lyric fields.
+        if words.isEmpty, let abc {
+            words = abc.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+                let field = line.trimmingCharacters(in: .whitespaces)
+                guard field.hasPrefix("w:") || field.hasPrefix("W:") else { return nil }
+                return field.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !caption.isEmpty, caption.unicodeScalars.count + words.unicodeScalars.count <= 4096,
-              (0.08...600).contains(duration), (abc?.utf8.count ?? 0) <= 32_768 else {
+              (0.08...600).contains(duration) else {
             throw ACETokenError.input
         }
         for value in [caption, words, abc ?? ""] {
