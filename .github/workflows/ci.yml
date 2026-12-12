@@ -47,7 +47,7 @@ jobs:
         run: Scripts/check-release-dependency-policy.sh
       - name: Check token-independent API baselines
         run: |
-          for module in AFMEvalKit AFMKitApple AFMKitCore AFMKitEmbeddings AFMKitInference AFMKitServices AFMKitSpeech AFMKitSpeechSynthesis AFMKitVision AFMOpenAICompat; do
+          for module in AFMEvalKit AFMKitApple AFMKitCore AFMKitEmbeddings AFMKitInference AFMKitMusic AFMKitServices AFMKitSpeech AFMKitSpeechSynthesis AFMKitVision AFMOpenAICompat; do
             Scripts/check-afmkit-core-api.sh "$module"
           done
       - name: Run untrusted candidate XCTest suite

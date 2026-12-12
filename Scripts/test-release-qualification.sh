@@ -76,6 +76,8 @@ cat > "$SANDBOX/package.json" <<'JSON'
     {"name": "AFMKitMLX", "targets": ["AFMKitMLX"], "type": {"library": ["automatic"]}},
     {"name": "AFMKitMLXAudio", "targets": ["AFMKitMLXAudio"], "type": {"library": ["automatic"]}},
     {"name": "AFMKitMLXImage", "targets": ["AFMKitMLXImage"], "type": {"library": ["automatic"]}},
+    {"name": "AFMKitMusic", "targets": ["AFMKitMusic"], "type": {"library": ["automatic"]}},
+    {"name": "AFMKitMusicMLX", "targets": ["AFMKitMusicMLX"], "type": {"library": ["automatic"]}},
     {"name": "AFMKitFoundationModelsMLX", "targets": ["AFMKitFoundationModelsMLX"], "type": {"library": ["automatic"]}},
     {"name": "AFMKitDwarfStar", "targets": ["AFMKitDwarfStar"], "type": {"library": ["automatic"]}},
     {"name": "AFMKitFoundationModelsDwarfStar", "targets": ["AFMKitFoundationModelsDwarfStar"], "type": {"library": ["automatic"]}},
@@ -93,7 +95,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 manifest = (root / "Package.swift").read_text(encoding="utf-8")
 products = (root / "validator-products.txt").read_text(encoding="utf-8").splitlines()
-assert len(products) == 16
+assert len(products) == 18
 assert products == sorted(products)
 assert "IgnoredTool" not in manifest
 assert 'exact: "1.2.3-rc.1"' in manifest
@@ -107,12 +109,12 @@ PY
 # recompiling consumers. The real downstream gate separately builds each one.
 TERMINAL_CHECK="$SANDBOX/downstream-count-check.sh"
 sed -n '/^EXPECTED_TOTAL=/,$p' "$ROOT/Scripts/check-downstream-example.sh" > "$TERMINAL_CHECK"
-CONSUMER="$GENERATOR_FIXTURE" TOTAL=16 bash "$TERMINAL_CHECK"
-if CONSUMER="$GENERATOR_FIXTURE" TOTAL=15 bash "$TERMINAL_CHECK" > "$SANDBOX/count.log" 2>&1; then
+CONSUMER="$GENERATOR_FIXTURE" TOTAL=18 bash "$TERMINAL_CHECK"
+if CONSUMER="$GENERATOR_FIXTURE" TOTAL=17 bash "$TERMINAL_CHECK" > "$SANDBOX/count.log" 2>&1; then
     echo "Release qualification regression failed: incomplete product count accepted." >&2
     exit 1
 fi
-grep -q 'expected 16' "$SANDBOX/count.log"
+grep -q 'expected 18' "$SANDBOX/count.log"
 PASSED=$((PASSED + 1))
 
 printf '%s\n' '{"dependencies":[{"fileSystem":[{"identity":"local","path":"/tmp/local"}]}]}' \

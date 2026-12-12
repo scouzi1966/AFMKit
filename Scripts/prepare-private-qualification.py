@@ -15,6 +15,8 @@ ALLOWED_PREFIXES = (
     "Sources/AFMKitSpeech/",
     "Sources/AFMKitSpeechSynthesis/",
     "Sources/AFMKitVision/",
+    "Sources/AFMKitMusic/",
+    "Sources/AFMKitMusicMLX/",
     "Sources/AFMKitServices/",
     "Sources/AFMEvalKit/",
     "Tests/AFMKitCoreTests/",
@@ -25,6 +27,8 @@ ALLOWED_PREFIXES = (
     "Tests/AFMKitSpeechTests/",
     "Tests/AFMKitSpeechSynthesisTests/",
     "Tests/AFMKitVisionTests/",
+    "Tests/AFMKitMusicTests/",
+    "Tests/AFMKitMusicMLXTests/",
     "Tests/AFMKitServicesTests/",
     "Tests/AFMEvalKitTests/",
     "Packages/AFMKitDwarfStar/Sources/",
@@ -150,6 +154,8 @@ def main() -> int:
         "docs/api-baselines/AFMKitSpeech.symbols.json",
         "docs/api-baselines/AFMKitSpeechSynthesis.symbols.json",
         "docs/api-baselines/AFMKitVision.symbols.json",
+        "docs/api-baselines/AFMKitMusic.symbols.json",
+        "docs/api-baselines/AFMKitMusicMLX.symbols.json",
         "docs/api-baselines/AFMKitServices.symbols.json",
         "docs/api-baselines/AFMEvalKit.symbols.json",
         "docs/api-baselines/AFMKitDwarfStar.symbols.json",
@@ -158,6 +164,10 @@ def main() -> int:
         "docs/api-baselines/AFMKitMLXAudio.symbols.json",
         "docs/api-baselines/AFMKitMLXImage.symbols.json",
     }
+    for module in ("AFMKitMusic", "AFMKitMusicMLX"):
+        for prefix in (f"Sources/{module}/", f"Tests/{module}Tests/"):
+            if not any(name.startswith(prefix) and name.endswith(".swift") for name in seen):
+                raise SystemExit(f"Qualification artifact is missing Swift files in {prefix}")
     missing = required - seen
     if missing:
         raise SystemExit(f"Qualification artifact is incomplete: {sorted(missing)}")

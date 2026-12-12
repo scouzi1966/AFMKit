@@ -285,6 +285,8 @@ let package = Package(
         .library(name: "AFMKitMLX", targets: ["AFMKitMLX"]),
         .library(name: "AFMKitMLXAudio", targets: ["AFMKitMLXAudio"]),
         .library(name: "AFMKitMLXImage", targets: ["AFMKitMLXImage"]),
+        .library(name: "AFMKitMusic", targets: ["AFMKitMusic"]),
+        .library(name: "AFMKitMusicMLX", targets: ["AFMKitMusicMLX"]),
         .library(name: "AFMKitFoundationModelsMLX", targets: ["AFMKitFoundationModelsMLX"]),
         .executable(name: "AFMKitTool", targets: ["AFMKitTool"]),
     ],
@@ -298,6 +300,8 @@ let package = Package(
         .target(name: "AFMKitMLX"),
         .target(name: "AFMKitMLXAudio"),
         .target(name: "AFMKitMLXImage"),
+        .target(name: "AFMKitMusic"),
+        .target(name: "AFMKitMusicMLX"),
         .target(name: "AFMKitFoundationModelsMLX"),
         .executableTarget(name: "AFMKitTool"),
     ]
@@ -306,7 +310,7 @@ SWIFT
 for MODULE in \
     AFMKitCore AFMOpenAICompat AFMKitInference AFMKitApple \
     AFMKitDwarfStar AFMKitFoundationModelsDwarfStar \
-    AFMKitMLX AFMKitMLXAudio AFMKitMLXImage AFMKitFoundationModelsMLX; do
+    AFMKitMLX AFMKitMLXAudio AFMKitMLXImage AFMKitMusic AFMKitMusicMLX AFMKitFoundationModelsMLX; do
     mkdir -p "$AGGREGATE_FIXTURE/Sources/$MODULE"
     printf '// fixture\n' > "$AGGREGATE_FIXTURE/Sources/$MODULE/Fixture.swift"
     printf '{}\n' > "$AGGREGATE_FIXTURE/docs/api-baselines/$MODULE.symbols.json"
@@ -330,6 +334,10 @@ grep -qx "AFMKitMLXAudio" "$AGGREGATE_FIXTURE/checker-calls" \
     || fail "aggregate API gate omitted AFMKitMLXAudio"
 grep -qx "AFMKitMLXImage" "$AGGREGATE_FIXTURE/checker-calls" \
     || fail "aggregate API gate omitted AFMKitMLXImage"
+grep -qx "AFMKitMusic" "$AGGREGATE_FIXTURE/checker-calls" \
+    || fail "aggregate API gate omitted AFMKitMusic"
+grep -qx "AFMKitMusicMLX" "$AGGREGATE_FIXTURE/checker-calls" \
+    || fail "aggregate API gate omitted AFMKitMusicMLX"
 grep -qx "AFMKitFoundationModelsDwarfStar" "$AGGREGATE_FIXTURE/checker-calls" \
     || fail "aggregate API gate omitted AFMKitFoundationModelsDwarfStar"
 PASSED=$((PASSED + 1))

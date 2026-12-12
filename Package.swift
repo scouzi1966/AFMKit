@@ -181,6 +181,8 @@ let dwarfStarReleaseGraphProductPins: [Target.Dependency] = [
 ]
 
 var products: [Product] = [
+    .library(name: "AFMKitMusic", targets: ["AFMKitMusic"]),
+    .library(name: "AFMKitMusicMLX", targets: ["AFMKitMusicMLX"]),
     .library(name: "AFMKitCore", targets: ["AFMKitCore"]),
     .library(name: "AFMOpenAICompat", targets: ["AFMOpenAICompat"]),
     .library(name: "AFMKitInference", targets: ["AFMKitInference"]),
@@ -197,6 +199,18 @@ var products: [Product] = [
 ]
 
 var targets: [Target] = [
+    .target(name: "AFMKitMusic"),
+    .target(
+        name: "AFMKitMusicMLX",
+        dependencies: [
+            "AFMKitMusic", "AFMKitMLX", "MLX", "MLXNN", "MLXRandom", "MLXFFT",
+            "MLXFast", "MLXLLM", "MLXLMCommon",
+            .product(name: "Tokenizers", package: "swift-transformers"),
+            .product(name: "Hub", package: "swift-transformers")
+        ]
+    ),
+    .testTarget(name: "AFMKitMusicTests", dependencies: ["AFMKitMusic"]),
+    .testTarget(name: "AFMKitMusicMLXTests", dependencies: ["AFMKitMusic", "AFMKitMusicMLX", "MLX"]),
     .executableTarget(
         name: "encuda",
         dependencies: [.product(name: "ArgumentParser", package: "swift-argument-parser")],

@@ -1265,3 +1265,34 @@ extension Qwen3_5MoEModel: LoRAModel {
         languageModel.model.layers
     }
 }
+
+// MARK: - Recurrent backbone support
+
+extension Qwen3_5MoEModel {
+    /// The caller supplies one cache per logical visit, even when two visits
+    /// share the same physical layer. The standard model path remains unchanged.
+    package func recurrentHidden(
+        _ inputs: MLXArray, visits: [Int], cache: [any KVCache],
+        transform: (Int, MLXArray) -> MLXArray
+    ) -> MLXArray {
+        let tower = languageModel.model
+        var h = tower.embedTokens(inputs)
+        let attention = createAttentionMask(h: h, cache: cache[tower.faIdx])
+        let ssm = createSSMMask(h: h, cache: cache[tower.ssmIdx] as? MambaCache)
+        for (position, layer) in visits.enumerated() {
+            h = tower.layers[layer](
+                transform(position, h), faMask: attention, ssmMask: ssm, cache: cache[position])
+        }
+        return tower.norm(h)
+    }
+
+    package var tiedTokenTable: Embedding { languageModel.model.embedTokens }
+}
+
+/// Let the music diffusion tower reuse the Metal state update with its own
+/// query/key normalization, decay and bidirectional ordering.
+package func musicGatedDelta(
+    q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray
+) -> (MLXArray, MLXArray) {
+    gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: state)
+}
