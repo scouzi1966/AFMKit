@@ -2165,6 +2165,9 @@ public final class MLXModelService:
         guard !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MLXServiceError.invalidModel(rawModel)
         }
+        // Reject the known unsupported upstream snapshots before downloading
+        // their shards or replacing an already loaded model.
+        try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository(modelID)
         stage?(.checkingCache)
 
         if let cached = withStateLock({ () -> (String, ModelContainer)? in

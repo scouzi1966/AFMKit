@@ -438,6 +438,22 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         }
     }
 
+    func testOfficialDeepseekV41SnapshotsRequireCEDAndEngramBeforeDownload() throws {
+        for revision in ["1017", "1214"] {
+            let modelID = "deepseek-ai/DeepSeek-V4.1-Flash-\(revision)"
+            XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository(modelID)) { error in
+                guard case AFMMLXModelArchitecturePreflightError.unsupportedArchitecture(let type, let requestedID) = error else {
+                    return XCTFail("unexpected error: \(error)")
+                }
+                XCTAssertEqual(type, "deepseek_v41")
+                XCTAssertEqual(requestedID, modelID)
+                XCTAssertTrue(error.localizedDescription.contains("CED and Engram"))
+            }
+        }
+        try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository("deepseek-ai/DeepSeek-V4-Flash-0731")
+        try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository("/models/DeepSeek-V4.1-Flash-1214")
+    }
+
     func testPreflightRejectsDFlashDraftCheckpointBeforeQwenFactorySelection() {
         let config: [String: Any] = [
             "architectures": ["DFlashDraftModel"],
