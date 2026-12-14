@@ -18,6 +18,40 @@ struct AFMDeepseekV41Layout: Decodable {
         /// Bucket sizes are grouped by n-gram length, then by head. Summing
         /// preceding bucket sizes gives the row offset of each bucket.
         let buckets: [Int]
+        let heads: Int
+
+        enum HashError: Error { case invalidInput }
+
+        /// Hashes one position from compressed token IDs, most recent first.
+        /// An image position is nil and, like the start of a sequence, ends
+        /// lookback. Earlier positions then contribute the compressed pad ID.
+        func hashRows(recentTokens: [Int64?], padding: Int64, multipliers: [Int64]) throws -> [Int] {
+            guard padding >= 0, multipliers.count == buckets.count / heads + 1 else {
+                throw HashError.invalidInput
+            }
+            var blocked = false
+            var rolling: Int64 = 0
+            var offset = 0
+            var result = [Int]()
+            result.reserveCapacity(buckets.count)
+            for (lookback, multiplier) in multipliers.enumerated() {
+                let observed = lookback < recentTokens.count ? recentTokens[lookback] : nil
+                blocked = blocked || observed == nil
+                let token = blocked ? padding : observed ?? padding
+                guard token >= 0, multiplier > 0 else { throw HashError.invalidInput }
+                let (product, overflow) = token.multipliedReportingOverflow(by: multiplier)
+                guard !overflow else { throw HashError.invalidInput }
+                rolling ^= product
+                if lookback > 0 {
+                    let firstBucket = (lookback - 1) * heads
+                    for size in buckets[firstBucket..<(firstBucket + heads)] {
+                        result.append(offset + Int(rolling % Int64(size)))
+                        offset += size
+                    }
+                }
+            }
+            return result
+        }
     }
 
     let layers: [Layer]
@@ -149,7 +183,7 @@ struct AFMDeepseekV41Layout: Decodable {
             guard assignedRows == rowCount else {
                 throw invalid(.engramRows, in: values, "Engram layer \(layer) table size differs from its derived bucket layout")
             }
-            tables[layer] = EngramTable(rows: rowCount, buckets: buckets)
+            tables[layer] = EngramTable(rows: rowCount, buckets: buckets, heads: heads)
         }
         return tables
     }

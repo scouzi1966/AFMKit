@@ -485,6 +485,25 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         XCTAssertEqual(firstBuckets.first, 16_000_057)
         XCTAssertEqual(secondBuckets.count, 24)
         XCTAssertTrue(Set(firstBuckets).isDisjoint(with: secondBuckets))
+        let table = try XCTUnwrap(layout.layers[1].engram)
+        let multipliers: [Int64] = [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391]
+        // Reference values for the first and third tokens of "The moon is bright."
+        // using the official 1214 tokenizer and layer one's NumPy seed.
+        let firstRows = try table.hashRows(recentTokens: [237], padding: 2, multipliers: multipliers)
+        XCTAssertEqual(firstRows, [
+            5_184_683, 27_616_858, 44_205_083, 48_930_683, 72_087_340, 90_491_157,
+            107_696_542, 122_953_892, 136_968_925, 158_352_751, 173_777_793, 191_876_553,
+            204_617_348, 219_018_676, 224_658_863, 246_855_728, 268_680_887, 275_960_878,
+            289_515_523, 304_300_680, 324_827_216, 339_620_865, 358_763_618, 376_990_358,
+        ])
+        XCTAssertEqual(try table.hashRows(recentTokens: [237, nil, 42], padding: 2, multipliers: multipliers), firstRows)
+        XCTAssertEqual(try table.hashRows(recentTokens: [242, 12_888, 237], padding: 2, multipliers: multipliers), [
+            7_898_842, 26_021_994, 40_768_787, 62_792_213, 79_992_447, 91_103_280,
+            104_667_021, 122_677_070, 139_729_273, 144_496_241, 163_346_179, 185_544_945,
+            203_028_327, 211_831_890, 233_114_725, 251_510_029, 268_123_631, 274_529_934,
+            294_739_600, 304_859_961, 322_279_553, 348_417_575, 354_194_641, 376_120_244,
+        ])
+        XCTAssertThrowsError(try table.hashRows(recentTokens: [Int64.max], padding: 2, multipliers: multipliers))
         XCTAssertEqual(layout.layers[19].compressionRatio, 2)
         XCTAssertEqual(layout.layers[20].compressionRatio, 1)
         XCTAssertNil(layout.layers[23].candidateSource)
