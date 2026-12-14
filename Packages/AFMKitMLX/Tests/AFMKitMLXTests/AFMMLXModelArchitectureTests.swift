@@ -468,6 +468,9 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
             "candidate_block_size": 8,
             "engram_layer_ids": [1, 14],
             "engram_num_embeddings": [384_006_168, 384_016_682],
+            "engram_max_ngram_size": 4,
+            "engram_n_heads": 8,
+            "engram_vocab_size": 16_000_000,
         ]
         let layout = try JSONDecoder().decode(
             AFMDeepseekV41Layout.self, from: JSONSerialization.data(withJSONObject: raw))
@@ -476,6 +479,12 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         XCTAssertEqual(layout.layers[1].engramRows, 384_006_168)
         XCTAssertEqual(layout.layers[13].compressedKVSource, 8)
         XCTAssertEqual(layout.layers[14].engramRows, 384_016_682)
+        let firstBuckets = try XCTUnwrap(layout.layers[1].engram?.buckets)
+        let secondBuckets = try XCTUnwrap(layout.layers[14].engram?.buckets)
+        XCTAssertEqual(firstBuckets.count, 24)
+        XCTAssertEqual(firstBuckets.first, 16_000_057)
+        XCTAssertEqual(secondBuckets.count, 24)
+        XCTAssertTrue(Set(firstBuckets).isDisjoint(with: secondBuckets))
         XCTAssertEqual(layout.layers[19].compressionRatio, 2)
         XCTAssertEqual(layout.layers[20].compressionRatio, 1)
         XCTAssertNil(layout.layers[23].candidateSource)

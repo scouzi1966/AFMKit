@@ -8,7 +8,16 @@ struct AFMDeepseekV41Layout: Decodable {
         let compressedKVSource: Int?
         let indexSource: Int?
         let candidateSource: Int?
-        let engramRows: Int?
+        let engram: EngramTable?
+
+        var engramRows: Int? { engram?.rows }
+    }
+
+    struct EngramTable: Equatable {
+        let rows: Int
+        /// Bucket sizes are grouped by n-gram length, then by head. Summing
+        /// preceding bucket sizes gives the row offset of each bucket.
+        let buckets: [Int]
     }
 
     let layers: [Layer]
@@ -24,6 +33,9 @@ struct AFMDeepseekV41Layout: Decodable {
         case candidateBlockSize = "candidate_block_size"
         case engramLayers = "engram_layer_ids"
         case engramRows = "engram_num_embeddings"
+        case engramMaxNgram = "engram_max_ngram_size"
+        case engramHeads = "engram_n_heads"
+        case engramVocabulary = "engram_vocab_size"
     }
 
     init(from decoder: any Decoder) throws {
@@ -55,7 +67,7 @@ struct AFMDeepseekV41Layout: Decodable {
               engramRows.allSatisfy({ $0 > 0 }) else {
             throw Self.invalid(.engramRows, in: values, "Expected one positive row count per distinct backbone Engram layer")
         }
-        let rowsByLayer = Dictionary(uniqueKeysWithValues: zip(engramLayers, engramRows))
+        let engram = try Self.engramTables(layers: engramLayers, rows: engramRows, in: values)
 
         var kv: Int?
         var index: Int?
@@ -68,7 +80,7 @@ struct AFMDeepseekV41Layout: Decodable {
                     throw Self.invalid(.ratios, in: values, "Sliding-window-only layer \(layer) cannot publish compressed KV or an index")
                 }
                 resolved.append(Layer(compressionRatio: ratio, compressedKVSource: nil, indexSource: nil,
-                                      candidateSource: nil, engramRows: rowsByLayer[layer]))
+                                      candidateSource: nil, engram: engram[layer]))
                 continue
             }
 
@@ -87,7 +99,7 @@ struct AFMDeepseekV41Layout: Decodable {
                 throw Self.invalid(.candidateSource, in: values, "Candidate source and consumer must use the same compression ratio")
             }
             resolved.append(Layer(compressionRatio: ratio, compressedKVSource: kv, indexSource: index,
-                                  candidateSource: candidate, engramRows: rowsByLayer[layer]))
+                                  candidateSource: candidate, engram: engram[layer]))
         }
         layers = resolved
     }
@@ -100,6 +112,57 @@ struct AFMDeepseekV41Layout: Decodable {
             throw invalid(key, in: values, "Producer IDs must be distinct backbone layers")
         }
         return unique
+    }
+
+    private static func engramTables(layers: [Int], rows: [Int], in values: KeyedDecodingContainer<CodingKeys>)
+        throws -> [Int: EngramTable]
+    {
+        guard !layers.isEmpty else { return [:] }
+        let maxLength = try values.decode(Int.self, forKey: .engramMaxNgram)
+        let heads = try values.decode(Int.self, forKey: .engramHeads)
+        let vocabulary = try values.decode(Int.self, forKey: .engramVocabulary)
+        guard maxLength >= 2, heads > 0, vocabulary >= 2,
+              let smallestTable = rows.min(), smallestTable <= Int(Int32.max),
+              maxLength - 1 <= smallestTable / vocabulary / heads,
+              rows.allSatisfy({ $0 <= Int(Int32.max) }) else {
+            throw invalid(.engramRows, in: values, "Engram buckets must fit the declared 32-bit table row indices")
+        }
+
+        var reserved = Set<Int>()
+        var tables: [Int: EngramTable] = [:]
+        for (layer, rowCount) in zip(layers, rows) {
+            var buckets = [Int]()
+            var assignedRows = 0
+            for _ in 2...maxLength {
+                var size = vocabulary - 1
+                for _ in 0..<heads {
+                    repeat { size += 1 } while size <= rowCount - assignedRows
+                        && (reserved.contains(size) || !isPrime(size))
+                    guard size <= rowCount - assignedRows else {
+                        throw invalid(.engramRows, in: values, "Engram layer \(layer) has insufficient rows for its prime buckets")
+                    }
+                    reserved.insert(size)
+                    buckets.append(size)
+                    assignedRows += size
+                }
+            }
+            guard assignedRows == rowCount else {
+                throw invalid(.engramRows, in: values, "Engram layer \(layer) table size differs from its derived bucket layout")
+            }
+            tables[layer] = EngramTable(rows: rowCount, buckets: buckets)
+        }
+        return tables
+    }
+
+    private static func isPrime(_ value: Int) -> Bool {
+        if value < 2 { return false }
+        if value.isMultiple(of: 2) { return value == 2 }
+        var divisor = 3
+        while divisor <= value / divisor {
+            if value.isMultiple(of: divisor) { return false }
+            divisor += 2
+        }
+        return true
     }
 
     private static func invalid(_ key: CodingKeys, in values: KeyedDecodingContainer<CodingKeys>,
