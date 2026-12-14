@@ -308,6 +308,12 @@ public enum AFMMLXModelArchitecture {
             throw AFMMLXModelArchitecturePreflightError.invalidConfiguration(modelID)
         }
 
+        if modelType == "deepseek_v41", let text = config["text_config"] as? [String: Any],
+           text["compress_ratios"] != nil {
+            let data = try JSONSerialization.data(withJSONObject: text)
+            _ = try JSONDecoder().decode(AFMDeepseekV41Layout.self, from: data)
+        }
+
         guard isSupported(modelType) else {
             throw AFMMLXModelArchitecturePreflightError.unsupportedArchitecture(
                 modelType: modelType,

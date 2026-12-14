@@ -1,0 +1,109 @@
+import Foundation
+
+/// Resolves the CED producers each V4.1 backbone layer consumes. Window KV
+/// remains private to each layer. Draft blocks are outside this layout.
+struct AFMDeepseekV41Layout: Decodable {
+    struct Layer: Equatable {
+        let compressionRatio: Int
+        let compressedKVSource: Int?
+        let indexSource: Int?
+        let candidateSource: Int?
+        let engramRows: Int?
+    }
+
+    let layers: [Layer]
+
+    private enum CodingKeys: String, CodingKey {
+        case layerCount = "num_hidden_layers"
+        case draftCount = "num_nextn_predict_layers"
+        case ratios = "compress_ratios"
+        case kvSources = "kv_source_layer_ids"
+        case indexSources = "index_source_layer_ids"
+        case candidateSource = "candidate_source_layer_id"
+        case candidateBlocks = "candidate_topk_blocks"
+        case candidateBlockSize = "candidate_block_size"
+        case engramLayers = "engram_layer_ids"
+        case engramRows = "engram_num_embeddings"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let count = try values.decode(Int.self, forKey: .layerCount)
+        let drafts = try values.decodeIfPresent(Int.self, forKey: .draftCount) ?? 0
+        let ratios = try values.decode([Int].self, forKey: .ratios)
+        guard count > 0, count <= ratios.count, drafts == ratios.count - count,
+              ratios.allSatisfy({ $0 >= 0 }) else {
+            throw Self.invalid(.ratios, in: values, "Expected one nonnegative ratio per backbone and draft layer")
+        }
+
+        let kvSources = try Self.sourceIDs(.kvSources, in: values, layerCount: count)
+        let indexSources = try Self.sourceIDs(.indexSources, in: values, layerCount: count)
+        let candidateSource = try values.decodeIfPresent(Int.self, forKey: .candidateSource) ?? -1
+        if candidateSource >= 0 {
+            guard indexSources.contains(candidateSource),
+                  try values.decode(Int.self, forKey: .candidateBlocks) > 0,
+                  try values.decode(Int.self, forKey: .candidateBlockSize) > 0 else {
+                throw Self.invalid(.candidateSource, in: values, "Expected an index producer and a positive candidate block layout")
+            }
+        }
+
+        let engramLayers = try values.decodeIfPresent([Int].self, forKey: .engramLayers) ?? []
+        let engramRows = try values.decodeIfPresent([Int].self, forKey: .engramRows) ?? []
+        guard engramLayers.count == engramRows.count,
+              Set(engramLayers).count == engramLayers.count,
+              engramLayers.allSatisfy({ (0..<count).contains($0) }),
+              engramRows.allSatisfy({ $0 > 0 }) else {
+            throw Self.invalid(.engramRows, in: values, "Expected one positive row count per distinct backbone Engram layer")
+        }
+        let rowsByLayer = Dictionary(uniqueKeysWithValues: zip(engramLayers, engramRows))
+
+        var kv: Int?
+        var index: Int?
+        var resolved = [Layer]()
+        resolved.reserveCapacity(count)
+        for layer in 0..<count {
+            let ratio = ratios[layer]
+            if ratio == 0 {
+                guard !kvSources.contains(layer), !indexSources.contains(layer) else {
+                    throw Self.invalid(.ratios, in: values, "Sliding-window-only layer \(layer) cannot publish compressed KV or an index")
+                }
+                resolved.append(Layer(compressionRatio: ratio, compressedKVSource: nil, indexSource: nil,
+                                      candidateSource: nil, engramRows: rowsByLayer[layer]))
+                continue
+            }
+
+            if kvSources.contains(layer) {
+                kv = layer
+                index = nil
+            }
+            if indexSources.contains(layer) {
+                index = layer
+            }
+            guard let kv, ratios[kv] == ratio, let index else {
+                throw Self.invalid(.kvSources, in: values, "Compressed layer \(layer) needs compatible KV and index producers")
+            }
+            let candidate = (0..<index).contains(candidateSource) ? candidateSource : nil
+            if let candidate, ratios[candidate] != ratio {
+                throw Self.invalid(.candidateSource, in: values, "Candidate source and consumer must use the same compression ratio")
+            }
+            resolved.append(Layer(compressionRatio: ratio, compressedKVSource: kv, indexSource: index,
+                                  candidateSource: candidate, engramRows: rowsByLayer[layer]))
+        }
+        layers = resolved
+    }
+
+    private static func sourceIDs(_ key: CodingKeys, in values: KeyedDecodingContainer<CodingKeys>,
+                                  layerCount: Int) throws -> Set<Int> {
+        let ids = try values.decode([Int].self, forKey: key)
+        let unique = Set(ids)
+        guard unique.count == ids.count, ids.allSatisfy({ (0..<layerCount).contains($0) }) else {
+            throw invalid(key, in: values, "Producer IDs must be distinct backbone layers")
+        }
+        return unique
+    }
+
+    private static func invalid(_ key: CodingKeys, in values: KeyedDecodingContainer<CodingKeys>,
+                                _ detail: String) -> DecodingError {
+        .dataCorruptedError(forKey: key, in: values, debugDescription: detail)
+    }
+}

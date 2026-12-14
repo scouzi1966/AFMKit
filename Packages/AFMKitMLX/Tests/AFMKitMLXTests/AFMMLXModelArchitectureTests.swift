@@ -454,6 +454,41 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository("/models/DeepSeek-V4.1-Flash-1214")
     }
 
+    func testDeepseekV41CEDLayoutTracksIndependentKVAndIndexProducers() throws {
+        let ratios = [0, 0] + Array(repeating: 2, count: 18)
+            + Array(repeating: 1, count: 20) + [0, 0, 0]
+        var raw: [String: Any] = [
+            "num_hidden_layers": 40,
+            "num_nextn_predict_layers": 3,
+            "compress_ratios": ratios,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "candidate_source_layer_id": 20,
+            "candidate_topk_blocks": 2048,
+            "candidate_block_size": 8,
+            "engram_layer_ids": [1, 14],
+            "engram_num_embeddings": [384_006_168, 384_016_682],
+        ]
+        let layout = try JSONDecoder().decode(
+            AFMDeepseekV41Layout.self, from: JSONSerialization.data(withJSONObject: raw))
+        XCTAssertEqual(layout.layers.count, 40)
+        XCTAssertNil(layout.layers[1].compressedKVSource)
+        XCTAssertEqual(layout.layers[1].engramRows, 384_006_168)
+        XCTAssertEqual(layout.layers[13].compressedKVSource, 8)
+        XCTAssertEqual(layout.layers[14].engramRows, 384_016_682)
+        XCTAssertEqual(layout.layers[19].compressionRatio, 2)
+        XCTAssertEqual(layout.layers[20].compressionRatio, 1)
+        XCTAssertNil(layout.layers[23].candidateSource)
+        XCTAssertEqual(layout.layers[24].candidateSource, 20)
+        XCTAssertEqual(layout.layers[39].compressedKVSource, 20)
+        XCTAssertEqual(layout.layers[39].indexSource, 36)
+
+        raw["index_source_layer_ids"] = [2, 8, 14, 24, 28, 32, 36]
+        raw["candidate_source_layer_id"] = -1
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            AFMDeepseekV41Layout.self, from: JSONSerialization.data(withJSONObject: raw)))
+    }
+
     func testPreflightRejectsDFlashDraftCheckpointBeforeQwenFactorySelection() {
         let config: [String: Any] = [
             "architectures": ["DFlashDraftModel"],
