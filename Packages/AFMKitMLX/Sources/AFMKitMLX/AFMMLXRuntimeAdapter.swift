@@ -301,13 +301,16 @@ public struct AFMMLXRuntimeAdapter: Sendable {
     ) async throws -> LoadedContainer {
         let modelURL = URL(fileURLWithPath: modelPath)
         let configuration = ModelConfiguration(directory: modelURL)
-        let isVision = Self.pathSuggestsVisionModel(modelPath)
+        let isV41 = DeepseekV41Model.recognizes(modelURL)
+        let isVision = !isV41 && Self.pathSuggestsVisionModel(modelPath)
         logger("Model type: \(isVision ? "VLM" : "LLM")")
         logger("Loading model...")
 
         let loadStart = CFAbsoluteTimeGetCurrent()
         let container: ModelContainer
-        if isVision {
+        if isV41 {
+            container = try await DeepseekV41Model.load(directory: modelURL, configuration: configuration)
+        } else if isVision {
             container = try await VLMModelFactory.shared.loadContainer(configuration: configuration)
         } else {
             container = try await LLMModelFactory.shared.loadContainer(configuration: configuration)
@@ -346,6 +349,16 @@ public struct AFMMLXRuntimeAdapter: Sendable {
             return LoadedContainer(container: cached, isVision: false, loadTime: 0)
         }
 
+        if case .directory(let directory) = configuration.id, DeepseekV41Model.recognizes(directory) {
+            guard !forceVisionFactory else {
+                throw MLXServiceError.invalidModel("DeepSeek V4.1 currently supports text only")
+            }
+            let start = CFAbsoluteTimeGetCurrent()
+            let container = try await DeepseekV41Model.load(directory: directory, configuration: configuration)
+            cacheContainer(container, false)
+            onProgress(1)
+            return LoadedContainer(container: container, isVision: false, loadTime: CFAbsoluteTimeGetCurrent() - start)
+        }
         if forceVisionFactory {
             return try await load(with: VLMModelFactory.shared, isVision: true)
         }

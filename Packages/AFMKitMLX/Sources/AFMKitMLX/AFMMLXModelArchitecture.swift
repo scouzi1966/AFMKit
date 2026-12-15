@@ -60,9 +60,6 @@ public enum AFMMLXModelArchitecturePreflightError: Error, LocalizedError, Sendab
         case .draftOnlyArchitecture(let architecture, let modelID):
             return "Model '\(modelID)' (architecture: \(architecture)) is a speculative draft checkpoint, not a standalone language model. Pair it with its full target model using a compatible speculative runtime; AFM does not currently support DFlash pairing."
         case .unsupportedArchitecture(let modelType, let modelID):
-            if modelType == "deepseek_v41" || modelType == "deepseek_v41_text" {
-                return "Model '\(modelID)' requires the DeepSeek V4.1 CED and Engram runtime. AFMKit's DeepSeek V4 runtime cannot load this checkpoint."
-            }
             return "Unsupported model architecture '\(modelType)' for \(modelID)."
         case .metalCrashArchitecture(let modelType, let modelID):
             return "Model '\(modelID)' (architecture: \(modelType)) is blocked because it crashes the Metal GPU driver."
@@ -100,15 +97,6 @@ public enum AFMMLXRemoteModelLoadPolicy {
 }
 
 public enum AFMMLXModelArchitecture {
-    static func preflightOfficialDeepseekV41Repository(_ modelID: String) throws {
-        switch modelID.lowercased() {
-        case "deepseek-ai/deepseek-v4.1-flash-1214", "deepseek-ai/deepseek-v4.1-flash-1017":
-            _ = try preflightConfiguration(["model_type": "deepseek_v41"], modelID: modelID)
-        default:
-            break
-        }
-    }
-
     public static func draftOnlyArchitecture(in config: [String: Any]) -> String? {
         let architectures = (config["architectures"] as? [String]) ?? []
         if let architecture = architectures.first(where: {
@@ -187,6 +175,7 @@ public enum AFMMLXModelArchitecture {
         "internlm2",
         "deepseek_v3",
         "deepseek_v4",
+        "deepseek_v41",
         "kimi_k2",
         "kimi_k25",
         "joyai_llm_flash",
@@ -308,10 +297,8 @@ public enum AFMMLXModelArchitecture {
             throw AFMMLXModelArchitecturePreflightError.invalidConfiguration(modelID)
         }
 
-        if modelType == "deepseek_v41", let text = config["text_config"] as? [String: Any],
-           text["compress_ratios"] != nil {
-            let data = try JSONSerialization.data(withJSONObject: text)
-            _ = try JSONDecoder().decode(AFMDeepseekV41Layout.self, from: data)
+        if canonicalModelType(modelType) == "deepseek_v41" {
+            _ = try AFMDeepseekV41Layout.flashConfiguration(config)
         }
 
         guard isSupported(modelType) else {

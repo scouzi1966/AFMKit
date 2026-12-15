@@ -383,7 +383,7 @@ var targets: [Target] = [
         name: "AFMKitMLX",
         dependencies: [
             "AFMKitCore", "AFMOpenAICompat", "AFMXGrammar",
-            "MLX", "MLXLLM", "MLXVLM", "MLXLMCommon",
+            "MLX", "MLXNN", "MLXLLM", "MLXVLM", "MLXLMCommon",
             .product(name: "Tokenizers", package: "swift-transformers"),
             .product(name: "Hub", package: "swift-transformers"),
             .product(name: "HuggingFace", package: "swift-huggingface")

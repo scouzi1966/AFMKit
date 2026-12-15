@@ -438,20 +438,15 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         }
     }
 
-    func testOfficialDeepseekV41SnapshotsRequireCEDAndEngramBeforeDownload() throws {
-        for revision in ["1017", "1214"] {
-            let modelID = "deepseek-ai/DeepSeek-V4.1-Flash-\(revision)"
-            XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository(modelID)) { error in
-                guard case AFMMLXModelArchitecturePreflightError.unsupportedArchitecture(let type, let requestedID) = error else {
-                    return XCTFail("unexpected error: \(error)")
-                }
-                XCTAssertEqual(type, "deepseek_v41")
-                XCTAssertEqual(requestedID, modelID)
-                XCTAssertTrue(error.localizedDescription.contains("CED and Engram"))
-            }
-        }
-        try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository("deepseek-ai/DeepSeek-V4-Flash-0731")
-        try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository("/models/DeepSeek-V4.1-Flash-1214")
+    func testDeepseekV41HasDedicatedSerialTextRuntime() throws {
+        XCTAssertTrue(AFMMLXModelArchitecture.languageModelTypes.contains("deepseek_v41"))
+        XCTAssertFalse(AFMMLXModelArchitecture.visionModelTypes.contains("deepseek_v41"))
+        XCTAssertTrue(MLXModelService.requiresSerialGeneration(canonicalModelType: "deepseek_v41"))
+        XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightConfiguration(
+            ["model_type": "deepseek_v41"], modelID: "missing-text-config"))
+        XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightConfiguration(
+            ["model_type": "deepseek_v41", "text_config": ["hidden_size": 5120],
+             "quantization": ["bits": 4]], modelID: "unsupported-repack"))
     }
 
     func testDeepseekV41CEDLayoutTracksIndependentKVAndIndexProducers() throws {

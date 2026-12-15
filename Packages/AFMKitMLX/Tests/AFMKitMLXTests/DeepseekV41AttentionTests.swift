@@ -1,0 +1,110 @@
+import MLX
+import XCTest
+@testable import AFMKitMLX
+
+final class DeepseekV41AttentionTests: XCTestCase {
+    override func setUpWithError() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+    }
+
+    func testPartialCompressionCarriesOnlyUnpairedRowsByLayer() throws {
+        let state = V41AttentionCache()
+        func rows(_ start: Int, _ end: Int, _ layer: Int) -> MLXArray? {
+            state.completeGroups(arange(start, end).reshaped(-1, 1), layer: layer, ratio: 2)
+        }
+        XCTAssertNil(rows(0, 1, 2))
+        XCTAssertNil(rows(10, 11, 8))
+        state.materialize()
+        XCTAssertEqual(try XCTUnwrap(rows(1, 5, 2)).asArray(Int32.self), [0, 1, 2, 3])
+        XCTAssertEqual(try XCTUnwrap(rows(11, 12, 8)).asArray(Int32.self), [10, 11])
+        XCTAssertEqual(try XCTUnwrap(rows(5, 6, 2)).asArray(Int32.self), [4, 5])
+    }
+
+    func testCausalWindowMatchesOneTokenDecodeAcrossWraps() throws {
+        let state = V41AttentionCache()
+        func run(_ start: Int, _ end: Int) -> [Float] {
+            let block = arange(start, end).asType(.float32).reshaped(-1, 1)
+            let window = state.appendWindow(block, layer: 0)
+            let output = V41AttentionMath.attend(
+                MLXArray.zeros([end - start, 1, 1]), local: window, shared: nil,
+                sinks: MLXArray([Float(0)]))
+            state.materialize()
+            return output.asArray(Float.self)
+        }
+        let values = run(0, 13) + run(13, 310) + run(310, 311)
+        for (i, value) in values.enumerated() {
+            let start = max(0, i - 127)
+            let count = Float(i - start + 1)
+            // Equal logits. The zero-value sink is always in the denominator.
+            let expected = (Float(start + i) / 2) * count / (count + 1)
+            XCTAssertEqual(value, expected, accuracy: 0.001)
+        }
+    }
+
+    func testLocalAndCompressedKeysUseOneSoftmaxWithPerHeadSinks() {
+        let local = V41AttentionMath.Memory(
+            keys: MLXArray([Float(2), 4]).reshaped(2, 1),
+            visible: MLXArray([true, false, true, true]).reshaped(2, 2))
+        let bank = MLXArray([Float(8), 16, 32, 64]).reshaped(4, 1)
+        let scores = MLXArray([Float(1), -.infinity, -.infinity, -.infinity,
+                               0, 5, 1, 4]).reshaped(2, 4)
+        let shared = V41AttentionMath.select(
+            bank, scores: scores, lengths: MLXArray([Int32(1), 4]).reshaped(2, 1), topK: 2)
+        let output = V41AttentionMath.attend(
+            MLXArray.zeros([2, 2, 1]), local: local, shared: shared,
+            sinks: MLXArray([Float(0), log(Float(2))]))
+        let expected: [Float] = [10 / 3, 10 / 4, 86 / 5, 86 / 6]
+        XCTAssertTrue(allClose(output.reshaped(4), MLXArray(expected)).item(Bool.self))
+    }
+
+    func testCandidateBlocksRetainPartialTailAndDropUnreachableBlocks() {
+        var scores = [Float](repeating: -1, count: 19)
+        scores[2] = 10
+        scores[9] = 4
+        let unreachable = [Float](repeating: -.infinity, count: 11)
+        let input = MLXArray(scores + Array(scores.prefix(8)) + unreachable).reshaped(2, 19)
+        let mask = V41AttentionMath.candidateBlocks(
+            input, lengths: MLXArray([Int32(19), 8]).reshaped(2, 1), limit: 2)
+        XCTAssertEqual(mask[0].asArray(Bool.self), (0..<19).map { $0 < 8 || $0 >= 16 })
+        XCTAssertEqual(mask[1].asArray(Bool.self), (0..<19).map { $0 < 8 })
+    }
+
+    func testIndexScoreRectifiesBeforeWeightingHeads() {
+        var headGates = [Float](repeating: 0, count: 32)
+        headGates[0] = -1
+        headGates[1] = 3
+        var query = [Float](repeating: 0, count: 32 * 128)
+        query[0] = 2
+        query[128] = -4
+        let keys = MLXArray([Float(1), -1]).reshaped(2, 1) * MLXArray.ones([2, 128])
+        let result = V41AttentionMath.indexScores(
+            MLXArray(query).reshaped(1, 32, 128), keys: keys, gates: MLXArray(headGates).reshaped(1, 32))
+        XCTAssertEqual(result.asArray(Float.self), [-2 / 64, 12 / 64])
+    }
+
+    func testRotaryGroupsUseFirstTokenAndOnlyTrailingPairs() {
+        let input = arange(2 * 3 * 128).reshaped(2, 3, 128).asType(.float32) / 128
+        let grouped = V41AttentionMath.rotate(input, offset: 7, frequencies: nil, stride: 2)
+        let direct = V41AttentionMath.rotate(input[1...], offset: 16, frequencies: nil)
+        XCTAssertTrue(allClose(grouped[1...], direct).item(Bool.self))
+        XCTAssertTrue(allClose(grouped[.ellipsis, ..<64], input[.ellipsis, ..<64]).item(Bool.self))
+        let original = V41AttentionMath.rotate(
+            grouped, offset: 7, frequencies: nil, stride: 2, inverse: true)
+        XCTAssertTrue(allClose(original, input, atol: 1e-5).item(Bool.self))
+    }
+
+    func testFP4CodebookUsesEvenTiesAndIndependentHalfWarpScales() {
+        // Peak 6 -> unit scale. The second half has peak 3, so 0.25
+        // becomes zero with a shared scale and is exact with a separate scale.
+        let first: [Float] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, 6]
+        let second: [Float] = [0.25, 3, 0, 0, 0, 0, 0, 0]
+        let values = MLXArray(first + first.map { -$0 } + second + second).reshaped(1, 32)
+        let shared = V41AttentionMath.fp4(values, e4m3: false).asArray(Float.self)
+        let split = V41AttentionMath.fp4(values.asType(.bfloat16), e4m3: true).asArray(Float.self)
+        let expected: [Float] = [0, 1, 1, 2, 2, 4, 4, 6]
+        XCTAssertEqual(Array(shared.prefix(16)), expected + expected.map { -$0 })
+        XCTAssertEqual(Array(split.prefix(16)), Array(shared.prefix(16)))
+        XCTAssertEqual(shared[16], 0)
+        XCTAssertEqual(split[16], 0.25)
+    }
+}

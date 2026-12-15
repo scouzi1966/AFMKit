@@ -1,0 +1,59 @@
+# DeepSeek V4.1 Flash 1214 on Apple Silicon
+
+AFMKitMLX accepts the [official DeepSeek 1214 checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)
+for native text inference. Point the MLX provider at a complete local snapshot.
+Keep all 48 original SafeTensors shards available for the lifetime of the model.
+The snapshot occupies about 475 GiB. The packed text backbone uses about
+280 GiB of Metal memory. The loader checks that the device's recommended
+working set is at least 290 GiB. Extra memory is needed for inference and macOS.
+
+## Running with the AFM CLI
+
+Build AFM against this checkout by setting `MACLOCAL_AFMKIT_PATH` to this
+package directory when running AFM's `Scripts/swiftpm-reliable.sh`. To run
+the server with a local model and reasoning disabled, use
+
+```sh
+afm mlx -m "$MODEL_DIR" --hostname 127.0.0.1 --port 19998 \
+    --no-think --disable-prefix-caching --concurrent 1 --prefill-step-size 512
+```
+
+The first implementation supports one text sequence at a time, including
+streamed responses. Its limit is 32,768 total tokens. The 1214 prompt
+encoder supports system, user and assistant text turns and numeric reasoning
+budgets. It treats marker strings embedded in user text as literal content.
+Image input, DSML tool calls, DSpark, prefix snapshots and converted
+quantizations are outside this implementation.
+
+## Implementation
+
+- The loader checks the Flash layout, data types, shapes and byte ranges
+  before allocating the expert banks. It expands the tiled E8M0 scales
+  for MXFP8 operations and assembles the packed MXFP4 experts by numeric ID.
+  The 384 routed experts per layer stay packed. Each token selects six.
+- Each request owns sliding windows for all 40 layers. Layers 2, 8, 14 and
+  20 produce compressed keys and values. The index refreshes independently
+  at layers 24, 28, 32 and 36. For long contexts layer 20 selects candidate
+  blocks before later indexers select individual positions.
+- The four residual streams carry the pre-mix from the preceding sublayer.
+  The last FFN supplies the mix for the final normalization and FP32 head.
+- Engram at layers 1 and 14 uses the three preceding token IDs across chunk
+  boundaries. Swift derives and checks the full compressed vocabulary map.
+  Positional reads fetch the selected rows and scales from the original
+  files. Disk latency and OS page cache state affect throughput.
+
+## Testing
+
+Set `AFM_V41_TEST_MODEL` to the local model directory to include the
+official tokenizer and full shard schema tests. The remaining tests use
+small fixtures. The following command runs the focused suite on macOS.
+
+```sh
+AFM_V41_TEST_MODEL="$MODEL_DIR" \
+MACAFM_MLX_METALLIB="$PWD/Packages/AFMKitMLX/Sources/AFMKitMLX/Resources/default.metallib" \
+swift test -c release --filter 'AFMMLXModelArchitectureTests|DeepseekV41'
+```
+
+The model and prompt reference files are [inference/model.py](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/model.py),
+[inference/engram.py](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/engram.py)
+and [encoding/encoding.py](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/encoding/encoding.py).

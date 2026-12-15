@@ -204,3 +204,45 @@ struct AFMDeepseekV41Layout: Decodable {
         .dataCorruptedError(forKey: key, in: values, debugDescription: detail)
     }
 }
+
+extension AFMDeepseekV41Layout {
+    /// This path consumes the official tile scales and packed FP4 experts.
+    /// A converted model can have the same architecture name but different storage.
+    static func flashConfiguration(_ config: [String: Any]) throws -> Self {
+        guard let text = config["text_config"] as? [String: Any],
+              let quant = config["quantization_config"] as? [String: Any],
+              quant["quant_method"] as? String == "fp8",
+              quant["expert_dtype"] as? String == "fp4",
+              quant["scale_fmt"] as? String == "ue8m0",
+              quant["weight_block_size"] as? [Int] == [32, 32],
+              config["quantization"] == nil else {
+            throw MLXServiceError.loadFailed("DeepSeek V4.1 Flash requires the official FP8/FP4 checkpoint.")
+        }
+        let expected = [
+            "hidden_size": 5120, "vocab_size": 129280, "num_hidden_layers": 40,
+            "num_attention_heads": 64, "num_key_value_heads": 1, "head_dim": 512,
+            "qk_rope_head_dim": 64, "q_lora_rank": 1280, "o_lora_rank": 1024,
+            "o_groups": 8, "index_n_heads": 32, "index_head_dim": 128,
+            "index_topk": 512, "sliding_window": 128, "hc_mult": 4, "hc_sinkhorn_iters": 20,
+            "moe_intermediate_size": 2304, "n_routed_experts": 384, "n_shared_experts": 1,
+            "num_experts_per_tok": 6, "engram_compressed_vocab_size": 99092,
+            "engram_head_dim": 256, "engram_max_ngram_size": 4, "engram_n_heads": 8,
+            "engram_pad_token_id": 2, "candidate_source_layer_id": 20,
+            "candidate_topk_blocks": 2048, "candidate_block_size": 8,
+            "rope_theta": 10000, "compress_rope_theta": 160000,
+        ]
+        for (name, value) in expected where text[name] as? Int != value {
+            throw MLXServiceError.loadFailed("Unsupported DeepSeek V4.1 Flash setting \(name), expected \(value).")
+        }
+        let layout = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: text))
+        guard text["engram_layer_ids"] as? [Int] == [1, 14],
+              text["kv_source_layer_ids"] as? [Int] == [2, 8, 14, 20],
+              text["index_source_layer_ids"] as? [Int] == [2, 8, 14, 20, 24, 28, 32, 36],
+              layout.layers.enumerated().allSatisfy({ i, layer in
+                  layer.compressionRatio == (i < 2 ? 0 : i < 20 ? 2 : 1)
+              }) else {
+            throw MLXServiceError.loadFailed("Unsupported DeepSeek V4.1 Flash layer schedule.")
+        }
+        return layout
+    }
+}

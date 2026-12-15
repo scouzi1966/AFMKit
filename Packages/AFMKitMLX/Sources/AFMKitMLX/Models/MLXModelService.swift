@@ -620,7 +620,7 @@ public final class MLXModelService:
 
     static func requiresSerialGeneration(canonicalModelType: String) -> Bool {
         switch canonicalModelType {
-        case "cohere2_moe", "muse_glimmer":
+        case "cohere2_moe", "muse_glimmer", "deepseek_v41":
             return true
         default:
             return false
@@ -2165,9 +2165,6 @@ public final class MLXModelService:
         guard !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MLXServiceError.invalidModel(rawModel)
         }
-        // Reject the known unsupported upstream snapshots before downloading
-        // their shards or replacing an already loaded model.
-        try AFMMLXModelArchitecture.preflightOfficialDeepseekV41Repository(modelID)
         stage?(.checkingCache)
 
         if let cached = withStateLock({ () -> (String, ModelContainer)? in
@@ -2422,7 +2419,9 @@ public final class MLXModelService:
         do {
             let loaded: ModelContainer
             var actualFactory = selectedFactory
-            if selectedFactory == .vlm {
+            if modelArchitecture.canonicalModelType == "deepseek_v41" {
+                loaded = try await DeepseekV41Model.load(directory: directory, configuration: config)
+            } else if selectedFactory == .vlm {
                 loaded = try await VLMModelFactory.shared.loadContainer(configuration: config)
             } else {
                 do {
@@ -2966,7 +2965,8 @@ public final class MLXModelService:
                 }
             }
             self.radixCache?.invalidateAll()
-            if self.enablePrefixCaching {
+            // V4.1 caches include request-local CED state and host token history.
+            if self.enablePrefixCaching && modelArchitecture.canonicalModelType != "deepseek_v41" {
                 self.radixCache = RadixTreeCache(
                     modelID: modelID,
                     maxEntries: 64,
@@ -3628,7 +3628,9 @@ public final class MLXModelService:
             tools: tools,
             isTextOnlyInput: self.isTextOnlyInput(messages)
         )
-        if lockFreeGenerationEligible {
+        // Disk-backed Engram can fail mid-decode. Keep the request cache
+        // reachable until generation joins so its error reaches the caller.
+        if lockFreeGenerationEligible && !withStateLock({ currentModelArchitecture?.canonicalModelType == "deepseek_v41" }) {
             var params = baseParameters
             params.computeLogprobs = false
             params.topLogprobsCount = 0
@@ -4269,6 +4271,7 @@ public final class MLXModelService:
                 throw error
             }
 
+            if let error = (generationCache.first as? V41Sequence)?.failure { throw error }
             if let tail = jsonStopFilter?.finish() { out += tail.map(\.text).joined() }
             Stream.gpu.synchronize()
             // Optional per-request GPU memory cleanup (gated to avoid throughput hit).
@@ -5509,6 +5512,7 @@ public final class MLXModelService:
                             generationTask.cancel()
                         }
                         await generationTask.value
+                        if let error = (generationCache.first as? V41Sequence)?.failure { throw error }
                         if !receivedCompletionInfo {
                             let fallbackGenerateTime = Date().timeIntervalSince(genStart)
                             streamScratch.streamStatPromptTokens = fullPromptTokenCount

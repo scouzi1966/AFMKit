@@ -69,6 +69,9 @@ Consumers select runtime products from that same package dependency:
 .product(name: "AFMKitMLXAudio", package: "AFMKit")
 ```
 
+[DeepSeek V4.1 Flash 1214](docs/DEEPSEEK_V41_FLASH.md) documents the native
+MLX text runtime, its checkpoint format, memory requirements and test fixtures.
+
 ## Generate music in a Swift app (experimental)
 
 Add the `AFMKitMusic` and `AFMKitMusicMLX` products from this package to a macOS 26+
