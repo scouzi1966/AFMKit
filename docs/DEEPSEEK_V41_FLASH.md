@@ -25,6 +25,19 @@ budgets. It treats marker strings embedded in user text as literal content.
 Image input, DSML tool calls, DSpark, prefix snapshots and converted
 quantizations are outside this implementation.
 
+### Prompt processing
+
+With the default settings the entire prompt goes through the encoder and
+decoder, with up to 512 tokens per chunk. AFM preserves explicit system
+messages and leaves a user-only prompt unchanged.
+
+For faster long prompts, set `AFM_V41_CED_PREFILL=1` before starting the
+server and use `--prefill-step-size 1024`. This option retains the global
+keys and index for every position at layer 20. Layers 20 through 39 run
+local attention and the feed-forward network only for the final 128 prompt
+tokens. It applies only to a fresh sequence. This is an approximation.
+Starting the decoder with empty local windows can change logits and answers.
+
 ## Implementation
 
 - The loader checks the Flash layout, data types, shapes and byte ranges
@@ -36,7 +49,8 @@ quantizations are outside this implementation.
   at layers 24, 28, 32 and 36. For long contexts layer 20 selects candidate
   blocks before later indexers select individual positions.
 - The four residual streams carry the pre-mix from the preceding sublayer.
-  The last FFN supplies the mix for the final normalization and FP32 head.
+  The last FFN supplies the mix for the final normalization. A Metal kernel
+  reads the original BF16 head and accumulates logits in FP32.
 - Engram at layers 1 and 14 uses the three preceding token IDs across chunk
   boundaries. Swift derives and checks the full compressed vocabulary map.
   Positional reads fetch the selected rows and scales from the original

@@ -21,6 +21,7 @@ final class V41Sequence: ArraysCache {
 final class DeepseekV41Model: Module, LanguageModel {
     private let weights: V41Weights
     private let engram: V41Engram
+    private let boundedPrefill = ProcessInfo.processInfo.environment["AFM_V41_CED_PREFILL"] == "1"
     static let contextLimit = 32768
     private static let width = 5120
     private static let epsilon: Float = 1e-20
@@ -61,6 +62,26 @@ final class DeepseekV41Model: Module, LanguageModel {
     func newCache(parameters: GenerateParameters?) -> [KVCache] { [V41Sequence()] }
     var consumesHostTokenIDs: Bool { true }
 
+    struct PrefillChunk {
+        let range: Range<Int>
+        let encoderOnly: Bool
+    }
+
+    /// Bounded replay is opt-in. The decoder starts with empty local windows
+    /// and the complete global bank. Never discard an existing decoder window.
+    static func prefillChunks(count: Int, offset: Int, step: Int?, bounded: Bool) -> [PrefillChunk] {
+        let split = bounded && offset == 0 ? max(0, count - 128) : 0
+        let limit = max(1, min(step ?? 512, split > 0 ? 1024 : 512))
+        var chunks = [PrefillChunk]()
+        var start = 0
+        while start < count {
+            let end = min(start + limit, start < split ? split : count)
+            chunks.append(PrefillChunk(range: start..<end, encoderOnly: start < split))
+            start = end
+        }
+        return chunks
+    }
+
     func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
         guard let sequence = cache.first as? V41Sequence, input.image == nil, input.video == nil else {
             throw MLXServiceError.loadFailed("DeepSeek V4.1 requires a single text sequence")
@@ -69,12 +90,13 @@ final class DeepseekV41Model: Module, LanguageModel {
         guard !ids.isEmpty, ids.count + sequence.offset <= Self.contextLimit else {
             throw MLXServiceError.loadFailed("DeepSeek V4.1 expects a prompt of 1 to 32768 tokens")
         }
-        let step = max(1, min(windowSize ?? 512, 512))
-        for start in stride(from: 0, to: ids.count, by: step) {
+        let chunks = Self.prefillChunks(count: ids.count, offset: sequence.offset,
+                                        step: windowSize, bounded: boundedPrefill)
+        for chunk in chunks {
             try Task.checkCancellation()
-            let end = min(start + step, ids.count)
-            let last = end == ids.count
-            let output = try forward(Array(ids[start..<end]), sequence: sequence, logits: last)
+            let last = chunk.range.upperBound == ids.count
+            let output = try forward(Array(ids[chunk.range]), sequence: sequence, logits: last,
+                                     encoderOnly: chunk.encoderOnly)
             if last { return .logits(LMOutput(logits: output)) }
             // Materialize the retained windows, including an odd pending
             // compression row, before the next chunk extends their graphs.
@@ -119,7 +141,8 @@ final class DeepseekV41Model: Module, LanguageModel {
         (streams.asType(.float32) * pre.expandedDimensions(axis: -1)).sum(axis: 1).asType(.bfloat16)
     }
 
-    private func forward(_ ids: [Int], sequence: V41Sequence, logits: Bool) throws -> MLXArray {
+    private func forward(_ ids: [Int], sequence: V41Sequence, logits: Bool,
+                         encoderOnly: Bool = false) throws -> MLXArray {
         guard !ids.isEmpty, ids.allSatisfy({ (0..<129280).contains($0) }),
               sequence.offset + ids.count <= Self.contextLimit else {
             throw MLXServiceError.loadFailed("Invalid token or DeepSeek V4.1 context limit exceeded")
@@ -127,15 +150,23 @@ final class DeepseekV41Model: Module, LanguageModel {
         let embedding = weights["embed.weight"].take(MLXArray(ids), axis: 0)
         var streams = broadcast(embedding.expandedDimensions(axis: 1), to: [ids.count, 4, Self.width])
         var pre = broadcast(identity, to: [ids.count, 4])
+        var previous: MLXArray?
         for (i, layer) in weights.layout.layers.enumerated() {
             let key = "layers.\(i)."
             if layer.engram != nil {
                 streams = try engram.apply(streams, layer: i, tokens: ids, history: sequence.history)
             }
-            // Unlike V4, each sublayer computes the *next* sublayer's pre-mix.
-            let attnMix = mix(streams, prefix: key + "hc_attn")
             let input = MLXFast.rmsNorm(collapse(streams, pre), weight: weights[key + "attn_norm.weight"],
                                         eps: Self.epsilon)
+            if encoderOnly && i == 20 {
+                // Every prefix token contributes to the decoder's shared KV
+                // and index. Queries and local windows start in the tail.
+                sequence.attention.compress(input, layer: i, ratio: layer.compressionRatio,
+                                            offset: sequence.offset, weights: weights)
+                break
+            }
+            // Unlike V4, each sublayer computes the *next* sublayer's pre-mix.
+            let attnMix = mix(streams, prefix: key + "hc_attn")
             let attention = v41Attention(input, layer: i, offset: sequence.offset,
                                          weights: weights, cache: sequence.attention)
             // Intermediate prefill chunks only need the final attention state.
@@ -148,12 +179,21 @@ final class DeepseekV41Model: Module, LanguageModel {
             streams = DeepseekV4Math.hcExpand4(blockOut: weights.moe(hidden, layer: i), residual: streams,
                 post: ffnMix.post, comb: ffnMix.comb, hiddenSize: Self.width)
             pre = ffnMix.pre
+            if ids.count >= 256 {
+                // Keep only two submitted layers in flight on large prompts.
+                asyncEval(streams, pre)
+                if let previous { MLX.eval(previous) }
+                previous = streams
+            } else if ids.count == 1 && (i.isMultiple(of: 4) || i == 13) {
+                // Overlap native graph construction and Engram reads with Metal.
+                asyncEval(streams, pre)
+            }
         }
         sequence.history = Array((sequence.history + ids).suffix(3))
         sequence.offset += ids.count
         guard logits else { return streams }
         let last = collapse(streams[(-1)...], pre[(-1)...])
         let norm = MLXFast.rmsNorm(last, weight: weights["norm.weight"], eps: Self.epsilon)
-        return weights.linear(norm.asType(.float32), "head").reshaped(1, 1, -1)
+        return V41Weights.projectHead(norm, weight: weights["head.weight"])
     }
 }

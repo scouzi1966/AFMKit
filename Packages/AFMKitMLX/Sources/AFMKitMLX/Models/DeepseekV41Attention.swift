@@ -205,7 +205,7 @@ enum V41AttentionMath {
     }
 }
 
-private extension V41AttentionCache {
+extension V41AttentionCache {
     func compress(
         _ x: MLXArray, layer: Int, ratio: Int, offset: Int, weights: V41Weights
     ) {
@@ -235,7 +235,7 @@ private extension V41AttentionCache {
         compressed[layer] = compressed[layer].map { concatenated([$0, newKV]) } ?? newKV
     }
 
-    func updateSelection(
+    fileprivate func updateSelection(
         _ x: MLXArray, qr: MLXArray, layer: Int, source: Int,
         offset: Int, layout: AFMDeepseekV41Layout.Layer, weights: V41Weights
     ) {

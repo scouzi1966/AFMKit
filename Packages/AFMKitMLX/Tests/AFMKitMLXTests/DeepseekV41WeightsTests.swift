@@ -4,6 +4,20 @@ import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41WeightsTests: XCTestCase {
+    func testHeadMatchesFP32AccumulationWithBF16Weights() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let width = 5120
+        let x = (arange(width).asType(.float32) % 19 - 9) / 16
+        let weight = ((arange(17 * width).asType(.float32) % 31 - 15) / 32)
+            .asType(.bfloat16).reshaped(17, width)
+        let actual = V41Weights.projectHead(x, weight: weight)
+        let expected = matmul(weight.asType(.float32), x)
+        XCTAssertEqual(actual.dtype, .float32)
+        XCTAssertEqual(actual.shape, [1, 1, 17])
+        XCTAssertEqual(actual.asArray(Float.self), expected.asArray(Float.self))
+        XCTAssertFalse(allClose(actual, actual.asType(.bfloat16).asType(.float32)).item(Bool.self))
+    }
+
     private func fixture(end: Int = 4) throws -> Data {
         let metadata: [String: Any] = [
             "layers.1.engram.embed.weight": [

@@ -255,7 +255,7 @@ final class V41Weights {
             if name.contains(".attn.wo_a.") {
                 value = value.reshaped(8, 1024, -1)
             }
-            if name.hasSuffix(".gate.weight") || name == "head.weight" {
+            if name.hasSuffix(".gate.weight") {
                 value = value.asType(.float32)
             }
             value.eval()
@@ -310,6 +310,33 @@ final class V41Weights {
             cacheConfiguration: true)[0]
     }
 
+    /// One SIMD group per vocabulary entry. Read the original BF16 weights
+    /// once without expanding a second 1.23 GiB per token. Keep FP32 logits.
+    private static let head = MLXFast.metalKernel(
+        name: "afm_v41_head",
+        inputNames: ["x", "weight"], outputNames: ["out"],
+        source: """
+            uint row = thread_position_in_grid.x / 32;
+            uint lane = thread_position_in_grid.x % 32;
+            auto input = reinterpret_cast<const device float4*>(x);
+            auto w = reinterpret_cast<const device bfloat4*>(weight) + row * 1280;
+            float4 accum = 0.0f;
+            for (uint i = lane; i < 1280; i += 32) {
+                accum = metal::fma(input[i], float4(w[i]), accum);
+            }
+            float total = simd_sum((accum.x + accum.y) + (accum.z + accum.w));
+            if (lane == 0) out[row] = total;
+            """
+    )
+
+    static func projectHead(_ x: MLXArray, weight: MLXArray) -> MLXArray {
+        precondition(x.size == 5120 && weight.ndim == 2 && weight.dim(1) == 5120 && weight.dtype == .bfloat16)
+        let rows = weight.dim(0)
+        return head([x.asType(.float32), weight], grid: (32 * rows, 1, 1),
+                    threadGroup: (256, 1, 1), outputShapes: [[1, 1, rows]], outputDTypes: [.float32],
+                    cacheConfiguration: true)[0]
+    }
+
     func linear(_ x: MLXArray, _ prefix: String) -> MLXArray {
         let weight = self[prefix + ".weight"]
         guard let scale = dense[prefix + ".scale"] else {
@@ -319,7 +346,10 @@ final class V41Weights {
     }
 
     static func projectFP8(_ x: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
-        let input = fp8(x)
+        projectRounded(fp8(x), weight: weight, scale: scale)
+    }
+
+    private static func projectRounded(_ input: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
         if weight.ndim == 3 {
             // Block-diagonal wo_a: eight independent [1024,4096] projections.
             let grouped = input.transposed(1, 0, 2)
@@ -373,7 +403,11 @@ final class V41Weights {
         if let inverse { routed = routed[inverse] }
         let sum = routed.reshaped(-1, 6, 5120).asType(.float32).sum(axis: 1)
         let shared = p + "shared_experts."
-        let sharedHidden = Self.swiglu(linear(x, shared + "w1"), linear(x, shared + "w3"))
+        func sharedProjection(_ name: String) -> MLXArray {
+            Self.projectRounded(rounded, weight: self[shared + name + ".weight"],
+                                scale: self[shared + name + ".scale"])
+        }
+        let sharedHidden = Self.swiglu(sharedProjection("w1"), sharedProjection("w3"))
         let sharedOutput = linear(sharedHidden.asType(.bfloat16), shared + "w2")
         return (sum + sharedOutput.asType(.float32)).asType(.bfloat16)
     }

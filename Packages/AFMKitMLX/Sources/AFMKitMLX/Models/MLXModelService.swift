@@ -8581,14 +8581,15 @@ public final class MLXModelService:
         }
         flushSystemParts()
 
-        // Preserve the Qwen Next model-owned prompt exactly. Its published
-        // reference path does not synthesize a system turn, and adding one
+        // Preserve the model-owned Qwen Next and DeepSeek V4.1 prompts.
+        // Their reference encoders do not synthesize a system turn. Adding one
         // changes both the token sequence and the model's first-token logits.
         // Keep the established compatibility default for existing families.
         let promptModelType = withStateLock {
             currentModelArchitecture?.canonicalModelType
         }
-        if !hasSystemMessage, promptModelType != "qwen4_exp", promptModelType != "qwen4_moe" {
+        if !hasSystemMessage, promptModelType != "qwen4_exp", promptModelType != "qwen4_moe",
+           promptModelType != "deepseek_v41" {
             chatMessages.insert(.system("You are a helpful assistant!"), at: 0)
         }
 

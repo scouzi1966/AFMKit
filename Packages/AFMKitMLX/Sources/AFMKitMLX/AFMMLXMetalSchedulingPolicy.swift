@@ -39,7 +39,9 @@ public enum AFMMLXMetalSchedulingPolicy {
             return AFMMLXMetalSchedulingLimits(
                 maxOperationsPerBuffer: 128, maxMegabytesPerBuffer: 512)
         }
-        guard canonicalModelType == "deepseek_v4" else { return nil }
+        guard canonicalModelType == "deepseek_v4" ||
+              (canonicalModelType == "deepseek_v41" && processorBrand.localizedCaseInsensitiveContains("M3 Ultra"))
+        else { return nil }
         return AFMMLXMetalSchedulingLimits(
             maxOperationsPerBuffer: 200,
             maxMegabytesPerBuffer: 100_000)

@@ -17,6 +17,19 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_OPS_PER_BUFFER": "75"]))
     }
 
+    func testDeepSeekV41M3UltraBufferLimitsPreserveOverrides() {
+        func limits(_ chip: String, _ env: [String: String] = [:]) -> AFMMLXMetalSchedulingLimits? {
+            AFMMLXMetalSchedulingPolicy.recommendedLimits(
+                canonicalModelType: "deepseek_v41", processorBrand: chip, environment: env)
+        }
+        XCTAssertEqual(limits("Apple M3 Ultra"), AFMMLXMetalSchedulingLimits(
+            maxOperationsPerBuffer: 200, maxMegabytesPerBuffer: 100_000))
+        XCTAssertNil(limits("Apple M3 Max"))
+        XCTAssertNil(limits("Apple M2 Ultra"))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_MB_PER_BUFFER": "100"]))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_OPS_PER_BUFFER": "75"]))
+    }
+
     func testDeepSeekV4UltraUsesMeasuredMetalSchedulingLimits() {
         XCTAssertEqual(
             AFMMLXMetalSchedulingPolicy.recommendedLimits(

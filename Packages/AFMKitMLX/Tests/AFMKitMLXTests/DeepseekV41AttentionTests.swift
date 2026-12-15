@@ -7,6 +7,26 @@ final class DeepseekV41AttentionTests: XCTestCase {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
     }
 
+    func testBoundedReplayCoversAllTokensAndKeepsTheFullDecoderTail() {
+        for count in [1, 127, 128, 129, 513, 1153, 16530, 32768] {
+            for step in [63, 512, 1024, 4096] {
+                let chunks = DeepseekV41Model.prefillChunks(count: count, offset: 0, step: step, bounded: true)
+                XCTAssertEqual(chunks.flatMap { $0.range }, Array(0..<count))
+                XCTAssertTrue(chunks.allSatisfy { $0.range.count <= min(step, 1024) })
+                let tail = chunks.filter { !$0.encoderOnly }.flatMap { $0.range }
+                XCTAssertEqual(tail, Array(max(0, count - 128)..<count))
+            }
+        }
+    }
+
+    func testDefaultAndContinuingSequencesKeepAllDecoderPositions() {
+        for (offset, enabled) in [(0, false), (7, true)] {
+            let chunks = DeepseekV41Model.prefillChunks(count: 1025, offset: offset, step: nil, bounded: enabled)
+            XCTAssertEqual(chunks.map { $0.range }, [0..<512, 512..<1024, 1024..<1025])
+            XCTAssertFalse(chunks.contains { $0.encoderOnly })
+        }
+    }
+
     func testPartialCompressionCarriesOnlyUnpairedRowsByLayer() throws {
         let state = V41AttentionCache()
         func rows(_ start: Int, _ end: Int, _ layer: Int) -> MLXArray? {
