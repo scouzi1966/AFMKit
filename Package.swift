@@ -152,7 +152,7 @@ let releaseDependencyPins: [Package.Dependency] = [
 // compile only the products required by the MLX runtime. The exact package pins
 // above remain audited against Package.resolved by the release dependency gate.
 let dwarfStarReleaseGraphProductPins: [Target.Dependency] = [
-    .product(name: "AsyncHTTPClient", package: "async-http-client"),
+    .product(name: "AsyncHTTPClient", package: "async-http-client", condition: .when(traits: ["Xet"])),
     .product(name: "EventSource", package: "eventsource"),
     .product(name: "Algorithms", package: "swift-algorithms"),
     .product(name: "ArgumentParser", package: "swift-argument-parser"),
@@ -171,7 +171,7 @@ let dwarfStarReleaseGraphProductPins: [Target.Dependency] = [
     .product(name: "NIOCore", package: "swift-nio"),
     .product(name: "NIOExtras", package: "swift-nio-extras"),
     .product(name: "NIOHTTP2", package: "swift-nio-http2"),
-    .product(name: "NIOSSL", package: "swift-nio-ssl"),
+    .product(name: "NIOSSL", package: "swift-nio-ssl", condition: .when(traits: ["Xet"])),
     .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
     .product(name: "Numerics", package: "swift-numerics"),
     .product(name: "ServiceContextModule", package: "swift-service-context"),
@@ -430,7 +430,7 @@ var targets: [Target] = [
         dependencies: [
             "AFMKitCore", "CDwarfStar", "AFMKitDwarfStarReleaseGraph",
             .product(name: "HuggingFace", package: "swift-huggingface"),
-            .product(name: "Xet", package: "swift-xet")
+            .product(name: "Xet", package: "swift-xet", condition: .when(traits: ["Xet"]))
         ],
         path: "Packages/AFMKitDwarfStar/Sources/AFMKitDwarfStar",
         resources: [.copy("../../vendor/ds4/metal")]
@@ -486,9 +486,15 @@ let package = Package(
     name: "AFMKit",
     platforms: [.macOS("26.0"), .iOS("16.0")],
     products: products,
+    traits: [
+        .default(enabledTraits: ["Xet"]),
+        .trait(name: "Xet", description: "Use Hugging Face Xet for accelerated downloads with HTTPS fallback.")
+    ],
     dependencies: [
         .package(url: "https://github.com/huggingface/swift-transformers", exact: "1.3.3"),
-        .package(url: "https://github.com/huggingface/swift-huggingface.git", exact: "0.9.0", traits: ["Xet"]),
+        .package(url: "https://github.com/huggingface/swift-huggingface.git", exact: "0.9.0", traits: [
+            .trait(name: "Xet", condition: .when(traits: ["Xet"]))
+        ]),
         .package(url: "https://github.com/huggingface/swift-xet.git", exact: "0.2.3")
     ] + releaseDependencyPins,
     targets: targets,
