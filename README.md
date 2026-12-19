@@ -48,7 +48,18 @@ A Core-only consumer needs only the public root package:
 .package(url: "https://github.com/scouzi1966/AFMKit.git", exact: "0.1.0")
 ```
 
-The `Xet` package trait is enabled by default. Applications that only use local models or prefer HTTPS downloads can use `traits: []` on the AFMKit dependency with SwiftPM 6.1 or later. MLX and DwarfStar use their LFS paths in this configuration. Another dependency can independently enable Hugging Face’s Xet trait, so inspect the final executable when packaging matters.
+Starting in 0.1.18, the `Xet` trait is enabled by default. To use HTTPS
+downloads through Git LFS for MLX and DwarfStar, disable the default traits
+in the consuming Swift 6.1+ package.
+
+```swift
+.package(url: "https://github.com/scouzi1966/AFMKit.git", exact: "0.1.18", traits: [])
+```
+
+SwiftPM can still resolve the pinned Xet packages. Other dependencies can
+also enable Hugging Face’s Xet trait, so check the final app’s linked code
+when packaging matters. Run `Scripts/check-xet-trait.sh` to compare both
+configurations in an isolated consumer.
 
 Consumers select runtime products from that same package dependency:
 

@@ -148,7 +148,8 @@ let releaseDependencyPins: [Package.Dependency] = [
 ]
 
 // DwarfStar still uses a compatibility target to keep its complete release graph
-// reachable. AFMKitMLX intentionally does not: downstream MLX consumers should
+// reachable by default. X509, NIOSSL and AsyncHTTPClient each pull BoringSSL
+// into that target, so gate all three with Xet. Downstream MLX consumers should
 // compile only the products required by the MLX runtime. The exact package pins
 // above remain audited against Package.resolved by the release dependency gate.
 let dwarfStarReleaseGraphProductPins: [Target.Dependency] = [
@@ -159,7 +160,7 @@ let dwarfStarReleaseGraphProductPins: [Target.Dependency] = [
     .product(name: "SwiftASN1", package: "swift-asn1"),
     .product(name: "AsyncAlgorithms", package: "swift-async-algorithms"),
     .product(name: "Atomics", package: "swift-atomics"),
-    .product(name: "X509", package: "swift-certificates"),
+    .product(name: "X509", package: "swift-certificates", condition: .when(traits: ["Xet"])),
     .product(name: "Collections", package: "swift-collections"),
     .product(name: "Configuration", package: "swift-configuration"),
     .product(name: "Crypto", package: "swift-crypto"),
