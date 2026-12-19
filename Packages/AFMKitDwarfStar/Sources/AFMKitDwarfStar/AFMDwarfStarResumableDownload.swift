@@ -1,7 +1,9 @@
 import Foundation
 import CryptoKit
 import HuggingFace
+#if Xet
 import Xet
+#endif
 
 struct AFMDwarfStarXetMetadata: Sendable {
     let fileID: String?
@@ -68,6 +70,7 @@ enum AFMDwarfStarResumableDownload {
             expectedSHA256: linkedEtag)
     }
 
+    #if Xet
     static func downloadXetRange(
         metadata: AFMDwarfStarXetMetadata,
         repositoryID: String,
@@ -100,6 +103,7 @@ enum AFMDwarfStarResumableDownload {
                 to: segmentURL)
         }
     }
+    #endif
 
     static func downloadLFSRange(
         repositoryID: String,

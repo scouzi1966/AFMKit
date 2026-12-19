@@ -163,12 +163,17 @@ public struct AFMDwarfStarHubResolver: Sendable {
                 expectedSHA256: listedSHA256)
         }
         let aggregate = Progress(totalUnitCount: xetMetadata.expectedBytes)
+        #if Xet
+        let initialTransport = "xet"
+        #else
+        let initialTransport = "lfs"
+        #endif
         let file = AFMDownloadProgressUserInfo.File(
             path: entry.path,
             expectedBytes: xetMetadata.expectedBytes,
             destination: nil,
             progress: Progress(totalUnitCount: xetMetadata.expectedBytes),
-            transport: "xet")
+            transport: initialTransport)
         let monitor = Task {
             while !Task.isCancelled {
                 let persisted = AFMDwarfStarResumableDownload.fileSize(partial)
@@ -194,6 +199,7 @@ public struct AFMDwarfStarHubResolver: Sendable {
             print("Resuming cached partial: \(ByteCountFormatter.string(fromByteCount: offset, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: xetMetadata.expectedBytes, countStyle: .file))")
         }
 
+        #if Xet
         let maximumXetAttempts = 4
         var lastXetError: Error?
         if xetMetadata.fileID != nil {
@@ -242,11 +248,14 @@ public struct AFMDwarfStarHubResolver: Sendable {
         } else {
             lastXetError = AFMDwarfStarDownloadError.missingXetMetadata(entry.path)
         }
+        #endif
 
         if offset < xetMetadata.expectedBytes {
+            #if Xet
             file.setTransport("xet-fallback-lfs")
             let detail = lastXetError.map(AFMDwarfStarResumableDownload.detailedError) ?? "unknown Xet failure"
             print("Hugging Face transport fallback: Xet exhausted at \(offset)/\(xetMetadata.expectedBytes) bytes: \(detail); continuing with cache-local LFS")
+            #endif
             try await AFMDwarfStarResumableDownload.downloadLFSRange(
                 repositoryID: repositoryID,
                 revision: revision,

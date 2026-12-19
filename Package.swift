@@ -148,18 +148,19 @@ let releaseDependencyPins: [Package.Dependency] = [
 ]
 
 // DwarfStar still uses a compatibility target to keep its complete release graph
-// reachable. AFMKitMLX intentionally does not: downstream MLX consumers should
+// reachable by default. X509, NIOSSL and AsyncHTTPClient each pull BoringSSL
+// into that target, so gate all three with Xet. Downstream MLX consumers should
 // compile only the products required by the MLX runtime. The exact package pins
 // above remain audited against Package.resolved by the release dependency gate.
 let dwarfStarReleaseGraphProductPins: [Target.Dependency] = [
-    .product(name: "AsyncHTTPClient", package: "async-http-client"),
+    .product(name: "AsyncHTTPClient", package: "async-http-client", condition: .when(traits: ["Xet"])),
     .product(name: "EventSource", package: "eventsource"),
     .product(name: "Algorithms", package: "swift-algorithms"),
     .product(name: "ArgumentParser", package: "swift-argument-parser"),
     .product(name: "SwiftASN1", package: "swift-asn1"),
     .product(name: "AsyncAlgorithms", package: "swift-async-algorithms"),
     .product(name: "Atomics", package: "swift-atomics"),
-    .product(name: "X509", package: "swift-certificates"),
+    .product(name: "X509", package: "swift-certificates", condition: .when(traits: ["Xet"])),
     .product(name: "Collections", package: "swift-collections"),
     .product(name: "Configuration", package: "swift-configuration"),
     .product(name: "Crypto", package: "swift-crypto"),
@@ -171,7 +172,7 @@ let dwarfStarReleaseGraphProductPins: [Target.Dependency] = [
     .product(name: "NIOCore", package: "swift-nio"),
     .product(name: "NIOExtras", package: "swift-nio-extras"),
     .product(name: "NIOHTTP2", package: "swift-nio-http2"),
-    .product(name: "NIOSSL", package: "swift-nio-ssl"),
+    .product(name: "NIOSSL", package: "swift-nio-ssl", condition: .when(traits: ["Xet"])),
     .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
     .product(name: "Numerics", package: "swift-numerics"),
     .product(name: "ServiceContextModule", package: "swift-service-context"),
@@ -430,7 +431,7 @@ var targets: [Target] = [
         dependencies: [
             "AFMKitCore", "CDwarfStar", "AFMKitDwarfStarReleaseGraph",
             .product(name: "HuggingFace", package: "swift-huggingface"),
-            .product(name: "Xet", package: "swift-xet")
+            .product(name: "Xet", package: "swift-xet", condition: .when(traits: ["Xet"]))
         ],
         path: "Packages/AFMKitDwarfStar/Sources/AFMKitDwarfStar",
         resources: [.copy("../../vendor/ds4/metal")]
@@ -486,9 +487,15 @@ let package = Package(
     name: "AFMKit",
     platforms: [.macOS("26.0"), .iOS("16.0")],
     products: products,
+    traits: [
+        .default(enabledTraits: ["Xet"]),
+        .trait(name: "Xet", description: "Use Hugging Face Xet for accelerated downloads with HTTPS fallback.")
+    ],
     dependencies: [
         .package(url: "https://github.com/huggingface/swift-transformers", exact: "1.3.3"),
-        .package(url: "https://github.com/huggingface/swift-huggingface.git", exact: "0.9.0", traits: ["Xet"]),
+        .package(url: "https://github.com/huggingface/swift-huggingface.git", exact: "0.9.0", traits: [
+            .trait(name: "Xet", condition: .when(traits: ["Xet"]))
+        ]),
         .package(url: "https://github.com/huggingface/swift-xet.git", exact: "0.2.3")
     ] + releaseDependencyPins,
     targets: targets,

@@ -7391,7 +7391,11 @@ public final class MLXModelService:
                 patterns.contains { fnmatch($0, entry.path, 0) == 0 }
             }
             if let revision, !manifest.isEmpty {
+                #if Xet
                 print("Hugging Face transport: explicit (small=LFS, large=Xet-first with LFS fallback)")
+                #else
+                print("Hugging Face transport: LFS")
+                #endif
                 try await downloadManifest(
                     manifest,
                     repoID: repoID,
@@ -7451,8 +7455,12 @@ public final class MLXModelService:
         defer { monitor.cancel() }
 
         let indexed = Array(zip(entries.indices, entries))
+        #if Xet
         let lfsEntries = indexed.filter { ($0.1.size ?? 0) < 16 * 1024 * 1024 }
         let xetEntries = indexed.filter { ($0.1.size ?? 0) >= 16 * 1024 * 1024 }
+        #else
+        let lfsEntries = indexed
+        #endif
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             var active = 0
@@ -7495,6 +7503,7 @@ public final class MLXModelService:
             for try await _ in group {}
         }
 
+        #if Xet
         // Large files are processed sequentially while each Xet transfer uses
         // its own parallel CAS fetches. Try Xet explicitly so logs/progress can
         // report the transport that actually succeeded; fall back to LFS only
@@ -7548,6 +7557,7 @@ public final class MLXModelService:
                 throw MLXServiceError.downloadFailed("\(entry.path): \(error.localizedDescription)")
             }
         }
+        #endif
         AFMDownloadProgressUserInfo.enrich(aggregate, files: files)
         progressHandler?(aggregate)
     }
