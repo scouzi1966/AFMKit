@@ -597,6 +597,11 @@ public final class AFMMLXModel: AFMModel, AFMTextTokenizing, AFMPrewarmableModel
                         tools: tools,
                         preserveReasoningMarkers: preserveJSONMarkers
                     )
+                    // AFMServer consumes raw Muse recipients for its own SSE,
+                    // stop-sequence and raw-output handling. Parse them once.
+                    if request.metadata["preserveMuseChannels"] != .bool(true) {
+                        translator.responseChannelFormat = service.responseChannelFormat
+                    }
                     let streamService = service
                     var rawToolFallback = AFMMLXRawToolStreamFallback(
                         isEnabled: !streamService.toolCallParserDisabled,
@@ -1065,7 +1070,8 @@ public enum AFMMLXModelDescriptor {
             "qwen3", "deepseek-r", "glm-4", "glm-5", "kimi", "qwq",
             "marco-o1", "skywork-o1", "ling-", "nemotron", "minimax", "gpt-oss"
         ]
-        if templates.contains(where: { $0.contains("<think>") })
+        if canonicalModelType == "muse_glimmer"
+            || templates.contains(where: { $0.contains("<think>") })
             || (canonicalModelType == "apertus" && templates.contains(where: {
                 $0.contains("<|inner_prefix|>") && $0.contains("<|inner_suffix|>")
             }))

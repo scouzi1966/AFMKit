@@ -742,6 +742,24 @@ final class AFMMLXProviderTests: XCTestCase {
         XCTAssertEqual(result.content, "ok")
     }
 
+    func testMuseGlimmer15DescriptorPreservesContextAndChannelCapabilities() throws {
+        let root = try makeModelCache(
+            config: [
+                "model_type": "muse_glimmer",
+                "text_config": ["max_position_embeddings": 1_048_576],
+                "vision_config": ["use_ij_pos_encoding": true]
+            ],
+            standaloneChatTemplate: "{% if tools %}<atem:function_calls>{% endif %}to=self<|message|>")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let descriptor = AFMMLXModelDescriptor.describe(
+            modelID: "test/model", resolver: MLXCacheResolver(cacheRoot: root))
+        XCTAssertEqual(descriptor.contextWindow, 1_048_576)
+        XCTAssertTrue(descriptor.capabilities.contains(.vision))
+        XCTAssertTrue(descriptor.capabilities.contains(.reasoning))
+        XCTAssertTrue(descriptor.capabilities.contains(.toolCalling))
+        XCTAssertFalse(descriptor.capabilities.contains(.speculativeDecoding))
+    }
+
     func testApertusDescriptorAdvertisesNativeReasoningWithoutVision() throws {
         let root = try makeModelCache(
             config: ["model_type": "apertus", "max_position_embeddings": 65_536],

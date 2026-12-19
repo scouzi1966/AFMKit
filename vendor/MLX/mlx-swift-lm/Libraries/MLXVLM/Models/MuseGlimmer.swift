@@ -151,6 +151,7 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
     public let mergeSize: Int
     public let positionEmbeddingHeight: Int
     public let positionEmbeddingWidth: Int
+    public let useIJPositionEncoding: Bool
     public let layerNormEps: Float
     public var ropeTheta: Float { ropeParameters?["rope_theta"]?.asFloat() ?? 10_000.0 }
 
@@ -170,6 +171,7 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
         case mergeSize = "merge_size"
         case positionEmbeddingHeight = "pos_emb_height"
         case positionEmbeddingWidth = "pos_emb_width"
+        case useIJPositionEncoding = "use_ij_pos_encoding"
         case layerNormEps = "layer_norm_eps"
         case layerTypes = "layer_types"
         case ropeParameters = "rope_parameters"
@@ -194,6 +196,8 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .positionEmbeddingHeight) ?? 32
         self.positionEmbeddingWidth =
             try container.decodeIfPresent(Int.self, forKey: .positionEmbeddingWidth) ?? 32
+        self.useIJPositionEncoding =
+            try container.decodeIfPresent(Bool.self, forKey: .useIJPositionEncoding) ?? false
         self.layerNormEps =
             try container.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-5
 
@@ -701,7 +705,7 @@ func museFusedSDPA(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, scale: Float) ->
 /// `lookup` performs the table gather, so the caller can hand in an `Embedding`
 /// module (the model) or index a raw array (the tests).
 func museInterpolatedPositionEmbeddings(
-    grid: [THW], side: Int, lookup: (MLXArray) -> MLXArray
+    grid: [THW], side: Int, useIJPositionEncoding: Bool, lookup: (MLXArray) -> MLXArray
 ) -> MLXArray {
     let total = grid.reduce(0) { $0 + $1.product }
     var indices = [Int32](repeating: 0, count: 4 * total)
@@ -728,7 +732,10 @@ func museInterpolatedPositionEmbeddings(
 
     var cursor = 0
     for frame in grid {
-        let (t, h, w) = (frame.t, frame.h, frame.w)
+        // Glimmer 1.5 samples the learned table in row-major (ij) order.
+        // The original xy meshgrid interchanges axes only for this lookup.
+        let t = frame.t
+        let (h, w) = useIJPositionEncoding ? (frame.h, frame.w) : (frame.w, frame.h)
         let (h0, h1, dh, validH0, validH1) = axis(h)
         let (w0, w1, dw, validW0, validW1) = axis(w)
         let frameCount = h * w
@@ -810,6 +817,7 @@ private class MuseGlimmerPatchEmbedder: Module {
     @ModuleInfo(key: "position_embedding_table") var positionEmbeddingTable: Embedding
 
     let side: Int
+    let useIJPositionEncoding: Bool
 
     init(_ config: MuseGlimmerVisionConfiguration) {
         let patchDim = config.patchTemporal * 3 * config.patchSize * config.patchSize
@@ -818,12 +826,15 @@ private class MuseGlimmerPatchEmbedder: Module {
             embeddingCount: config.positionEmbeddingHeight * config.positionEmbeddingWidth,
             dimensions: config.hiddenSize)
         self.side = config.positionEmbeddingHeight
+        self.useIJPositionEncoding = config.useIJPositionEncoding
         super.init()
     }
 
     func callAsFunction(_ pixelValues: MLXArray, grid: [THW]) -> MLXArray {
         let embeddings = patchEmbedding(pixelValues)
-        let positions = museInterpolatedPositionEmbeddings(grid: grid, side: side) {
+        let positions = museInterpolatedPositionEmbeddings(
+            grid: grid, side: side, useIJPositionEncoding: useIJPositionEncoding
+        ) {
             positionEmbeddingTable($0)
         }.asType(embeddings.dtype)
         return embeddings + positions
@@ -1182,6 +1193,18 @@ extension MuseGlimmer: LoRAModel {
 
 // MARK: - Processor
 
+/// Preserve structured ATEM calls and named tool results. Only media turns
+/// need the multipart content that the image processor expands into patches.
+struct MuseGlimmerMessageGenerator: MessageGenerator {
+    func generate(message: Chat.Message) -> MLXLMCommon.Message {
+        var result = DefaultMessageGenerator().generate(message: message)
+        if !message.images.isEmpty || !message.videos.isEmpty {
+            result["content"] = Qwen2VLMessageGenerator().generate(message: message)["content"]
+        }
+        return result
+    }
+}
+
 public struct MuseGlimmerProcessorConfiguration: Codable, Sendable {
     public struct ImageProcessor: Codable, Sendable {
         public let patchSize: Int
@@ -1399,7 +1422,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         // a video execution path that cannot produce corresponding features.
         guard input.videos.isEmpty else { throw VLMError.videoNotSupported("Muse Glimmer") }
 
-        let messages = Qwen2VLMessageGenerator().generate(from: input)
+        let messages = MuseGlimmerMessageGenerator().generate(from: input)
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages, tools: input.tools, additionalContext: input.additionalContext)
 

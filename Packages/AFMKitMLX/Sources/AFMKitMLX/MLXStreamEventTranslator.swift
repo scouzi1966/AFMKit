@@ -26,6 +26,9 @@ public struct MLXStreamEventTranslator {
     private var cachedInputTokens = 0
     private var completionTokens = 0
     private var stoppedBySequence = false
+    var responseChannelFormat: AFMMLXResponseChannelFormat = .none
+    private enum MuseRecipient { case header, reasoning, commentary, user, tool, done }
+    private var museRecipient: MuseRecipient = .header
 
     public init(
         thinkStartTag: String?,
@@ -120,7 +123,7 @@ public struct MLXStreamEventTranslator {
     }
 
     public mutating func finish() -> [AFMGenerationEvent] {
-        var events = flushTextBuffer()
+        var events = responseChannelFormat == .muse ? museEvents(finishing: true) : flushTextBuffer()
         if let segments = jsonFramer?.finish() {
             for segment in segments where !segment.isDelimiter {
                 append(segment.text, to: &events, reasoning: segment.isReasoning)
@@ -145,6 +148,11 @@ public struct MLXStreamEventTranslator {
         guard !chunk.text.isEmpty else { return [] }
         let tokenCount = chunk.generatedTokenCountOverride
             ?? max(1, chunk.logprobs?.count ?? 1)
+        if responseChannelFormat == .muse {
+            textBuffer += chunk.text
+            bufferedTokenCount += tokenCount
+            return museEvents(finishing: false)
+        }
         if let segments = jsonFramer?.consume(chunk.text) {
             bufferedTokenCount += tokenCount
             var events: [AFMGenerationEvent] = []
@@ -179,6 +187,48 @@ public struct MLXStreamEventTranslator {
             append(String(textBuffer[..<end]), to: &events)
             textBuffer = String(textBuffer[end...])
             break
+        }
+        return events
+    }
+
+    // Muse can emit several messages in one generation. The first header
+    // starts at "to=" because the prompt already includes the assistant role.
+    private mutating func museEvents(finishing: Bool) -> [AFMGenerationEvent] {
+        var events: [AFMGenerationEvent] = []
+        let boundaries = ["<|eom|>", "<|eot|>", "<|return|>"]
+        while !textBuffer.isEmpty {
+            switch museRecipient {
+            case .done:
+                textBuffer = ""
+                return events
+            case .header:
+                guard let header = textBuffer.range(of: "<|message|>") else { return events }
+                let destination = textBuffer[..<header.lowerBound].split(separator: " ").last
+                switch destination {
+                case "to=self": museRecipient = .reasoning
+                case "to=commentary": museRecipient = .commentary
+                case "to=user", "to=assistant": museRecipient = .user
+                default: museRecipient = .tool
+                }
+                textBuffer.removeSubrange(..<header.upperBound)
+            default:
+                let marker = boundaries.compactMap { textBuffer.range(of: $0) }
+                    .min { $0.lowerBound < $1.lowerBound }
+                let retained = marker == nil && !finishing
+                    ? boundaries.map { partialSuffixLength(in: textBuffer, matching: $0) }.max() ?? 0 : 0
+                let end = marker?.lowerBound ?? textBuffer.index(textBuffer.endIndex, offsetBy: -retained)
+                if museRecipient != .tool {
+                    let separator = museRecipient == .commentary && marker != nil ? "\n\n" : ""
+                    append(String(textBuffer[..<end]) + separator, to: &events,
+                           reasoning: museRecipient == .reasoning)
+                }
+                guard let marker else {
+                    textBuffer.removeSubrange(..<end)
+                    return events
+                }
+                museRecipient = textBuffer[marker] == "<|eom|>" ? .header : .done
+                textBuffer.removeSubrange(..<marker.upperBound)
+            }
         }
         return events
     }

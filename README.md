@@ -157,6 +157,19 @@ Scripts/test-api-gate.sh
 Scripts/check-api-baselines.sh
 ```
 
+### Muse Glimmer 1.5
+
+Use the [MLX 4-bit checkpoint](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit)
+for text and image input. The `muse_glimmer` vision factory also handles
+text-only requests. Glimmer 1.5 selects row-major image positions with
+`vision_config.use_ij_pos_encoding`. The original Glimmer grid uses xy order.
+
+The 1.5 template accepts `reasoning_effort` values `low`, `medium`, `high` and
+`xhigh`. Omitting effort preserves its default. Disabling thinking selects
+`low`, since this checkpoint always reasons. The provider separates reasoning
+from user-visible text and retains structured ATEM calls and named tool results.
+Video input and speculative decoding are outside this integration.
+
 ### GLM-5.3-Flash checkpoint note
 
 The vendored MLX Swift runtime includes text-generation support for
