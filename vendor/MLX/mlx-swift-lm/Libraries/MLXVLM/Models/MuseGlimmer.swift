@@ -260,6 +260,57 @@ public struct MuseGlimmerConfiguration: Codable, Sendable {
 
 // MARK: - Norms
 
+// One threadgroup per Glimmer 30B row. Match the four-element partial sums
+// used by MLX's row reduction, then apply the centered weight in fp32. The
+// post norms round to BF16 before adding the residual, just like the graph.
+enum MuseCenteredNormKernel {
+    private static let supported = HardwareInfo.isModelOwnedCompiledDecodeSupported
+    private static let kernel = MLXFast.metalKernel(
+        name: "muse_centered_rms", inputNames: ["x", "w", "eps", "skip"],
+        outputNames: ["y"], source: """
+            constexpr uint width = 6656;
+            uint tid = thread_position_in_threadgroup.x;
+            uint row = threadgroup_position_in_grid.y * width;
+            uint lane = thread_index_in_simdgroup;
+            threadgroup float sums[32];
+            float acc = 0.0f;
+            for (uint j = tid * 4; j < width; j += 4096) {
+                for (uint k = 0; k < 4; ++k) {
+                    float v = float(x[row + j + k]);
+                    acc += v * v;
+                }
+            }
+            float partial = simd_sum(acc);
+            if (lane == 0) sums[simdgroup_index_in_threadgroup] = partial;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float mean = simd_sum(sums[lane]) * (1.0f / width);
+            float inv = metal::precise::rsqrt(mean + eps);
+            for (uint j = tid * 4; j < width; j += 4096) {
+                for (uint k = 0; k < 4; ++k) {
+                    uint i = row + j + k;
+                    T scaled = T((float(x[i]) * inv) * (1.0f + float(w[j + k])));
+                    y[i] = AddResidual ? T(skip[i] + scaled) : scaled;
+                }
+            }
+            """)
+
+    static func apply(
+        _ x: MLXArray, weight: MLXArray, eps: Float, residual: MLXArray?
+    ) -> MLXArray? {
+        guard supported, x.dtype == .bfloat16, weight.dtype == x.dtype,
+              x.dim(-1) == 6656, weight.shape == [6656], x.size > 0,
+              residual.map({ $0.dtype == x.dtype && $0.shape == x.shape }) ?? true,
+              Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        return kernel(
+            [x, weight, MLXArray(eps), residual ?? x],
+            template: [("T", x.dtype), ("AddResidual", residual != nil)],
+            grid: (1024, x.size / 6656, 1), threadGroup: (1024, 1, 1),
+            outputShapes: [x.shape], outputDTypes: [x.dtype])[0]
+    }
+}
+
+
 /// RMS norm with no learnable scale — `mx.fast.rms_norm(x, None, eps)`.
 ///
 /// Holds no `MLXArray`, so it contributes no parameters. That matters: the
@@ -297,18 +348,25 @@ private class MuseCenteredRMSNorm: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let dtype = x.dtype
         let f = x.asType(.float32)
         let variance = mean(f * f, axis: -1, keepDims: true)
-        var out = f * rsqrt(variance + eps)
-        out = out * (1.0 + weight.asType(.float32))
-        return out.asType(dtype)
+        let out = f * rsqrt(variance + eps) * (1.0 + weight.asType(.float32))
+        return out.asType(x.dtype)
+    }
+
+    func normalized(_ x: MLXArray, residual: MLXArray? = nil, inference: Bool) -> MLXArray {
+        if inference, let fast = MuseCenteredNormKernel.apply(x, weight: weight, eps: eps, residual: residual) {
+            return fast
+        }
+        let output = self(x)
+        return residual.map { $0 + output } ?? output
     }
 }
 
 // MARK: - Text tower
 
-private class MuseGlimmerTextMLP: Module, UnaryLayer {
+private class MuseGlimmerTextMLP: Module {
+    let projections = AffineQuantizedProjectionFusionCache()
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
@@ -322,12 +380,16 @@ private class MuseGlimmerTextMLP: Module, UnaryLayer {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+    func callAsFunction(_ x: MLXArray, inference: Bool) -> MLXArray {
+        if inference, x.dim(1) == 1, let pair = projections.project(x) {
+            return downProj(silu(pair[0]) * pair[1])
+        }
+        return downProj(silu(gateProj(x)) * upProj(x))
     }
 }
 
 private class MuseGlimmerTextAttention: Module {
+    let projections = AffineQuantizedProjectionFusionCache()
     @ModuleInfo(key: "q_proj") var queryProj: Linear
     @ModuleInfo(key: "k_proj") var keyProj: Linear
     @ModuleInfo(key: "v_proj") var valueProj: Linear
@@ -392,13 +454,21 @@ private class MuseGlimmerTextAttention: Module {
     func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        tailOnly: Bool
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
+        // In the final full-attention block, all K/V positions are still
+        // needed for future tokens. Only the tail needs queries and gates.
+        let queryInput = tailOnly ? x[0..., (-32)..., 0...] : x
+        let queryCount = queryInput.dim(1)
 
-        var queries = queryProj(x).reshaped(batch, length, heads, headDimensions)
-        var keys = keyProj(x).reshaped(batch, length, kvHeads, headDimensions)
-        var values = valueProj(x).reshaped(batch, length, kvHeads, headDimensions)
+        // Only single-token decode benefits from the larger matrix-vector
+        // product. Keep the independent, contiguous projections for prefill.
+        let parts = length == 1 && cache != nil ? projections.project(x) : nil
+        var queries = (parts?[0] ?? queryProj(queryInput)).reshaped(batch, queryCount, heads, headDimensions)
+        var keys = (parts?[1] ?? keyProj(x)).reshaped(batch, length, kvHeads, headDimensions)
+        var values = (parts?[2] ?? valueProj(x)).reshaped(batch, length, kvHeads, headDimensions)
 
         queries = (qkNorm(queries) * qkScaleFactor).transposed(0, 2, 1, 3)
         keys = qkNorm(keys).transposed(0, 2, 1, 3)
@@ -418,10 +488,10 @@ private class MuseGlimmerTextAttention: Module {
             scale: scale,
             mask: mask
         )
-        output = output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
+        output = output.transposed(0, 2, 1, 3).reshaped(batch, queryCount, -1)
 
         // Gate is computed from the layer input, not the attention output.
-        output = output * sigmoid(gateProj(x))
+        output = output * sigmoid(parts?[3] ?? gateProj(queryInput))
         return outputProj(output)
     }
 }
@@ -460,14 +530,17 @@ private class MuseGlimmerDecoderLayer: Module {
     func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        tailOnly: Bool
     ) -> MLXArray {
-        var h =
-            x
-            + postAttentionLayerNorm(
-                selfAttention(inputLayerNorm(x), mask: mask, cache: cache))
-        h = h + postFeedforwardLayerNorm(mlp(preFeedforwardLayerNorm(h)))
-        return h
+        let inference = cache != nil
+        let input = inputLayerNorm.normalized(x, inference: inference)
+        let attn = selfAttention(input, mask: mask, cache: cache, tailOnly: tailOnly)
+        let residual = tailOnly ? x[0..., (-32)..., 0...] : x
+        let h = postAttentionLayerNorm.normalized(attn, residual: residual, inference: inference)
+        let normalized = preFeedforwardLayerNorm.normalized(h, inference: inference)
+        let up = mlp(normalized, inference: inference)
+        return postFeedforwardLayerNorm.normalized(up, residual: h, inference: inference)
     }
 }
 
@@ -505,7 +578,8 @@ private class MuseGlimmerTextModel: Module {
     func callAsFunction(
         _ inputs: MLXArray?,
         cache: [KVCache?]? = nil,
-        inputEmbedding: MLXArray? = nil
+        inputEmbedding: MLXArray? = nil,
+        lastTokenOnly: Bool = false
     ) -> MLXArray {
         var h: MLXArray
         if let inputEmbedding {
@@ -528,7 +602,12 @@ private class MuseGlimmerTextModel: Module {
         }
 
         for (i, layer) in layers.enumerated() {
-            h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i])
+            // Keep a 32-row tile to use matrix-matrix arithmetic.
+            let tailOnly = lastTokenOnly && i == layers.count - 1 && h.dim(1) > 32
+                && !layer.isSliding && !layer.selfAttention.useRope
+                && layerCache[i].map { type(of: $0) == StandardKVCache.self } == true
+            h = layer(h, mask: layer.isSliding ? slidingMask : fullMask,
+                      cache: layerCache[i], tailOnly: tailOnly)
         }
         return norm(h)
     }
@@ -562,12 +641,15 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
     func callAsFunction(
         _ inputs: MLXArray? = nil,
         cache: [KVCache]? = nil,
-        inputEmbedding: MLXArray? = nil
+        inputEmbedding: MLXArray? = nil,
+        lastTokenOnly: Bool = false
     ) -> LMOutput {
         let optionalCache = cache?.map { $0 as KVCache? }
-        let out = model(inputs, cache: optionalCache, inputEmbedding: inputEmbedding)
+        let out = model(inputs, cache: optionalCache, inputEmbedding: inputEmbedding,
+                        lastTokenOnly: lastTokenOnly)
 
-        var logits = lmHead(out) * config.outputMultiplier
+        let hidden = lastTokenOnly && out.dim(1) > 1 ? out[0..., (-1)..., 0...] : out
+        var logits = lmHead(hidden) * config.outputMultiplier
         let cap = config.finalLogitSoftcapping
         if cap > 0 {
             logits = tanh(logits / cap) * cap
@@ -1144,7 +1226,23 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         // multimodal embedding graph for the first prompt leaves its sequence
         // dimension attached to the next one-token decode on some MLX builds.
         guard input.image?.pixels != nil else {
-            return .logits(languageModel(tokens, cache: cache))
+            // Prepare only needs next-token scores. Leave the regular forward
+            // pass intact for callers that need logits for a full sequence.
+            if let step = windowSize, step > 0, tokens.dim(1) > step,
+               tokens.dim(0) == 1, cache.count == config.textConfiguration.hiddenLayers,
+               !CompiledDecodeTrace.isActive,
+               cache.allSatisfy({ type(of: $0) == StandardKVCache.self || type(of: $0) == RotatingKVCache.self }) {
+                // Keep the sliding attention mask bounded. Let lazy evaluation
+                // stop each prefix at the last layer's K/V projections.
+                while tokens.dim(1) > step {
+                    // Leave a full matrix tile for the last pass when possible.
+                    let count = min(step, tokens.dim(1) - min(step, 32))
+                    _ = languageModel.model(tokens[0..., ..<count], cache: cache)
+                    eval(cache)
+                    tokens = tokens[0..., count...]
+                }
+            }
+            return .logits(languageModel(tokens, cache: cache, lastTokenOnly: true))
         }
 
         let embeddings = try inputEmbeddings(
@@ -1154,7 +1252,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         )
 
         _ = windowSize
-        return .logits(languageModel(nil, cache: cache, inputEmbedding: embeddings))
+        return .logits(languageModel(nil, cache: cache, inputEmbedding: embeddings, lastTokenOnly: true))
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
@@ -1182,6 +1280,42 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
             result[key] = value
         }
         return result
+    }
+}
+
+extension MuseGlimmer: LanguageModelPerformanceCachePreparable {
+    public func invalidatePerformanceCaches() {
+        for layer in languageModel.model.layers {
+            layer.selfAttention.projections.invalidate()
+            layer.mlp.projections.invalidate()
+        }
+    }
+
+    public func preparePerformanceCaches() {
+        let width = config.textConfiguration.hiddenSize
+        guard width == 6656, Device.defaultDevice().deviceType == .gpu else { return }
+        func prepare(_ cache: AffineQuantizedProjectionFusionCache, _ owner: Module,
+                     _ modules: [(String, Linear)]) {
+            // Plain affine layers only. Never bypass an adapter's forward method.
+            guard modules.allSatisfy({ type(of: $0.1) == QuantizedLinear.self
+                && ($0.1 as? QuantizedLinear)?.bits == 4 }) else { return }
+            let descriptors = modules.map { name, projection in
+                AffineQuantizedProjectionDescriptor(
+                    parameterPath: name, projection: projection, outputDimensions: projection.shape.0)
+            }
+            cache.prepare(enabled: true, inputDimensions: width, descriptors: descriptors) { views in
+                owner.update(parameters: ModuleParameters.unflattened(views))
+            }
+        }
+        for layer in languageModel.model.layers {
+            let a = layer.selfAttention
+            prepare(a.projections, a, [
+                ("q_proj", a.queryProj), ("k_proj", a.keyProj),
+                ("v_proj", a.valueProj), ("gate_proj", a.gateProj),
+            ])
+            let m = layer.mlp
+            prepare(m.projections, m, [("gate_proj", m.gateProj), ("up_proj", m.upProj)])
+        }
     }
 }
 

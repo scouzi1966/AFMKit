@@ -9,6 +9,78 @@ import XCTest
 final class MuseGlimmer15Tests: XCTestCase {
     private let effortTemplate = "{{ reasoning_effort_map[reasoning_effort] }}"
 
+    func testMuseCenteredKernelKeepsFP32ScaleAndRoundsBeforeResidual() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        guard HardwareInfo.isModelOwnedCompiledDecodeSupported,
+              Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("Requires a supported Apple GPU")
+        }
+        for count in [1, 6, 33] {
+            let width = 6656
+            let x = sin(MLXArray(0 ..< count * width).asType(.float32) * 0.07)
+                .asType(.bfloat16).reshaped(1, count, width)
+            let w = (cos(MLXArray(0 ..< width).asType(.float32)) * 0.01).asType(.bfloat16)
+            let f = x.asType(.float32)
+            for eps: Float in [1e-5, 1e-8] {
+                let r = eps == 1e-8 ? x : nil
+                let expected = (f * rsqrt(mean(f * f, axis: -1, keepDims: true) + eps)
+                    * (1.0 + w.asType(.float32))).asType(.bfloat16)
+                let result = try XCTUnwrap(MuseCenteredNormKernel.apply(
+                    x, weight: w, eps: eps, residual: r))
+                XCTAssertTrue(arrayEqual(result, r.map { $0 + expected } ?? expected).item(Bool.self))
+            }
+        }
+        let other = MLXArray.zeros([1, 1, 512]).asType(.bfloat16)
+        XCTAssertNil(MuseCenteredNormKernel.apply(
+            other, weight: other.reshaped(-1), eps: 1e-5, residual: nil))
+    }
+
+    func testMusePrepareScoresOnlyLastTokenAndRetainsAllKVPositions() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        MLXRandom.seed(150)
+        let spec = """
+        {
+          "text_config": {
+            "vocab_size": 128, "hidden_size": 64, "intermediate_size": 96,
+            "num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 32,
+            "num_key_value_heads": 1, "sliding_window": 32
+          },
+          "vision_config": {
+            "num_hidden_layers": 1, "num_attention_heads": 2, "hidden_size": 32,
+            "intermediate_size": 64
+          },
+          "out_hidden_size": 64, "projector_hidden_size": 32
+        }
+        """
+        let config = try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(spec.utf8))
+        let model = MuseGlimmer(config)
+        let ids = MLXArray(0 ..< 40)
+        let referenceCache = model.newCache(parameters: nil)
+        let full = model(ids.reshaped(1, -1), cache: referenceCache)
+        XCTAssertEqual(full.shape, [1, 40, 128])
+        let cache = model.newCache(parameters: nil)
+        guard case let .logits(output) = try model.prepare(
+            LMInput(tokens: ids), cache: cache, windowSize: 2048)
+        else { return XCTFail("Expected final prompt scores") }
+        XCTAssertEqual(output.logits.shape, [1, 1, 128])
+        XCTAssertTrue(cache.allSatisfy { $0.offset == 40 })
+        let expected = full[0..., 39..., 0...]
+        XCTAssertLessThan(abs(output.logits - expected).max().item(Float.self), 0.0001)
+        let next = MLXArray([42]).reshaped(1, 1)
+        let referenceNext = model(next, cache: referenceCache)
+        XCTAssertTrue(arrayEqual(model(next, cache: cache), referenceNext).item(Bool.self))
+
+        let chunkCache = model.newCache(parameters: nil)
+        guard case let .logits(chunked) = try model.prepare(
+            LMInput(tokens: ids), cache: chunkCache, windowSize: 24)
+        else { return XCTFail("Expected chunked prompt scores") }
+        XCTAssertEqual(chunked.logits.shape, [1, 1, 128])
+        XCTAssertTrue(chunkCache.allSatisfy { $0.offset == 40 })
+        XCTAssertLessThan(abs(chunked.logits - expected).max().item(Float.self), 0.0001)
+        let chunkNext = model(next, cache: chunkCache)
+        XCTAssertLessThan(abs(chunkNext - referenceNext).max().item(Float.self), 0.0001)
+    }
+
     func testProviderSeparatesRecipientsAtEveryChunkBoundary() {
         let text = " to=self<|message|>private<|eom|><|start|>assistant to=commentary<|message|>Checking."
             + "<|eom|><|start|>assistant to=weather<|message|>payload<|eom|>"

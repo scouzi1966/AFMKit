@@ -19,6 +19,9 @@ public enum AFMMLXPrefillPolicy {
         // the provider on the reference execution shape by default. Explicit
         // user overrides still win.
         "apertus": 2_048,
+        // Glimmer 1.5 30B on M3 Ultra uses the MLX-LM reference step.
+        // A 1K split also changes the generated text on prompts just over 1K.
+        "muse_glimmer": 2_048,
     ]
 
     /// Use a benchmarked architecture recommendation when the caller did not
