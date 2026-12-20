@@ -107,6 +107,19 @@ public struct AFMDwarfStarHubResolver: Sendable {
         self.cacheDirectory = cacheDirectory
     }
 
+    // Older resolvers can still be running and do not participate in our writer lock.
+    // They may read and update the legacy Hub cache, so keep all new writes separate.
+    var downloadDirectory: URL {
+        cacheDirectory.appendingPathComponent("afm-dwarfstar-v2", isDirectory: true)
+    }
+
+    static func completedArtifact(current: URL, legacy: URL, size: Int64) -> URL? {
+        guard size > 0 else { return nil }
+        return [current, legacy].first {
+            AFMDwarfStarResumableDownload.fileSize($0.resolvingSymlinksInPath()) == size
+        }
+    }
+
     public func resolve(
         repositoryID: String,
         requestedPath: String? = nil,
@@ -115,7 +128,7 @@ public struct AFMDwarfStarHubResolver: Sendable {
         guard let repo = HuggingFace.Repo.ID(rawValue: repositoryID) else {
             throw AFMDwarfStarHubSelectionError.invalidRepositoryID(repositoryID)
         }
-        let cache = HubCache(cacheDirectory: cacheDirectory)
+        let cache = HubCache(cacheDirectory: downloadDirectory)
         let client = HuggingFace.HubClient(cache: cache)
         let revision = try await client.getModel(repo).sha ?? "main"
         let entries = try await client.listFiles(in: repo, revision: revision).filter {
@@ -131,19 +144,23 @@ public struct AFMDwarfStarHubResolver: Sendable {
             throw AFMDwarfStarHubSelectionError.requestedFileNotFound(artifact.path)
         }
 
-        let expectedBytes = max(Int64(entry.size ?? 1), 1)
+        let listedBytes = artifact.size.flatMap { $0 > 0 ? $0 : nil }
         let snapshot = try cache.snapshotPath(repo: repo, kind: .model, commitHash: revision)
         let cachedArtifact = snapshot.appendingPathComponent(entry.path)
-        let cachedTarget = cachedArtifact.resolvingSymlinksInPath()
-        if AFMDwarfStarResumableDownload.fileSize(cachedTarget) == expectedBytes {
-            print("Using cached DwarfStar model: \(cachedArtifact.path)")
-            return cachedArtifact
+        let legacyArtifact = try HubCache(cacheDirectory: cacheDirectory)
+            .snapshotPath(repo: repo, kind: .model, commitHash: revision)
+            .appendingPathComponent(entry.path)
+        if let listedBytes, let hit = Self.completedArtifact(
+            current: cachedArtifact, legacy: legacyArtifact, size: listedBytes
+        ) {
+            print("Using cached DwarfStar model: \(hit.path)")
+            return hit
         }
         let blobKey = Self.hubBlobKey(repo: repo, revision: revision, entry: entry)
         let destination = try cache.blobPath(repo: repo, kind: .model, etag: blobKey)
         let partial = try cache.incompleteBlobPath(repo: repo, kind: .model, etag: blobKey)
         let segment = partial.appendingPathExtension("xet-segment")
-        print("Download destination: \(cacheDirectory.path)")
+        print("Download destination: \(downloadDirectory.path)")
         try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
         let token = try await TokenProvider.environment.getToken()
         let listedSHA256 = entry.oid.flatMap(Self.normalizedSHA256)
@@ -153,15 +170,27 @@ public struct AFMDwarfStarHubResolver: Sendable {
                 repositoryID: repositoryID,
                 revision: revision,
                 path: entry.path,
-                expectedBytes: expectedBytes,
+                expectedBytes: listedBytes,
                 token: token)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            try Task.checkCancellation()
+            guard let listedBytes else { throw error }
             print("Hugging Face Xet metadata unavailable: \(AFMDwarfStarResumableDownload.detailedError(error)); using cache-local LFS")
             xetMetadata = AFMDwarfStarXetMetadata(
                 fileID: nil,
-                expectedBytes: expectedBytes,
+                expectedBytes: listedBytes,
                 expectedSHA256: listedSHA256)
         }
+        if listedBytes != xetMetadata.expectedBytes, let hit = Self.completedArtifact(
+            current: cachedArtifact, legacy: legacyArtifact, size: xetMetadata.expectedBytes
+        ) { return hit }
+        guard let writer = try await AFMDwarfStarResumableDownload.acquireWriter(
+            partial: partial, cachedArtifact: cachedArtifact, expectedBytes: xetMetadata.expectedBytes
+        ) else { return cachedArtifact }
+        defer { try? writer.close() }
+        try Task.checkCancellation()
         let aggregate = Progress(totalUnitCount: xetMetadata.expectedBytes)
         #if Xet
         let initialTransport = "xet"
@@ -174,6 +203,8 @@ public struct AFMDwarfStarHubResolver: Sendable {
             destination: nil,
             progress: Progress(totalUnitCount: xetMetadata.expectedBytes),
             transport: initialTransport)
+        var offset = try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: partial, segment: segment, expectedBytes: xetMetadata.expectedBytes)
         let monitor = Task {
             while !Task.isCancelled {
                 let persisted = AFMDwarfStarResumableDownload.fileSize(partial)
@@ -187,13 +218,6 @@ public struct AFMDwarfStarHubResolver: Sendable {
             }
         }
         defer { monitor.cancel() }
-        try AFMDwarfStarResumableDownload.adoptSegment(
-            segment,
-            as: partial,
-            expectedBytes: xetMetadata.expectedBytes)
-        var offset = min(
-            AFMDwarfStarResumableDownload.fileSize(partial),
-            xetMetadata.expectedBytes)
         file.progress.completedUnitCount = offset
         if offset > 0 {
             print("Resuming cached partial: \(ByteCountFormatter.string(fromByteCount: offset, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: xetMetadata.expectedBytes, countStyle: .file))")
@@ -204,7 +228,7 @@ public struct AFMDwarfStarHubResolver: Sendable {
         var lastXetError: Error?
         if xetMetadata.fileID != nil {
             for attempt in 1 ... maximumXetAttempts where offset < xetMetadata.expectedBytes {
-                try? FileManager.default.removeItem(at: segment)
+                try AFMDwarfStarResumableDownload.discardStaleFile(segment)
                 file.setTransport(attempt == 1 ? "xet" : "xet-retry-\(attempt)")
                 print("Hugging Face transport selected: xet file=\(entry.path) offset=\(offset) attempt=\(attempt)/\(maximumXetAttempts)")
                 do {

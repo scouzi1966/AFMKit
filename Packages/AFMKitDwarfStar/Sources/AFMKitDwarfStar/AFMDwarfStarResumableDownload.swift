@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CryptoKit
 import HuggingFace
 #if Xet
@@ -35,11 +36,70 @@ enum AFMDwarfStarDownloadError: LocalizedError {
 }
 
 enum AFMDwarfStarResumableDownload {
+    /// Keep a stable lock inode even when publication moves the partial to the blob.
+    /// Opening the same sidecar from another process must wait for the first writer too.
+    static func acquireWriter(
+        partial: URL,
+        cachedArtifact: URL,
+        expectedBytes: Int64
+    ) async throws -> FileHandle? {
+        let lock = partial.appendingPathExtension("lock")
+        while true {
+            try Task.checkCancellation()
+            let flags = O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW
+            let descriptor = Darwin.open(lock.path, flags, 0o600)
+            if descriptor >= 0 {
+                let lease = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+                // The writer that just released the lock may have completed the snapshot.
+                if fileSize(cachedArtifact.resolvingSymlinksInPath()) == expectedBytes {
+                    try lease.close()
+                    return nil
+                }
+                return lease
+            }
+            let error = errno
+            if error == EINTR { continue }
+            guard error == EWOULDBLOCK else {
+                throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// A segment belongs to the old offset. Discard it first so an interrupted
+    /// recovery can never reapply a suffix as the beginning of a new download.
+    static func resumeOffset(partial: URL, segment: URL, expectedBytes: Int64) throws -> Int64 {
+        guard expectedBytes > 0 else {
+            throw AFMDwarfStarDownloadError.invalidResponse("Missing a positive GGUF size")
+        }
+        let persisted = fileSize(partial)
+        if persisted > expectedBytes || fileSize(segment) > expectedBytes - persisted {
+            try discardStaleFile(segment)
+            if persisted > expectedBytes { try discardStaleFile(partial) }
+        }
+        try adoptSegment(segment, as: partial, expectedBytes: expectedBytes)
+        return fileSize(partial)
+    }
+
+    static func discardStaleFile(_ url: URL) throws {
+        // Only unlink the stale cache file. Never recursively remove a directory.
+        guard Darwin.unlink(url.path) != 0 else { return }
+        let error = errno
+        if error != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+    }
+
+    static func validatedSize(listed: Int64?, linked: Int64?) throws -> Int64 {
+        guard let size = linked.flatMap({ $0 > 0 ? $0 : nil }) ?? listed, size > 0 else {
+            throw AFMDwarfStarDownloadError.invalidResponse("Missing a positive GGUF size")
+        }
+        return size
+    }
+
     static func fetchXetMetadata(
         repositoryID: String,
         revision: String,
         path: String,
-        expectedBytes: Int64,
+        expectedBytes: Int64?,
         token: String?
     ) async throws -> AFMDwarfStarXetMetadata {
         let url = try resolveURL(repositoryID: repositoryID, revision: revision, path: path)
@@ -66,7 +126,7 @@ enum AFMDwarfStarResumableDownload {
         let linkedEtag = normalizeSHA256(http.value(forHTTPHeaderField: "X-Linked-Etag"))
         return AFMDwarfStarXetMetadata(
             fileID: fileID,
-            expectedBytes: linkedSize ?? expectedBytes,
+            expectedBytes: try validatedSize(listed: expectedBytes, linked: linkedSize),
             expectedSHA256: linkedEtag)
     }
 
@@ -144,24 +204,38 @@ enum AFMDwarfStarResumableDownload {
         if !FileManager.default.fileExists(atPath: partial.path) {
             FileManager.default.createFile(atPath: partial.path, contents: nil)
         }
-        let input = try FileHandle(forReadingFrom: segment)
         let output = try FileHandle(forWritingTo: partial)
-        defer {
-            try? input.close()
-            try? output.close()
-        }
+        defer { try? output.close() }
         try output.seekToEnd()
+        let input = try takeSegmentForAppend(segment)
+        defer { try? input.close() }
         while let data = try input.read(upToCount: 8 * 1024 * 1024), !data.isEmpty {
             try output.write(contentsOf: data)
         }
-        try FileManager.default.removeItem(at: segment)
+    }
+
+    /// An open descriptor keeps the bytes readable after unlink. If the process
+    /// stops mid-copy, only the contiguous prefix remains on disk. The next
+    /// range starts at its actual size, so the same bytes cannot be appended twice.
+    static func takeSegmentForAppend(_ segment: URL) throws -> FileHandle {
+        let input = try FileHandle(forReadingFrom: segment)
+        do {
+            try discardStaleFile(segment)
+            return input
+        } catch {
+            try? input.close()
+            throw error
+        }
     }
 
     static func adoptSegment(_ segment: URL, as partial: URL, expectedBytes: Int64) throws {
         guard FileManager.default.fileExists(atPath: segment.path) else { return }
+        guard try segment.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw AFMDwarfStarDownloadError.invalidResponse("Unexpected segment file type")
+        }
         if fileSize(partial) == 0 {
             if FileManager.default.fileExists(atPath: partial.path) {
-                try FileManager.default.removeItem(at: partial)
+                try discardStaleFile(partial)
             }
             guard fileSize(segment) <= expectedBytes else {
                 throw AFMDwarfStarDownloadError.incompleteDownload(
