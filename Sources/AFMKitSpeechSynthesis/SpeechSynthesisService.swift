@@ -266,9 +266,34 @@ public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
         utterance.voice = voice
         utterance.rate = clampRate(options.speed)
 
+        let allBuffers = try await Self.collectBuffers(for: utterance) { synthesizer, utterance, receive in
+            synthesizer.write(utterance) { receive($0) }
+        }
+
+        guard !allBuffers.isEmpty else {
+            throw SpeechSynthesisError.synthesisFailed("No audio data generated")
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afm_tts_\(UUID().uuidString).\(options.format.fileExtension)")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        // Encode collected PCM buffers to the requested format
+        try await encodeBuffers(allBuffers, to: tempURL, format: options.format)
+        return try Data(contentsOf: tempURL)
+    }
+
+    // Keep delegate registration, continuation and cancellation identical
+    // for the live synthesizer and tests supplying a specific callback sequence.
+    static func collectBuffers(
+        for utterance: AVSpeechUtterance,
+        timeoutNanoseconds: UInt64 = TTSRequestOptions.synthesisTimeoutNs,
+        write: @escaping @Sendable (AVSpeechSynthesizer, AVSpeechUtterance,
+                                    @escaping @Sendable (AVAudioBuffer) -> Void) -> Void
+    ) async throws -> [AVAudioPCMBuffer] {
         let synthesizer = UncheckedSendable(AVSpeechSynthesizer())
         let utteranceBox = UncheckedSendable(utterance)
-        let allBuffers: [AVAudioPCMBuffer] = try await withThrowingTaskGroup(of: UncheckedSendable<[AVAudioPCMBuffer]>.self) { group in
+        return try await withThrowingTaskGroup(of: UncheckedSendable<[AVAudioPCMBuffer]>.self) { group in
             group.addTask {
                 let state = OSAllocatedUnfairLock(initialState: (resumed: false, buffers: [AVAudioPCMBuffer](), continuation: nil as CheckedContinuation<UncheckedSendable<[AVAudioPCMBuffer]>, Error>?))
                 let finish: @Sendable () -> Void = {
@@ -294,7 +319,7 @@ public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
                             continuation.resume(throwing: CancellationError())
                             return
                         }
-                        synthesizer.value.write(utteranceBox.value) { buffer in
+                        write(synthesizer.value, utteranceBox.value) { buffer in
                             if let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 {
                                 state.withLock { s in
                                     if !s.resumed { s.buffers.append(pcm) }
@@ -318,25 +343,13 @@ public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
                 }
             }
             group.addTask {
-                try await Task.sleep(nanoseconds: TTSRequestOptions.synthesisTimeoutNs)
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
                 throw SpeechSynthesisError.synthesisTimedOut
             }
             let result = try await group.next()!
             group.cancelAll()
             return result.value
         }
-
-        guard !allBuffers.isEmpty else {
-            throw SpeechSynthesisError.synthesisFailed("No audio data generated")
-        }
-
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afm_tts_\(UUID().uuidString).\(options.format.fileExtension)")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-
-        // Encode collected PCM buffers to the requested format
-        try await encodeBuffers(allBuffers, to: tempURL, format: options.format)
-        return try Data(contentsOf: tempURL)
     }
 
     /// Encode PCM buffers to a file. For WAV/CAF, write PCM directly via

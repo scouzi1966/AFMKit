@@ -733,7 +733,7 @@ public final class MLXModelService:
     private(set) var nativeToolJSONChatTemplate: String? = nil
     /// Effective native history template, refreshed on every model load. Cached
     /// here so template-aware defaults require no per-request filesystem access.
-    private var nativeHistoryChatTemplate: String? = nil
+    private var nativeTemplates: MLXHistoryTemplatePolicy.NativeTemplates?
     /// Extra stop strings implied by the model's format that aren't its EOS — e.g. Cohere
     /// cohere2_moe ends each answer with the special token `<|END_TEXT|>` (then EOS), which
     /// otherwise leaks into the decoded output. Merged into the request stop list. Set at load.
@@ -2853,7 +2853,7 @@ public final class MLXModelService:
             self.responseChannelFormat = .none
             self.builtinChatTemplate = nil
             self.nativeToolJSONChatTemplate = Self.nativeToolJSONChatTemplate(directory: directory)
-            self.nativeHistoryChatTemplate = MLXHistoryTemplatePolicy.nativeTemplate(directory: directory)
+            self.nativeTemplates = MLXHistoryTemplatePolicy.nativeTemplates(directory: directory)
             self.forceSerialGeneration = false
             // Reset implicit stops here (not only in the model_type else-branch) so a
             // subsequent load whose config.json is missing/unparsable can't inherit the
@@ -8331,14 +8331,15 @@ public final class MLXModelService:
 
     // Qwen Next and native Qwen4 can both advertise qwen4_exp. Read the
     // active template's allowed values, including overrides and reformatting.
-    private static func qwenMiddleEffort(template: String?) -> String {
+    private static func qwenMiddleEffort(_ requested: String, template: String?) -> String {
         guard let template,
               let validation = template.range(
-                  of: #"\bresolved_reasoning_effort\s+not\s+in\s*[\[(][^\])}]*[\])]"#,
+                  of: #"\b(?:resolved_)?reasoning_effort\s+not\s+in\s*[\[(][^\])}]*[\])]"#,
                   options: .regularExpression)
         else { return "high" }
         let words = template[validation].split { !$0.isLetter }
-        return words.contains("medium") && !words.contains("high") ? "medium" : "high"
+        if words.contains(Substring(requested)) { return requested }
+        return words.contains("medium") ? "medium" : "high"
     }
 
     static func normalizeReasoningKwargs(
@@ -8372,7 +8373,7 @@ public final class MLXModelService:
             } else if let effort {
                 switch effort {
                 case "minimal", "low": normalized["reasoning_effort"] = "low"
-                case "medium", "high": normalized["reasoning_effort"] = qwenMiddleEffort(template: template)
+                case "medium", "high": normalized["reasoning_effort"] = qwenMiddleEffort(effort, template: template)
                 case "max", "xhigh": normalized["reasoning_effort"] = "xhigh"
                 default: normalized.removeValue(forKey: "reasoning_effort")
                 }
@@ -8721,8 +8722,8 @@ public final class MLXModelService:
                 resolvedKwargs[key] = value.value.toAny()
             }
         }
-        let activeTemplate = (input.additionalContext?["chatTemplateOverride"] as? String)
-            ?? nativeHistoryChatTemplate
+        let override = input.additionalContext?["chatTemplateOverride"] as? String
+        let activeTemplate = nativeTemplates?.selected(override: override, hasTools: hasTools) ?? override
         resolvedKwargs = MLXHistoryTemplatePolicy.applyingDefaults(resolvedKwargs, template: activeTemplate)
         if forceDisableThinking {
             resolvedKwargs["enable_thinking"] = false

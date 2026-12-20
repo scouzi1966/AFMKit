@@ -46,6 +46,7 @@ final class QwenVisionProcessingPolicyTests: XCTestCase {
         // A normal user message still needs the assistant generation prefix.
         _ = try await processor.prepare(input: UserInput(prompt: prompt))
         XCTAssertEqual(tokenizer.chatTemplateCallCount, 1)
+        XCTAssertEqual(tokenizer.addGenerationPrompt, true)
     }
 
     func testTopLevelOverridesAndLegacyDefaultsRemainSupported() throws {

@@ -612,6 +612,11 @@ final class RecordingTokenizer: Tokenizer, @unchecked Sendable {
     private let lock = NSLock()
     private var _encodedTexts: [String] = []
     private var _chatTemplateCallCount = 0
+    private var _addGenerationPrompt: Bool?
+
+    var addGenerationPrompt: Bool? {
+        lock.withLock { _addGenerationPrompt }
+    }
 
     var encodedTexts: [String] {
         lock.withLock { _encodedTexts }
@@ -649,8 +654,11 @@ final class RecordingTokenizer: Tokenizer, @unchecked Sendable {
     var unknownTokenId: Int? { nil }
     var hasChatTemplate: Bool { true }
 
-    private func recordChatTemplate() -> [Int] {
-        lock.withLock { _chatTemplateCallCount += 1 }
+    private func recordChatTemplate(addGenerationPrompt: Bool? = nil) -> [Int] {
+        lock.withLock {
+            _chatTemplateCallCount += 1
+            _addGenerationPrompt = addGenerationPrompt
+        }
         return [-1]
     }
 
@@ -689,7 +697,7 @@ final class RecordingTokenizer: Tokenizer, @unchecked Sendable {
         maxLength: Int?,
         tools: [ToolSpec]?
     ) throws -> [Int] {
-        recordChatTemplate()
+        recordChatTemplate(addGenerationPrompt: addGenerationPrompt)
     }
 
     func applyChatTemplate(
@@ -701,6 +709,6 @@ final class RecordingTokenizer: Tokenizer, @unchecked Sendable {
         tools: [ToolSpec]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
-        recordChatTemplate()
+        recordChatTemplate(addGenerationPrompt: addGenerationPrompt)
     }
 }
