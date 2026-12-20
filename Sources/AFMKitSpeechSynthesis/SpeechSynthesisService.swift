@@ -198,6 +198,18 @@ func awaitAACEncoding(
     }
 }
 
+private final class SpeechSynthesisCompletion: NSObject, AVSpeechSynthesizerDelegate {
+    private let onFinish: @Sendable () -> Void
+
+    init(onFinish: @escaping @Sendable () -> Void) {
+        self.onFinish = onFinish
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        onFinish()
+    }
+}
+
 @available(macOS 13.0, *)
 public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
 
@@ -254,54 +266,8 @@ public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
         utterance.voice = voice
         utterance.rate = clampRate(options.speed)
 
-        let synthesizer = UncheckedSendable(AVSpeechSynthesizer())
-        let utteranceBox = UncheckedSendable(utterance)
-        let allBuffers: [AVAudioPCMBuffer] = try await withThrowingTaskGroup(of: UncheckedSendable<[AVAudioPCMBuffer]>.self) { group in
-            group.addTask {
-                let state = OSAllocatedUnfairLock(initialState: (resumed: false, buffers: [AVAudioPCMBuffer](), continuation: nil as CheckedContinuation<UncheckedSendable<[AVAudioPCMBuffer]>, Error>?))
-                return try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { continuation in
-                        state.withLock { $0.continuation = continuation }
-                        synthesizer.value.write(utteranceBox.value) { buffer in
-                            if let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 {
-                                state.withLock { $0.buffers.append(pcm) }
-                            } else {
-                                state.withLock { s in
-                                    guard !s.resumed else { return }
-                                    s.resumed = true
-                                    s.continuation?.resume(returning: UncheckedSendable(s.buffers))
-                                    s.continuation = nil
-                                }
-                            }
-                        }
-                        // If already cancelled before we got here, resume immediately
-                        state.withLock { s in
-                            if Task.isCancelled && !s.resumed {
-                                s.resumed = true
-                                s.continuation?.resume(throwing: CancellationError())
-                                s.continuation = nil
-                            }
-                        }
-                    }
-                } onCancel: {
-                    synthesizer.value.stopSpeaking(at: .immediate)
-                    // If stopSpeaking doesn't trigger the empty-buffer callback,
-                    // resume the continuation to prevent a leak
-                    state.withLock { s in
-                        guard !s.resumed else { return }
-                        s.resumed = true
-                        s.continuation?.resume(throwing: CancellationError())
-                        s.continuation = nil
-                    }
-                }
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: TTSRequestOptions.synthesisTimeoutNs)
-                throw SpeechSynthesisError.synthesisTimedOut
-            }
-            let result = try await group.next()!
-            group.cancelAll()
-            return result.value
+        let allBuffers = try await Self.collectBuffers(for: utterance) { synthesizer, utterance, receive in
+            synthesizer.write(utterance) { receive($0) }
         }
 
         guard !allBuffers.isEmpty else {
@@ -315,6 +281,75 @@ public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
         // Encode collected PCM buffers to the requested format
         try await encodeBuffers(allBuffers, to: tempURL, format: options.format)
         return try Data(contentsOf: tempURL)
+    }
+
+    // Keep delegate registration, continuation and cancellation identical
+    // for the live synthesizer and tests supplying a specific callback sequence.
+    static func collectBuffers(
+        for utterance: AVSpeechUtterance,
+        timeoutNanoseconds: UInt64 = TTSRequestOptions.synthesisTimeoutNs,
+        write: @escaping @Sendable (AVSpeechSynthesizer, AVSpeechUtterance,
+                                    @escaping @Sendable (AVAudioBuffer) -> Void) -> Void
+    ) async throws -> [AVAudioPCMBuffer] {
+        let synthesizer = UncheckedSendable(AVSpeechSynthesizer())
+        let utteranceBox = UncheckedSendable(utterance)
+        return try await withThrowingTaskGroup(of: UncheckedSendable<[AVAudioPCMBuffer]>.self) { group in
+            group.addTask {
+                let state = OSAllocatedUnfairLock(initialState: (resumed: false, buffers: [AVAudioPCMBuffer](), continuation: nil as CheckedContinuation<UncheckedSendable<[AVAudioPCMBuffer]>, Error>?))
+                let finish: @Sendable () -> Void = {
+                    state.withLock { s in
+                        guard !s.resumed else { return }
+                        s.resumed = true
+                        s.continuation?.resume(returning: UncheckedSendable(s.buffers))
+                        s.continuation = nil
+                    }
+                }
+                // macOS can call didFinish without sending a zero-frame buffer.
+                let completion = SpeechSynthesisCompletion(onFinish: finish)
+                synthesizer.value.delegate = completion
+                defer { withExtendedLifetime(completion) {} }
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        let shouldStart = state.withLock { s in
+                            guard !s.resumed else { return false }
+                            s.continuation = continuation
+                            return true
+                        }
+                        guard shouldStart else {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        write(synthesizer.value, utteranceBox.value) { buffer in
+                            if let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 {
+                                state.withLock { s in
+                                    if !s.resumed { s.buffers.append(pcm) }
+                                }
+                            } else {
+                                finish()
+                            }
+                        }
+                        if Task.isCancelled {
+                            synthesizer.value.stopSpeaking(at: .immediate)
+                        }
+                    }
+                } onCancel: {
+                    state.withLock { s in
+                        guard !s.resumed else { return }
+                        s.resumed = true
+                        s.continuation?.resume(throwing: CancellationError())
+                        s.continuation = nil
+                    }
+                    synthesizer.value.stopSpeaking(at: .immediate)
+                }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                throw SpeechSynthesisError.synthesisTimedOut
+            }
+            let result = try await group.next()!
+            group.cancelAll()
+            return result.value
+        }
     }
 
     /// Encode PCM buffers to a file. For WAV/CAF, write PCM directly via

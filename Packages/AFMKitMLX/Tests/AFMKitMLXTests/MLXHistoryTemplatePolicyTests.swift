@@ -8,16 +8,16 @@ final class MLXHistoryTemplatePolicyTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        XCTAssertNil(MLXHistoryTemplatePolicy.nativeTemplate(directory: directory))
+        XCTAssertNil(MLXHistoryTemplatePolicy.nativeTemplates(directory: directory).standard)
         try "preserve_thinking".write(to: directory.appendingPathComponent("chat_template.jinja"),
             atomically: true, encoding: .utf8)
-        XCTAssertEqual(MLXHistoryTemplatePolicy.nativeTemplate(directory: directory), "preserve_thinking")
+        XCTAssertEqual(MLXHistoryTemplatePolicy.nativeTemplates(directory: directory).standard, "preserve_thinking")
         let config = try JSONSerialization.data(withJSONObject: ["chat_template": "{{ messages }}"])
         try config.write(to: directory.appendingPathComponent("tokenizer_config.json"))
-        let effective = MLXHistoryTemplatePolicy.nativeTemplate(directory: directory)
+        let effective = MLXHistoryTemplatePolicy.nativeTemplates(directory: directory).standard
         XCTAssertEqual(effective, "{{ messages }}")
         XCTAssertNil(MLXHistoryTemplatePolicy.applyingDefaults([:], template: effective)["preserve_thinking"])
-        XCTAssertNil(MLXHistoryTemplatePolicy.nativeTemplate(directory: directory.appendingPathComponent("missing")))
+        XCTAssertNil(MLXHistoryTemplatePolicy.nativeTemplates(directory: directory.appendingPathComponent("missing")).standard)
     }
 
     func testSupportedTemplateDefaultsToDroppingPriorThinking() {
