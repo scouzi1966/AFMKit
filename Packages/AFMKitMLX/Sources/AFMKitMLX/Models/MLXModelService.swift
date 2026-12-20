@@ -7458,11 +7458,20 @@ public final class MLXModelService:
                 etag: blobKey)
             let tracked = weight >= 16 * 1024 * 1024
                 ? destination.appendingPathExtension("incomplete") : destination
+            let progress = Progress(totalUnitCount: weight)
+            if tracked != destination {
+                // Older clients left both completed shards and interrupted prefixes
+                // at the final blob path. Count them before taking the first rate sample.
+                let existing = AFMHubResumableDownload.fileSize(destination)
+                if existing == weight || (existing < weight && !FileManager.default.fileExists(atPath: tracked.path)) {
+                    progress.completedUnitCount = existing
+                }
+            }
             return AFMDownloadProgressUserInfo.File(
                 path: entry.path,
                 expectedBytes: weight,
                 destination: tracked,
-                progress: Progress(totalUnitCount: weight))
+                progress: progress)
         }
 
         let monitor = Task {
@@ -7477,7 +7486,6 @@ public final class MLXModelService:
         let indexed = Array(zip(entries.indices, entries))
         let lfsEntries = indexed.filter { ($0.1.size ?? 0) < 16 * 1024 * 1024 }
         let weightEntries = indexed.filter { ($0.1.size ?? 0) >= 16 * 1024 * 1024 }
-
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             var active = 0
