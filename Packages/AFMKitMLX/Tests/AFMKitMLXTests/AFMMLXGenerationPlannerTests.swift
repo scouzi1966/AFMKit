@@ -39,6 +39,21 @@ final class AFMMLXGenerationPlannerTests: XCTestCase {
             512)
     }
 
+    func testMusePrefillUsesReferenceStepUnlessOverridden() {
+        XCTAssertEqual(
+            AFMMLXPrefillPolicy.resolve(
+                configuredStepSize: AFMMLXPrefillPolicy.defaultStepSize,
+                isExplicit: false,
+                canonicalModelType: "muse_glimmer"),
+            2_048)
+        XCTAssertEqual(
+            AFMMLXPrefillPolicy.resolve(
+                configuredStepSize: 1_024,
+                isExplicit: true,
+                canonicalModelType: "muse_glimmer"),
+            1_024)
+    }
+
     func testPrefillPolicyPreservesLegacyModelDefault() {
         XCTAssertEqual(
             AFMMLXPrefillPolicy.resolve(

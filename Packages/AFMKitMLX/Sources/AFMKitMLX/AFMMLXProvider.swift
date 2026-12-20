@@ -423,8 +423,18 @@ public final class AFMMLXModel: AFMModel, AFMTextTokenizing, AFMPrewarmableModel
     }
 
     public func respond(to request: AFMRequest) async throws -> AFMModelResponse {
+        try await respond(to: request, preservingMuseChannels: false)
+    }
+
+    // Only AFMServer owns a second recipient parser. Untrusted request
+    // metadata must never turn private reasoning into ordinary response text.
+    @_spi(AFMServer)
+    public func respond(
+        to request: AFMRequest, preservingMuseChannels: Bool
+    ) async throws -> AFMModelResponse {
         do {
-            return try await Self.collectResponse(from: executionStream(for: request))
+            return try await Self.collectResponse(
+                from: executionStream(for: request, preservingMuseChannels: preservingMuseChannels))
         } catch let error as AFMError {
             throw error
         } catch is CancellationError {
@@ -438,6 +448,13 @@ public final class AFMMLXModel: AFMModel, AFMTextTokenizing, AFMPrewarmableModel
         to request: AFMRequest
     ) -> AsyncThrowingStream<AFMGenerationEvent, Error> {
         executionStream(for: request)
+    }
+
+    @_spi(AFMServer)
+    public func streamResponse(
+        to request: AFMRequest, preservingMuseChannels: Bool
+    ) -> AsyncThrowingStream<AFMGenerationEvent, Error> {
+        executionStream(for: request, preservingMuseChannels: preservingMuseChannels)
     }
 
     public func unload() async {
@@ -532,7 +549,8 @@ public final class AFMMLXModel: AFMModel, AFMTextTokenizing, AFMPrewarmableModel
 
     private func executionStream(
         for request: AFMRequest,
-        requestID: String? = nil
+        requestID: String? = nil,
+        preservingMuseChannels: Bool = false
     ) -> AsyncThrowingStream<AFMGenerationEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -597,6 +615,12 @@ public final class AFMMLXModel: AFMModel, AFMTextTokenizing, AFMPrewarmableModel
                         tools: tools,
                         preserveReasoningMarkers: preserveJSONMarkers
                     )
+                    // AFMServer consumes raw Muse recipients for its own SSE,
+                    // stop-sequence and raw-output handling. Parse them once.
+                    if !preservingMuseChannels || service.responseChannelFormat != .muse {
+                        translator.responseChannelFormat = service.responseChannelFormat
+                    }
+                    translator.museToolParsingEnabled = !service.toolCallParserDisabled
                     let streamService = service
                     var rawToolFallback = AFMMLXRawToolStreamFallback(
                         isEnabled: !streamService.toolCallParserDisabled,
@@ -1065,7 +1089,8 @@ public enum AFMMLXModelDescriptor {
             "qwen3", "deepseek-r", "glm-4", "glm-5", "kimi", "qwq",
             "marco-o1", "skywork-o1", "ling-", "nemotron", "minimax", "gpt-oss"
         ]
-        if templates.contains(where: { $0.contains("<think>") })
+        if canonicalModelType == "muse_glimmer"
+            || templates.contains(where: { $0.contains("<think>") })
             || (canonicalModelType == "apertus" && templates.contains(where: {
                 $0.contains("<|inner_prefix|>") && $0.contains("<|inner_suffix|>")
             }))

@@ -1,6 +1,7 @@
 import AFMKitCore
 import AFMOpenAICompat
 import Foundation
+import MLXLMCommon
 
 public struct MLXStreamEventTranslator {
     private struct ToolState {
@@ -26,6 +27,14 @@ public struct MLXStreamEventTranslator {
     private var cachedInputTokens = 0
     private var completionTokens = 0
     private var stoppedBySequence = false
+    var responseChannelFormat: AFMMLXResponseChannelFormat = .none
+    private enum MuseRecipient { case header, reasoning, commentary, user, tool, done }
+    private var museRecipient: MuseRecipient = .header
+    var museToolParsingEnabled = true
+    private var museToolName: String?
+    private var museToolBody = ""
+    private var museToolCalls: [ResponseToolCall] = []
+    private var oversizedMuseHeader = false
 
     public init(
         thinkStartTag: String?,
@@ -120,7 +129,16 @@ public struct MLXStreamEventTranslator {
     }
 
     public mutating func finish() -> [AFMGenerationEvent] {
-        var events = flushTextBuffer()
+        var events = responseChannelFormat == .muse ? museEvents(finishing: true) : flushTextBuffer()
+        // The runtime normally produces native deltas or completed calls.
+        // Recover a raw recipient only when it supplied neither representation.
+        if responseChannelFormat == .muse {
+            finishMuseTool()
+            if tools.isEmpty && !museToolCalls.isEmpty {
+                events += completedToolEvents(from: museToolCalls)
+            }
+            museToolCalls.removeAll()
+        }
         if let segments = jsonFramer?.finish() {
             for segment in segments where !segment.isDelimiter {
                 append(segment.text, to: &events, reasoning: segment.isReasoning)
@@ -145,6 +163,11 @@ public struct MLXStreamEventTranslator {
         guard !chunk.text.isEmpty else { return [] }
         let tokenCount = chunk.generatedTokenCountOverride
             ?? max(1, chunk.logprobs?.count ?? 1)
+        if responseChannelFormat == .muse {
+            textBuffer += chunk.text
+            bufferedTokenCount += tokenCount
+            return museEvents(finishing: false)
+        }
         if let segments = jsonFramer?.consume(chunk.text) {
             bufferedTokenCount += tokenCount
             var events: [AFMGenerationEvent] = []
@@ -181,6 +204,93 @@ public struct MLXStreamEventTranslator {
             break
         }
         return events
+    }
+
+    // Muse can emit several messages in one generation. The first header
+    // starts at "to=" because the prompt already includes the assistant role.
+    private mutating func museEvents(finishing: Bool) -> [AFMGenerationEvent] {
+        var events: [AFMGenerationEvent] = []
+        let boundaries = ["<|eom|>", "<|eot|>", "<|return|>"]
+        while !textBuffer.isEmpty {
+            switch museRecipient {
+            case .done:
+                textBuffer = ""
+                return events
+            case .header:
+                let delimiter = "<|message|>"
+                guard let header = textBuffer.range(of: delimiter) else {
+                    if textBuffer.utf8.count > 512 {
+                        oversizedMuseHeader = true
+                        textBuffer = String(textBuffer.suffix(delimiter.count - 1))
+                    }
+                    return events
+                }
+                let prefix = textBuffer[..<header.lowerBound]
+                let address = prefix.split(whereSeparator: \.isWhitespace).last ?? ""
+                let name = !oversizedMuseHeader && prefix.utf8.count <= 512
+                    && address.hasPrefix("to=") ? String(address.dropFirst(3)) : ""
+                oversizedMuseHeader = false
+                switch name.lowercased() {
+                case "self": museRecipient = .reasoning
+                case "commentary": museRecipient = .commentary
+                case "user", "assistant": museRecipient = .user
+                default:
+                    museRecipient = .tool
+                    if museToolParsingEnabled,
+                       requestTools?.contains(where: { $0.function.name == name }) == true {
+                        museToolName = name
+                    }
+                }
+                textBuffer.removeSubrange(..<header.upperBound)
+            default:
+                let marker = boundaries.compactMap { textBuffer.range(of: $0) }
+                    .min { $0.lowerBound < $1.lowerBound }
+                let retained = marker == nil && !finishing
+                    ? boundaries.map { partialSuffixLength(in: textBuffer, matching: $0) }.max() ?? 0 : 0
+                let end = marker?.lowerBound ?? textBuffer.index(textBuffer.endIndex, offsetBy: -retained)
+                if museRecipient == .tool {
+                    if museToolName != nil { museToolBody += textBuffer[..<end] }
+                    // Usage is reported separately by the model. Do not charge
+                    // discarded recipient tokens to a subsequent text event.
+                    bufferedTokenCount = 0
+                    if marker != nil { finishMuseTool() }
+                } else {
+                    let separator = museRecipient == .commentary && marker != nil ? "\n\n" : ""
+                    append(String(textBuffer[..<end]) + separator, to: &events,
+                           reasoning: museRecipient == .reasoning)
+                }
+                guard let marker else {
+                    textBuffer.removeSubrange(..<end)
+                    return events
+                }
+                museRecipient = textBuffer[marker] == "<|eom|>" ? .header : .done
+                textBuffer.removeSubrange(..<marker.upperBound)
+            }
+        }
+        return events
+    }
+
+    private mutating func finishMuseTool() {
+        defer {
+            museToolBody = ""
+            museToolName = nil
+        }
+        guard let name = museToolName, let requestTools else { return }
+        let body = museToolBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let index = museToolCalls.count
+        if body.hasPrefix("<atem:function_calls>"), body.hasSuffix("</atem:function_calls>") {
+            let (calls, remaining) = ToolCallStreamingRuntime.parseCompletedToolCalls(
+                from: body, toolCallParser: "atem", tools: requestTools)
+            guard remaining.isEmpty, calls.count == 1, let call = calls.first,
+                  call.function.name == name else { return }
+            museToolCalls.append(MLXModelService.convertToolCall(
+                call, index: index, tools: requestTools))
+        } else if let data = body.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: data)) is [String: Any] {
+            museToolCalls.append(ResponseToolCall(
+                index: index, id: "call_" + UUID().uuidString, type: "function",
+                function: ResponseToolCallFunction(name: name, arguments: body)))
+        }
     }
 
     private mutating func flushTextBuffer() -> [AFMGenerationEvent] {

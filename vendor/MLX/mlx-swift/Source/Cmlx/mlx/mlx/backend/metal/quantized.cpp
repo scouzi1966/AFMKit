@@ -1061,10 +1061,17 @@ void qmm(
 
   int B = out.size() / M / N;
 
+  // Glimmer 30B prefill on M3 Ultra. A wider N tile reuses the input
+  // block across more output channels without changing the K reduction.
+  const bool muse_wide = transpose && M >= 512 && B == 1 &&
+      ((K == 6656 && (N == 19968 || N == 4096)) ||
+       (N == 6656 && (K == 19968 || K == 4096))) &&
+      bits == 4 && group_size == 64 && mode == "affine" &&
+      x.dtype() == bfloat16 && d.get_architecture() == "applegpu_g15d";
   int wm = 2;
   int wn = 2;
   int bm = 32;
-  int bn = 32;
+  int bn = muse_wide ? 64 : 32;
   MTL::Size group_dims(32, wn, wm);
   MTL::Size grid_dims((N + bn - 1) / bn, (M + bm - 1) / bm, B);
 
@@ -1085,7 +1092,12 @@ void qmm(
       batched ? "_batch_1" : "_batch_0");
   std::string template_def;
   MTL::ComputePipelineState* kernel;
-  if (transpose) {
+  if (muse_wide) {
+    kname += "_bm32_bk32_bn64";
+    kernel = get_quantized_kernel_wrapped(
+        d, kname, "qmm_t", mode, type_string, group_size, bits,
+        aligned, batched, 32, 32, 64);
+  } else if (transpose) {
     kernel = get_quantized_kernel_wrapped(
         d,
         kname,

@@ -5815,6 +5815,10 @@ public final class MLXModelService:
         // and built-in model templates win after compatibility overrides.
         let parser = hasCurrentTools && !hasBuiltinTemplate ? parser : nil
         if canonicalModelType == "apertus" { return true }
+        if canonicalModelType == "muse_glimmer" {
+            // Muse renders ATEM calls and named results from structured history.
+            return usesModelOwnedToolTemplate(parser: parser)
+        }
         if canonicalModelType == "glm5_next" || canonicalModelType == "glm5_next_text" {
             // GLM renders structured calls and wraps results itself. Generic
             // JSON fallback calls in content teach a second, invalid dialect.
@@ -8328,7 +8332,8 @@ public final class MLXModelService:
     static func normalizeReasoningKwargs(
         _ kwargs: [String: any Sendable],
         canonicalModelType: String?,
-        forceDisableThinking: Bool
+        forceDisableThinking: Bool,
+        template: String? = nil
     ) -> (kwargs: [String: any Sendable], note: String?) {
         guard canonicalModelType == "apertus"
             || canonicalModelType == "qwen4_moe"
@@ -8392,6 +8397,26 @@ public final class MLXModelService:
                 normalized["reasoning_effort"] = effort
             } else if effort != nil {
                 normalized.removeValue(forKey: "reasoning_effort")
+            }
+            return (normalized, nil)
+        }
+
+        // Both Glimmer generations use the same architecture ID. Follow the
+        // active template so local paths and renamed conversions also work.
+        if template?.contains("reasoning_effort") == true {
+            normalized.removeValue(forKey: "enable_thinking")
+            let legacy = normalized.removeValue(forKey: "reasoning_strength") as? String
+            let requested = effort ?? legacy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if explicitNoThinking || requested == "off" || requested == "none" {
+                normalized["reasoning_effort"] = "low"
+                return (normalized, "Muse Glimmer always reasons. Using reasoning_effort=low.")
+            }
+            switch requested {
+            case "minimal", "low": normalized["reasoning_effort"] = "low"
+            case "medium": normalized["reasoning_effort"] = "medium"
+            case "high": normalized["reasoning_effort"] = "high"
+            case "max", "xhigh": normalized["reasoning_effort"] = "xhigh"
+            default: normalized.removeValue(forKey: "reasoning_effort")
             }
             return (normalized, nil)
         }
@@ -8684,11 +8709,9 @@ public final class MLXModelService:
                 resolvedKwargs[key] = value.value.toAny()
             }
         }
-        resolvedKwargs = MLXHistoryTemplatePolicy.applyingDefaults(
-            resolvedKwargs,
-            template: (input.additionalContext?["chatTemplateOverride"] as? String)
-                ?? nativeHistoryChatTemplate
-        )
+        let activeTemplate = (input.additionalContext?["chatTemplateOverride"] as? String)
+            ?? nativeHistoryChatTemplate
+        resolvedKwargs = MLXHistoryTemplatePolicy.applyingDefaults(resolvedKwargs, template: activeTemplate)
         if forceDisableThinking {
             resolvedKwargs["enable_thinking"] = false
             resolvedKwargs.removeValue(forKey: "reasoning_effort")
@@ -8703,7 +8726,8 @@ public final class MLXModelService:
         let reasoningNormalization = Self.normalizeReasoningKwargs(
             resolvedKwargs,
             canonicalModelType: promptArchitecture,
-            forceDisableThinking: forceDisableThinking
+            forceDisableThinking: forceDisableThinking,
+            template: activeTemplate
         )
         resolvedKwargs = reasoningNormalization.kwargs
         if let note = reasoningNormalization.note {
