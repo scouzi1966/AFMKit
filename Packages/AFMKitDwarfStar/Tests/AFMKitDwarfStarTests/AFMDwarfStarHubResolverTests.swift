@@ -10,6 +10,94 @@ final class AFMDwarfStarHubResolverTests: XCTestCase {
         return directory
     }
 
+    func testConcurrentResolversPublishOnlyOnce() async throws {
+        let directory = try temporaryDirectory()
+        let partial = directory.appendingPathComponent("shared.incomplete")
+        let blob = directory.appendingPathComponent("model.blob")
+        let snapshot = directory.appendingPathComponent("model.gguf")
+        let payload = Data("model".utf8)
+        let size = Int64(payload.count)
+        let writers = try await withThrowingTaskGroup(of: Int.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    guard let writer = try await AFMDwarfStarResumableDownload.acquireWriter(
+                        partial: partial, cachedArtifact: snapshot, expectedBytes: size
+                    ) else { return 0 }
+                    defer { try? writer.close() }
+                    try await Task.sleep(for: .milliseconds(25))
+                    try payload.write(to: partial)
+                    try AFMDwarfStarResumableDownload.publish(
+                        partial: partial, blob: blob, expectedBytes: size, expectedSHA256: nil)
+                    try FileManager.default.createSymbolicLink(at: snapshot, withDestinationURL: blob)
+                    return 1
+                }
+            }
+            var count = 0
+            for try await n in group { count += n }
+            return count
+        }
+        XCTAssertEqual(writers, 1)
+        XCTAssertEqual(try Data(contentsOf: snapshot), payload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+    }
+
+    func testWaitingWriterCanBeCancelledAndRetry() async throws {
+        let directory = try temporaryDirectory()
+        let partial = directory.appendingPathComponent("shared.incomplete")
+        let target = directory.appendingPathComponent("model.gguf")
+        let holder = try await AFMDwarfStarResumableDownload.acquireWriter(
+            partial: partial, cachedArtifact: target, expectedBytes: 4)
+        let held = try XCTUnwrap(holder)
+        let waiting = Task {
+            try await AFMDwarfStarResumableDownload.acquireWriter(
+                partial: partial, cachedArtifact: target, expectedBytes: 4)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        waiting.cancel()
+        do {
+            _ = try await waiting.value
+            XCTFail("A cancelled waiter acquired the locked download")
+        } catch is CancellationError {}
+        try held.close()
+        let retry = try await AFMDwarfStarResumableDownload.acquireWriter(
+            partial: partial, cachedArtifact: target, expectedBytes: 4)
+        try XCTUnwrap(retry).close()
+    }
+
+    func testMissingSizePreservesExistingDownload() throws {
+        let directory = try temporaryDirectory()
+        let partial = directory.appendingPathComponent("model.incomplete")
+        let segment = partial.appendingPathExtension("xet-segment")
+        try Data("mod".utf8).write(to: partial)
+        try Data("el".utf8).write(to: segment)
+        XCTAssertThrowsError(try AFMDwarfStarResumableDownload.validatedSize(listed: nil, linked: nil))
+        XCTAssertThrowsError(try AFMDwarfStarResumableDownload.validatedSize(listed: nil, linked: -1))
+        XCTAssertEqual(try AFMDwarfStarResumableDownload.validatedSize(listed: nil, linked: 5), 5)
+        XCTAssertEqual(try AFMDwarfStarResumableDownload.validatedSize(listed: 5, linked: 0), 5)
+        XCTAssertThrowsError(try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: partial, segment: segment, expectedBytes: 0))
+        XCTAssertEqual(try Data(contentsOf: partial), Data("mod".utf8))
+        XCTAssertEqual(try Data(contentsOf: segment), Data("el".utf8))
+    }
+
+    func testOversizedPartialDiscardsItsStaleSegmentBeforeRestart() throws {
+        let directory = try temporaryDirectory()
+        let partial = directory.appendingPathComponent("model.incomplete")
+        let segment = partial.appendingPathExtension("xet-segment")
+        try Data("modelmodel".utf8).write(to: partial)
+        try Data("el".utf8).write(to: segment)
+        XCTAssertEqual(try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: partial, segment: segment, expectedBytes: 5), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: segment.path))
+        try Data("mod".utf8).write(to: partial)
+        try Data("stale".utf8).write(to: segment)
+        XCTAssertEqual(try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: partial, segment: segment, expectedBytes: 5), 3)
+        XCTAssertEqual(try Data(contentsOf: partial), Data("mod".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: segment.path))
+    }
+
     func testSelectorExcludesDSparkSupportArtifact() throws {
         let selected = try AFMDwarfStarHubSelector.selectModel(
             from: [
