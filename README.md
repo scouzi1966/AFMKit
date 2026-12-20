@@ -61,7 +61,13 @@ also enable Hugging Face’s Xet trait, so check the final app’s linked code
 when packaging matters. Run `Scripts/check-xet-trait.sh` to compare both
 configurations in an isolated consumer.
 
-Consumers select runtime products from that same package dependency:
+DwarfStar reuses completed model downloads in the existing Hub cache. New
+downloads use `afm-dwarfstar-v2` under the configured cache directory so that
+older app versions can continue downloading safely. An unfinished download
+from an older version restarts in the new directory and can temporarily
+require space for both copies.
+
+Consumers select runtime products from that same package dependency.
 
 ```swift
 .product(name: "AFMKitDwarfStar", package: "AFMKit")

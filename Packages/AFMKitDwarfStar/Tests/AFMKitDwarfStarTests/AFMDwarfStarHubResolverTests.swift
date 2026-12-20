@@ -10,6 +10,63 @@ final class AFMDwarfStarHubResolverTests: XCTestCase {
         return directory
     }
 
+    func testUpgradeIsolatesWritersAndReusesCompletedLegacySnapshot() throws {
+        let old = try temporaryDirectory()
+        let current = AFMDwarfStarHubResolver(cacheDirectory: old).downloadDirectory
+        XCTAssertNotEqual(current.standardizedFileURL, old.standardizedFileURL)
+        try FileManager.default.createDirectory(at: current, withIntermediateDirectories: true)
+        let legacy = old.appendingPathComponent("model.gguf")
+        let snapshot = current.appendingPathComponent("model.gguf")
+        let interrupted = old.appendingPathComponent("model.incomplete")
+        try Data("legacy".utf8).write(to: interrupted)
+        let partial = current.appendingPathComponent("model.incomplete")
+        let segment = partial.appendingPathExtension("xet-segment")
+        XCTAssertEqual(try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: partial, segment: segment, expectedBytes: 5), 0)
+        XCTAssertEqual(try Data(contentsOf: interrupted), Data("legacy".utf8))
+        try Data("model".utf8).write(to: legacy)
+        XCTAssertEqual(AFMDwarfStarHubResolver.completedArtifact(
+            current: snapshot, legacy: legacy, size: 5), legacy)
+        try Data("newer".utf8).write(to: snapshot)
+        XCTAssertEqual(AFMDwarfStarHubResolver.completedArtifact(
+            current: snapshot, legacy: legacy, size: 5), snapshot)
+    }
+
+    func testSegmentCleanupNeverRemovesDirectories() throws {
+        let directory = try temporaryDirectory()
+        let segment = directory.appendingPathComponent("model.xet-segment", isDirectory: true)
+        try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: false)
+        let file = segment.appendingPathComponent("keep")
+        try Data("keep".utf8).write(to: file)
+        XCTAssertThrowsError(try AFMDwarfStarResumableDownload.takeSegmentForAppend(segment))
+        XCTAssertThrowsError(try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: directory.appendingPathComponent("model.incomplete"), segment: segment, expectedBytes: 4096))
+        XCTAssertEqual(try Data(contentsOf: file), Data("keep".utf8))
+    }
+
+    func testInterruptedSegmentCopyResumesAtLastPersistedByte() throws {
+        let directory = try temporaryDirectory()
+        let partial = directory.appendingPathComponent("model.incomplete")
+        let segment = partial.appendingPathExtension("xet-segment")
+        try Data("ab".utf8).write(to: partial)
+        try Data("cdef".utf8).write(to: segment)
+        let input = try AFMDwarfStarResumableDownload.takeSegmentForAppend(segment)
+        let output = try FileHandle(forWritingTo: partial)
+        try output.seekToEnd()
+        try output.write(contentsOf: XCTUnwrap(input.read(upToCount: 2)))
+        try output.close()
+        try input.close()
+
+        // An interrupted transfer left "abcd". Reappending the old "cdef"
+        // would still fit within ten bytes and silently duplicate "cd".
+        XCTAssertEqual(try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: partial, segment: segment, expectedBytes: 10), 4)
+        try Data("efghij".utf8).write(to: segment)
+        XCTAssertEqual(try AFMDwarfStarResumableDownload.resumeOffset(
+            partial: partial, segment: segment, expectedBytes: 10), 10)
+        XCTAssertEqual(try Data(contentsOf: partial), Data("abcdefghij".utf8))
+    }
+
     func testConcurrentResolversPublishOnlyOnce() async throws {
         let directory = try temporaryDirectory()
         let partial = directory.appendingPathComponent("shared.incomplete")

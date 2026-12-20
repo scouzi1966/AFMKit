@@ -81,7 +81,7 @@ enum AFMDwarfStarResumableDownload {
         return fileSize(partial)
     }
 
-    private static func discardStaleFile(_ url: URL) throws {
+    static func discardStaleFile(_ url: URL) throws {
         // Only unlink the stale cache file. Never recursively remove a directory.
         guard Darwin.unlink(url.path) != 0 else { return }
         let error = errno
@@ -204,24 +204,38 @@ enum AFMDwarfStarResumableDownload {
         if !FileManager.default.fileExists(atPath: partial.path) {
             FileManager.default.createFile(atPath: partial.path, contents: nil)
         }
-        let input = try FileHandle(forReadingFrom: segment)
         let output = try FileHandle(forWritingTo: partial)
-        defer {
-            try? input.close()
-            try? output.close()
-        }
+        defer { try? output.close() }
         try output.seekToEnd()
+        let input = try takeSegmentForAppend(segment)
+        defer { try? input.close() }
         while let data = try input.read(upToCount: 8 * 1024 * 1024), !data.isEmpty {
             try output.write(contentsOf: data)
         }
-        try FileManager.default.removeItem(at: segment)
+    }
+
+    /// An open descriptor keeps the bytes readable after unlink. If the process
+    /// stops mid-copy, only the contiguous prefix remains on disk. The next
+    /// range starts at its actual size, so the same bytes cannot be appended twice.
+    static func takeSegmentForAppend(_ segment: URL) throws -> FileHandle {
+        let input = try FileHandle(forReadingFrom: segment)
+        do {
+            try discardStaleFile(segment)
+            return input
+        } catch {
+            try? input.close()
+            throw error
+        }
     }
 
     static func adoptSegment(_ segment: URL, as partial: URL, expectedBytes: Int64) throws {
         guard FileManager.default.fileExists(atPath: segment.path) else { return }
+        guard try segment.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw AFMDwarfStarDownloadError.invalidResponse("Unexpected segment file type")
+        }
         if fileSize(partial) == 0 {
             if FileManager.default.fileExists(atPath: partial.path) {
-                try FileManager.default.removeItem(at: partial)
+                try discardStaleFile(partial)
             }
             guard fileSize(segment) <= expectedBytes else {
                 throw AFMDwarfStarDownloadError.incompleteDownload(
