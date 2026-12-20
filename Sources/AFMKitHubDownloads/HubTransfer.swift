@@ -35,7 +35,7 @@ package enum AFMHubDownloadError: LocalizedError {
         case .incompleteDownload(let expected, let actual):
             return "Downloaded file size is \(actual) bytes; expected \(expected) bytes. The partial download was preserved."
         case .checksumMismatch(let expected, let actual):
-            return "Downloaded file SHA-256 is \(actual); expected \(expected). The partial download was preserved."
+            return "Downloaded file SHA-256 is \(actual); expected \(expected)."
         }
     }
 }
@@ -46,7 +46,8 @@ package enum AFMHubResumableDownload {
     package static func acquireWriter(
         partial: URL,
         cachedArtifact: URL,
-        expectedBytes: Int64
+        expectedBytes: Int64,
+        reuseBySize: Bool = true
     ) async throws -> FileHandle? {
         let lock = partial.appendingPathExtension("lock")
         while true {
@@ -56,7 +57,7 @@ package enum AFMHubResumableDownload {
             if descriptor >= 0 {
                 let lease = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
                 // The writer that just released the lock may have completed the snapshot.
-                if fileSize(cachedArtifact.resolvingSymlinksInPath()) == expectedBytes {
+                if reuseBySize && fileSize(cachedArtifact.resolvingSymlinksInPath()) == expectedBytes {
                     try lease.close()
                     return nil
                 }
@@ -263,6 +264,39 @@ package enum AFMHubResumableDownload {
         }
     }
 
+    /// Called with the writer lease. Older clients may still be appending to
+    /// the original inode, so clone or copy it instead of renaming it in place.
+    package static func prepareWeight(
+        blob: URL, partial: URL, expectedBytes: Int64, expectedSHA256: String?
+    ) throws -> Bool {
+        let fm = FileManager.default
+        let size = fileSize(blob)
+        if size == expectedBytes {
+            if let expectedSHA256 {
+                if try sha256(blob) == expectedSHA256 { return true }
+                // Replace the corrupt blob only after a verified transfer.
+            } else {
+                return true
+            }
+        }
+        if fileSize(partial) > expectedBytes { try discardStaleFile(partial) }
+        if size > 0, size < expectedBytes, !fm.fileExists(atPath: partial.path) {
+            let copy = partial.appendingPathExtension("copy")
+            try discardStaleFile(copy)
+            defer { try? discardStaleFile(copy) }
+            try fm.copyItem(at: blob, to: copy)
+            let handle = try FileHandle(forWritingTo: copy)
+            defer { try? handle.close() }
+            // Only adopt the prefix observed before copy began.
+            guard try handle.seekToEnd() >= UInt64(size) else {
+                throw AFMHubDownloadError.invalidResponse("Legacy weight changed during migration.")
+            }
+            try handle.truncate(atOffset: UInt64(size))
+            try fm.moveItem(at: copy, to: partial)
+        }
+        return false
+    }
+
     package static func publish(
         partial: URL,
         blob: URL,
@@ -327,7 +361,7 @@ package enum AFMHubResumableDownload {
         ) { $0.appendingPathComponent(String($1)) }
     }
 
-    private static func normalizeSHA256(_ value: String?) -> String? {
+    package static func normalizeSHA256(_ value: String?) -> String? {
         guard var value else { return nil }
         value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("W/") { value.removeFirst(2) }

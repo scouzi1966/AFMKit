@@ -7537,7 +7537,7 @@ public final class MLXModelService:
                 try FileManager.default.createDirectory(
                     at: blob.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let lease = try await AFMHubResumableDownload.acquireWriter(
-                    partial: partial, cachedArtifact: blob, expectedBytes: file.expectedBytes)
+                    partial: partial, cachedArtifact: blob, expectedBytes: file.expectedBytes, reuseBySize: false)
                 defer { try? lease?.close() }
                 if lease != nil {
                     try await Self.transferWeight(entry, repoID: repoID, revision: revision,
@@ -7574,16 +7574,26 @@ public final class MLXModelService:
                 throw AFMHubDownloadError.invalidResponse("Unexpected cache file type.")
             }
         }
-        if !fm.fileExists(atPath: partial.path), Transfer.fileSize(blob) > 0 {
-            try fm.moveItem(at: blob, to: partial)
-        }
-        if Transfer.fileSize(partial) > expected { try Transfer.discardStaleFile(partial) }
         let token = await client.bearerToken
-        let metadata = try? await Transfer.fetchXetMetadata(repositoryID: repoID.description,
-            revision: revision, path: entry.path, expectedBytes: expected, token: token, host: client.host)
+        let metadata: AFMHubXetMetadata?
+        let logger = Logger(subsystem: "com.maclocal.afm", category: "HubDownloads")
+        do {
+            metadata = try await Transfer.fetchXetMetadata(repositoryID: repoID.description,
+                revision: revision, path: entry.path, expectedBytes: expected, token: token, host: client.host)
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            // Do not log signed URLs or authorization headers.
+            logger.warning("Hub metadata unavailable, using manifest (code \(String(describing: type(of: error)), privacy: .public) \((error as NSError).code))")
+            metadata = nil
+        }
         try Task.checkCancellation()
         guard (metadata?.expectedBytes ?? expected) == expected else {
             throw AFMHubDownloadError.invalidResponse("The weight size differs from the pinned manifest.")
+        }
+        let digest = metadata?.expectedSHA256 ?? Transfer.normalizeSHA256(entry.oid)
+        if try Transfer.prepareWeight(blob: blob, partial: partial, expectedBytes: expected, expectedSHA256: digest) {
+            return
         }
         var offset = Transfer.fileSize(partial)
         file.progress.completedUnitCount = offset
@@ -7598,6 +7608,7 @@ public final class MLXModelService:
             } catch {
                 try Task.checkCancellation()
                 if error is CancellationError { throw error }
+                logger.warning("Xet transfer interrupted, checking HTTPS fallback (code \(String(describing: type(of: error)), privacy: .public) \((error as NSError).code))")
                 // Xet writes a contiguous prefix. Keep it when falling back to HTTPS.
             }
             offset = Transfer.fileSize(partial)
@@ -7616,11 +7627,11 @@ public final class MLXModelService:
         file.setTransport("verifying")
         do {
             try Transfer.publish(partial: partial, blob: blob, expectedBytes: expected,
-                expectedSHA256: metadata?.expectedSHA256)
+                expectedSHA256: digest)
         } catch AFMHubDownloadError.checksumMismatch(let expectedHash, let actualHash) {
             // Do not retry an invalid full-length prefix forever or publish it to consumers.
-            let rejected = partial.appendingPathExtension("invalid-" + UUID().uuidString)
-            try fm.moveItem(at: partial, to: rejected)
+            // Leave a zero-byte marker so a bad legacy prefix is not adopted again.
+            try Data().write(to: partial, options: .atomic)
             throw AFMHubDownloadError.checksumMismatch(expected: expectedHash, actual: actualHash)
         }
     }
