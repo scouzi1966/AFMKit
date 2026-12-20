@@ -1,6 +1,7 @@
 @testable import AFMKitMLX
 import AFMOpenAICompat
 import Foundation
+import Jinja
 import XCTest
 
 final class Qwen4APICompatibilityTests: XCTestCase {
@@ -25,6 +26,37 @@ final class Qwen4APICompatibilityTests: XCTestCase {
         XCTAssertEqual(MLXModelService.normalizeReasoningKwargs(
             ["reasoning_effort": "medium"], canonicalModelType: "qwen3_5",
             forceDisableThinking: false).kwargs["reasoning_effort"] as? String, "medium")
+    }
+
+    func testReasoningEffortUsesTheActiveQwenTemplateVocabulary() throws {
+        let qwenNextTemplate = QwenNextToolTemplateFixture.template
+        let reformatted = #"{% if resolved_reasoning_effort not in ["low", "medium", "xhigh"] %}"#
+        let qwen4Template = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}"
+        let renderer = try Template(qwenNextTemplate)
+        for (template, expected) in [(qwenNextTemplate, "medium"), (reformatted, "medium"), (qwen4Template, "high")] {
+            for effort in ["medium", "high"] {
+                let normalized = MLXModelService.normalizeReasoningKwargs(
+                    ["reasoning_effort": effort, "enable_thinking": true],
+                    canonicalModelType: "qwen4_exp", forceDisableThinking: false,
+                    template: template).kwargs
+                XCTAssertEqual(normalized["reasoning_effort"] as? String, expected)
+                XCTAssertEqual(normalized["enable_thinking"] as? Bool, true)
+                if template == qwenNextTemplate {
+                    var context: [String: Value] = [
+                        "messages": try Value(any: [["role": "user", "content": "Hello"]]),
+                        "add_generation_prompt": try Value(any: true),
+                    ]
+                    for (key, value) in normalized { context[key] = try Value(any: value) }
+                    XCTAssertTrue(try renderer.render(context).contains("Hello"))
+                }
+            }
+            let disabled = MLXModelService.normalizeReasoningKwargs(
+                ["reasoning_effort": "medium", "enable_thinking": true],
+                canonicalModelType: "qwen4_exp", forceDisableThinking: true,
+                template: template).kwargs
+            XCTAssertEqual(disabled["reasoning_effort"] as? String, "off")
+            XCTAssertEqual(disabled["enable_thinking"] as? Bool, false)
+        }
     }
 
     func testMissingObjectArrayBrackets() throws {

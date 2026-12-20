@@ -608,7 +608,7 @@ final class GLM5NextVisionTests: XCTestCase {
     }
 }
 
-private final class RecordingTokenizer: Tokenizer, @unchecked Sendable {
+final class RecordingTokenizer: Tokenizer, @unchecked Sendable {
     private let lock = NSLock()
     private var _encodedTexts: [String] = []
     private var _chatTemplateCallCount = 0

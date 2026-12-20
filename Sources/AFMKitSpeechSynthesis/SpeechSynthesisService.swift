@@ -198,6 +198,18 @@ func awaitAACEncoding(
     }
 }
 
+private final class SpeechSynthesisCompletion: NSObject, AVSpeechSynthesizerDelegate {
+    private let onFinish: @Sendable () -> Void
+
+    init(onFinish: @escaping @Sendable () -> Void) {
+        self.onFinish = onFinish
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        onFinish()
+    }
+}
+
 @available(macOS 13.0, *)
 public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
 
@@ -259,40 +271,50 @@ public final class SpeechSynthesisService: NSObject, @unchecked Sendable {
         let allBuffers: [AVAudioPCMBuffer] = try await withThrowingTaskGroup(of: UncheckedSendable<[AVAudioPCMBuffer]>.self) { group in
             group.addTask {
                 let state = OSAllocatedUnfairLock(initialState: (resumed: false, buffers: [AVAudioPCMBuffer](), continuation: nil as CheckedContinuation<UncheckedSendable<[AVAudioPCMBuffer]>, Error>?))
+                let finish: @Sendable () -> Void = {
+                    state.withLock { s in
+                        guard !s.resumed else { return }
+                        s.resumed = true
+                        s.continuation?.resume(returning: UncheckedSendable(s.buffers))
+                        s.continuation = nil
+                    }
+                }
+                // macOS can call didFinish without sending a zero-frame buffer.
+                let completion = SpeechSynthesisCompletion(onFinish: finish)
+                synthesizer.value.delegate = completion
+                defer { withExtendedLifetime(completion) {} }
                 return try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { continuation in
-                        state.withLock { $0.continuation = continuation }
+                        let shouldStart = state.withLock { s in
+                            guard !s.resumed else { return false }
+                            s.continuation = continuation
+                            return true
+                        }
+                        guard shouldStart else {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
                         synthesizer.value.write(utteranceBox.value) { buffer in
                             if let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 {
-                                state.withLock { $0.buffers.append(pcm) }
-                            } else {
                                 state.withLock { s in
-                                    guard !s.resumed else { return }
-                                    s.resumed = true
-                                    s.continuation?.resume(returning: UncheckedSendable(s.buffers))
-                                    s.continuation = nil
+                                    if !s.resumed { s.buffers.append(pcm) }
                                 }
+                            } else {
+                                finish()
                             }
                         }
-                        // If already cancelled before we got here, resume immediately
-                        state.withLock { s in
-                            if Task.isCancelled && !s.resumed {
-                                s.resumed = true
-                                s.continuation?.resume(throwing: CancellationError())
-                                s.continuation = nil
-                            }
+                        if Task.isCancelled {
+                            synthesizer.value.stopSpeaking(at: .immediate)
                         }
                     }
                 } onCancel: {
-                    synthesizer.value.stopSpeaking(at: .immediate)
-                    // If stopSpeaking doesn't trigger the empty-buffer callback,
-                    // resume the continuation to prevent a leak
                     state.withLock { s in
                         guard !s.resumed else { return }
                         s.resumed = true
                         s.continuation?.resume(throwing: CancellationError())
                         s.continuation = nil
                     }
+                    synthesizer.value.stopSpeaking(at: .immediate)
                 }
             }
             group.addTask {

@@ -26,6 +26,18 @@ final class AFMKitSpeechSynthesisTests: XCTestCase {
         XCTAssertEqual(voice.quality, "compact")
     }
 
+    func testInstalledVoiceCompletesAndProducesWAV() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AFMKIT_TEST_SPEECH_SYNTHESIS"] == "1")
+        let options = TTSRequestOptions(
+            appleVoice: "com.apple.voice.compact.en-US.Samantha",
+            format: .wav
+        )
+        let audio = try await SpeechSynthesisService().synthesize(text: "Hello.", options: options)
+        XCTAssertGreaterThan(audio.count, 44)
+        XCTAssertEqual(Array(audio.prefix(4)), Array("RIFF".utf8))
+        XCTAssertEqual(Array(audio.dropFirst(8).prefix(4)), Array("WAVE".utf8))
+    }
+
     func testAACEncodingCancellationResumesWhenProcessNeverTerminates() async throws {
         let lifecycle = OSAllocatedUnfairLock(initialState: (started: false, cancelled: false))
         let task = Task {

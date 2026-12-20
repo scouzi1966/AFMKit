@@ -8329,6 +8329,18 @@ public final class MLXModelService:
         messages.map { "\($0.role): \($0.textContent)" }.joined(separator: "\n")
     }
 
+    // Qwen Next and native Qwen4 can both advertise qwen4_exp. Read the
+    // active template's allowed values, including overrides and reformatting.
+    private static func qwenMiddleEffort(template: String?) -> String {
+        guard let template,
+              let validation = template.range(
+                  of: #"\bresolved_reasoning_effort\s+not\s+in\s*[\[(][^\])}]*[\])]"#,
+                  options: .regularExpression)
+        else { return "high" }
+        let words = template[validation].split { !$0.isLetter }
+        return words.contains("medium") && !words.contains("high") ? "medium" : "high"
+    }
+
     static func normalizeReasoningKwargs(
         _ kwargs: [String: any Sendable],
         canonicalModelType: String?,
@@ -8360,7 +8372,7 @@ public final class MLXModelService:
             } else if let effort {
                 switch effort {
                 case "minimal", "low": normalized["reasoning_effort"] = "low"
-                case "medium", "high": normalized["reasoning_effort"] = "high"
+                case "medium", "high": normalized["reasoning_effort"] = qwenMiddleEffort(template: template)
                 case "max", "xhigh": normalized["reasoning_effort"] = "xhigh"
                 default: normalized.removeValue(forKey: "reasoning_effort")
                 }
