@@ -344,3 +344,15 @@ final class AFMDwarfStarHubResolverTests: XCTestCase {
         data.append(bytes)
     }
 }
+
+extension AFMDwarfStarHubResolverTests {
+    func testResumeRequiresExactSuffixBeforeAppending() {
+        typealias Transfer = AFMDwarfStarResumableDownload
+        XCTAssertTrue(Transfer.acceptsRange(status: 200, contentRange: nil, offset: 0, total: 40))
+        XCTAssertTrue(Transfer.acceptsRange(status: 206, contentRange: "bytes 20-39/40", offset: 20, total: 40))
+        XCTAssertFalse(Transfer.acceptsRange(status: 200, contentRange: nil, offset: 20, total: 40))
+        for range in [nil, "bytes 19-39/40", "bytes 20-39/41", "bytes 20-38/40"] {
+            XCTAssertFalse(Transfer.acceptsRange(status: 206, contentRange: range, offset: 20, total: 40))
+        }
+    }
+}
