@@ -260,9 +260,9 @@ public struct MuseGlimmerConfiguration: Codable, Sendable {
 
 // MARK: - Norms
 
-// One threadgroup per Glimmer 30B row. Match the four-element partial sums
-// used by MLX's row reduction, then apply the centered weight in fp32. The
-// post norms round to BF16 before adding the residual, just like the graph.
+// Match MLX-LM's rms_norm(x, 1 + weight, eps). MLX reduces in FP32,
+// then rounds the normalized value and centered scale separately to BF16
+// before multiplying. Post norms also round before adding the residual.
 enum MuseCenteredNormKernel {
     private static let supported = HardwareInfo.isModelOwnedCompiledDecodeSupported
     private static let kernel = MLXFast.metalKernel(
@@ -283,12 +283,13 @@ enum MuseCenteredNormKernel {
             float partial = simd_sum(acc);
             if (lane == 0) sums[simdgroup_index_in_threadgroup] = partial;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float mean = simd_sum(sums[lane]) * (1.0f / width);
+            float mean = simd_sum(sums[lane]) / float(width);
             float inv = metal::precise::rsqrt(mean + eps);
             for (uint j = tid * 4; j < width; j += 4096) {
                 for (uint k = 0; k < 4; ++k) {
                     uint i = row + j + k;
-                    T scaled = T((float(x[i]) * inv) * (1.0f + float(w[j + k])));
+                    T gain = T(1.0f + float(w[j + k]));
+                    T scaled = T(gain * T(float(x[i]) * inv));
                     y[i] = AddResidual ? T(skip[i] + scaled) : scaled;
                 }
             }
@@ -333,10 +334,8 @@ private class MuseRMSNormNoScale: Module, UnaryLayer {
 /// RMS norm whose checkpoint scale is centered at zero, so the effective scale
 /// is `1 + weight`.
 ///
-/// Not the same as `MLXNN.RMSNorm` (which uses `weight` directly) and not
-/// mean-subtracting despite the name. The fp32 cast ordering follows the
-/// reference exactly — folding `1 + weight` in bf16 instead drifts enough to
-/// change decode choices.
+/// Keep BF16 rounding consistent between the fused and standard MLX paths.
+/// The original FP32 expression remains available for other weight formats.
 private class MuseCenteredRMSNorm: Module, UnaryLayer {
     @ModuleInfo var weight: MLXArray
     let eps: Float
@@ -348,6 +347,9 @@ private class MuseCenteredRMSNorm: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if x.dtype == .bfloat16, weight.dtype == x.dtype {
+            return MLXFast.rmsNorm(x, weight: 1.0 + weight, eps: eps)
+        }
         let f = x.asType(.float32)
         let variance = mean(f * f, axis: -1, keepDims: true)
         let out = f * rsqrt(variance + eps) * (1.0 + weight.asType(.float32))
@@ -1228,15 +1230,15 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         guard input.image?.pixels != nil else {
             // Prepare only needs next-token scores. Leave the regular forward
             // pass intact for callers that need logits for a full sequence.
-            if let step = windowSize, step > 0, tokens.dim(1) > step,
+            if let step = windowSize, step > 0, tokens.dim(1) > 1,
                tokens.dim(0) == 1, cache.count == config.textConfiguration.hiddenLayers,
                !CompiledDecodeTrace.isActive,
                cache.allSatisfy({ type(of: $0) == StandardKVCache.self || type(of: $0) == RotatingKVCache.self }) {
-                // Keep the sliding attention mask bounded. Let lazy evaluation
-                // stop each prefix at the last layer's K/V projections.
-                while tokens.dim(1) > step {
-                    // Leave a full matrix tile for the last pass when possible.
-                    let count = min(step, tokens.dim(1) - min(step, 32))
+                // Match MLX-LM's prefill boundaries. Scoring the last token
+                // alone uses the same attention and projection kernels as
+                // decode, including for prompts just beyond a step boundary.
+                while tokens.dim(1) > 1 {
+                    let count = min(step, tokens.dim(1) - 1)
                     _ = languageModel.model(tokens[0..., ..<count], cache: cache)
                     eval(cache)
                     tokens = tokens[0..., count...]

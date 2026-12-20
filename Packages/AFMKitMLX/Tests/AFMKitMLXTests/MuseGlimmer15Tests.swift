@@ -9,22 +9,20 @@ import XCTest
 final class MuseGlimmer15Tests: XCTestCase {
     private let effortTemplate = "{{ reasoning_effort_map[reasoning_effort] }}"
 
-    func testMuseCenteredKernelKeepsFP32ScaleAndRoundsBeforeResidual() throws {
+    func testMuseCenteredKernelMatchesMLXLMBFloat16Rounding() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         guard HardwareInfo.isModelOwnedCompiledDecodeSupported,
               Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("Requires a supported Apple GPU")
         }
-        for count in [1, 6, 33] {
+        for count in [1, 5, 33, 2048] {
             let width = 6656
             let x = sin(MLXArray(0 ..< count * width).asType(.float32) * 0.07)
                 .asType(.bfloat16).reshaped(1, count, width)
             let w = (cos(MLXArray(0 ..< width).asType(.float32)) * 0.01).asType(.bfloat16)
-            let f = x.asType(.float32)
             for eps: Float in [1e-5, 1e-8] {
                 let r = eps == 1e-8 ? x : nil
-                let expected = (f * rsqrt(mean(f * f, axis: -1, keepDims: true) + eps)
-                    * (1.0 + w.asType(.float32))).asType(.bfloat16)
+                let expected = MLXFast.rmsNorm(x, weight: 1.0 + w, eps: eps)
                 let result = try XCTUnwrap(MuseCenteredNormKernel.apply(
                     x, weight: w, eps: eps, residual: r))
                 XCTAssertTrue(arrayEqual(result, r.map { $0 + expected } ?? expected).item(Bool.self))
@@ -68,7 +66,17 @@ final class MuseGlimmer15Tests: XCTestCase {
         XCTAssertLessThan(abs(output.logits - expected).max().item(Float.self), 0.0001)
         let next = MLXArray([42]).reshaped(1, 1)
         let referenceNext = model(next, cache: referenceCache)
-        XCTAssertTrue(arrayEqual(model(next, cache: cache), referenceNext).item(Bool.self))
+        // A full forward pass scores all 40 tokens together. Prepare scores
+        // the final token separately, which can change the reduction order.
+        let preparedNext = model(next, cache: cache)
+        XCTAssertLessThan(abs(preparedNext - referenceNext).max().item(Float.self), 0.0001)
+
+        let splitCache = model.newCache(parameters: nil)
+        _ = model(ids[..<39].reshaped(1, -1), cache: splitCache)
+        eval(splitCache)
+        let last = model(ids[39...].reshaped(1, -1), cache: splitCache)
+        XCTAssertTrue(arrayEqual(output.logits, last).item(Bool.self))
+        XCTAssertTrue(arrayEqual(preparedNext, model(next, cache: splitCache)).item(Bool.self))
 
         let chunkCache = model.newCache(parameters: nil)
         guard case let .logits(chunked) = try model.prepare(
