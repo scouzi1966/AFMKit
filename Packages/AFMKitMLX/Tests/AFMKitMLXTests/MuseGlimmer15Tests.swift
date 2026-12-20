@@ -185,6 +185,50 @@ final class MuseGlimmer15Tests: XCTestCase {
         }
     }
 
+    func testRawMuseToolRecipientsAreStructuredAndNeverVisible() throws {
+        let weather = RequestTool(type: "function", function: RequestToolFunction(
+            name: "weather", description: nil, parameters: nil, strict: nil))
+        let xml = #"<atem:function_calls><atem:invoke name="weather"><atem:parameter name="city">Tokyo</atem:parameter></atem:invoke></atem:function_calls>"#
+        for body in [xml, #"{"city":"Tokyo"}"#] {
+            let message = "to=weather<|message|>" + body + "<|eot|>"
+            for chunks in [[message], message.map(String.init)] {
+                var translator = MLXStreamEventTranslator(
+                    thinkStartTag: nil, thinkEndTag: nil, maximumResponseTokens: nil, tools: [weather])
+                translator.responseChannelFormat = .muse
+                var events = chunks.flatMap { translator.consume(StreamChunk(text: $0)) }
+                events += translator.finish()
+                var completed = 0
+                for event in events {
+                    switch event {
+                    case .responseText, .reasoningText: XCTFail("Exposed tool payload")
+                    case .toolCall(let call, .completed):
+                        completed += 1
+                        XCTAssertEqual(call.name, "weather")
+                        let args = try JSONDecoder().decode([String: String].self, from: Data(call.arguments.utf8))
+                        XCTAssertEqual(args["city"], "Tokyo")
+                    default: break
+                    }
+                }
+                XCTAssertEqual(completed, 1)
+                guard case .completed(.toolCalls) = events.last else { return XCTFail("Missed tool finish") }
+            }
+        }
+    }
+
+    func testMuseDiscardedRecipientDoesNotChargeNextText() {
+        var translator = MLXStreamEventTranslator(
+            thinkStartTag: nil, thinkEndTag: nil, maximumResponseTokens: nil)
+        translator.responseChannelFormat = .muse
+        for text in ["to=unknown<|message|>", "{}", "<|eom|>"] {
+            XCTAssertTrue(translator.consume(StreamChunk(text: text)).isEmpty)
+        }
+        let events = translator.consume(StreamChunk(text: "to=user<|message|>Yes<|eot|>"))
+        guard case .responseText(_, "Yes", let count) = events.first else {
+            return XCTFail("Missing user message")
+        }
+        XCTAssertEqual(count, 1)
+    }
+
     func testEffortFollowsTemplateIncludingRenamedModels() {
         for (requested, expected) in [
             ("low", "low"), ("MEDIUM", "medium"), ("high", "high"), ("xhigh", "xhigh"),

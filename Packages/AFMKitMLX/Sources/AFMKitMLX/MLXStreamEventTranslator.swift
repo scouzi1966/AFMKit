@@ -1,6 +1,7 @@
 import AFMKitCore
 import AFMOpenAICompat
 import Foundation
+import MLXLMCommon
 
 public struct MLXStreamEventTranslator {
     private struct ToolState {
@@ -29,6 +30,11 @@ public struct MLXStreamEventTranslator {
     var responseChannelFormat: AFMMLXResponseChannelFormat = .none
     private enum MuseRecipient { case header, reasoning, commentary, user, tool, done }
     private var museRecipient: MuseRecipient = .header
+    var museToolParsingEnabled = true
+    private var museToolName: String?
+    private var museToolBody = ""
+    private var museToolCalls: [ResponseToolCall] = []
+    private var oversizedMuseHeader = false
 
     public init(
         thinkStartTag: String?,
@@ -124,6 +130,15 @@ public struct MLXStreamEventTranslator {
 
     public mutating func finish() -> [AFMGenerationEvent] {
         var events = responseChannelFormat == .muse ? museEvents(finishing: true) : flushTextBuffer()
+        // The runtime normally produces native deltas or completed calls.
+        // Recover a raw recipient only when it supplied neither representation.
+        if responseChannelFormat == .muse {
+            finishMuseTool()
+            if tools.isEmpty && !museToolCalls.isEmpty {
+                events += completedToolEvents(from: museToolCalls)
+            }
+            museToolCalls.removeAll()
+        }
         if let segments = jsonFramer?.finish() {
             for segment in segments where !segment.isDelimiter {
                 append(segment.text, to: &events, reasoning: segment.isReasoning)
@@ -202,13 +217,29 @@ public struct MLXStreamEventTranslator {
                 textBuffer = ""
                 return events
             case .header:
-                guard let header = textBuffer.range(of: "<|message|>") else { return events }
-                let destination = textBuffer[..<header.lowerBound].split(separator: " ").last
-                switch destination {
-                case "to=self": museRecipient = .reasoning
-                case "to=commentary": museRecipient = .commentary
-                case "to=user", "to=assistant": museRecipient = .user
-                default: museRecipient = .tool
+                let delimiter = "<|message|>"
+                guard let header = textBuffer.range(of: delimiter) else {
+                    if textBuffer.utf8.count > 512 {
+                        oversizedMuseHeader = true
+                        textBuffer = String(textBuffer.suffix(delimiter.count - 1))
+                    }
+                    return events
+                }
+                let prefix = textBuffer[..<header.lowerBound]
+                let address = prefix.split(whereSeparator: \.isWhitespace).last ?? ""
+                let name = !oversizedMuseHeader && prefix.utf8.count <= 512
+                    && address.hasPrefix("to=") ? String(address.dropFirst(3)) : ""
+                oversizedMuseHeader = false
+                switch name.lowercased() {
+                case "self": museRecipient = .reasoning
+                case "commentary": museRecipient = .commentary
+                case "user", "assistant": museRecipient = .user
+                default:
+                    museRecipient = .tool
+                    if museToolParsingEnabled,
+                       requestTools?.contains(where: { $0.function.name == name }) == true {
+                        museToolName = name
+                    }
                 }
                 textBuffer.removeSubrange(..<header.upperBound)
             default:
@@ -217,7 +248,13 @@ public struct MLXStreamEventTranslator {
                 let retained = marker == nil && !finishing
                     ? boundaries.map { partialSuffixLength(in: textBuffer, matching: $0) }.max() ?? 0 : 0
                 let end = marker?.lowerBound ?? textBuffer.index(textBuffer.endIndex, offsetBy: -retained)
-                if museRecipient != .tool {
+                if museRecipient == .tool {
+                    if museToolName != nil { museToolBody += textBuffer[..<end] }
+                    // Usage is reported separately by the model. Do not charge
+                    // discarded recipient tokens to a subsequent text event.
+                    bufferedTokenCount = 0
+                    if marker != nil { finishMuseTool() }
+                } else {
                     let separator = museRecipient == .commentary && marker != nil ? "\n\n" : ""
                     append(String(textBuffer[..<end]) + separator, to: &events,
                            reasoning: museRecipient == .reasoning)
@@ -231,6 +268,29 @@ public struct MLXStreamEventTranslator {
             }
         }
         return events
+    }
+
+    private mutating func finishMuseTool() {
+        defer {
+            museToolBody = ""
+            museToolName = nil
+        }
+        guard let name = museToolName, let requestTools else { return }
+        let body = museToolBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let index = museToolCalls.count
+        if body.hasPrefix("<atem:function_calls>"), body.hasSuffix("</atem:function_calls>") {
+            let (calls, remaining) = ToolCallStreamingRuntime.parseCompletedToolCalls(
+                from: body, toolCallParser: "atem", tools: requestTools)
+            guard remaining.isEmpty, calls.count == 1, let call = calls.first,
+                  call.function.name == name else { return }
+            museToolCalls.append(MLXModelService.convertToolCall(
+                call, index: index, tools: requestTools))
+        } else if let data = body.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: data)) is [String: Any] {
+            museToolCalls.append(ResponseToolCall(
+                index: index, id: "call_" + UUID().uuidString, type: "function",
+                function: ResponseToolCallFunction(name: name, arguments: body)))
+        }
     }
 
     private mutating func flushTextBuffer() -> [AFMGenerationEvent] {
