@@ -380,9 +380,15 @@ var targets: [Target] = [
         linkerSettings: [.linkedFramework("Accelerate"), .linkedFramework("AVFoundation")]
     ),
     .target(
+        name: "AFMKitHubDownloads",
+        dependencies: [
+            .product(name: "Xet", package: "swift-xet", condition: .when(traits: ["Xet"]))
+        ]
+    ),
+    .target(
         name: "AFMKitMLX",
         dependencies: [
-            "AFMKitCore", "AFMOpenAICompat", "AFMXGrammar",
+            "AFMKitCore", "AFMOpenAICompat", "AFMXGrammar", "AFMKitHubDownloads",
             "MLX", "MLXLLM", "MLXVLM", "MLXLMCommon",
             .product(name: "Tokenizers", package: "swift-transformers"),
             .product(name: "Hub", package: "swift-transformers"),
@@ -429,7 +435,7 @@ var targets: [Target] = [
     .target(
         name: "AFMKitDwarfStar",
         dependencies: [
-            "AFMKitCore", "CDwarfStar", "AFMKitDwarfStarReleaseGraph",
+            "AFMKitCore", "CDwarfStar", "AFMKitDwarfStarReleaseGraph", "AFMKitHubDownloads",
             .product(name: "HuggingFace", package: "swift-huggingface"),
             .product(name: "Xet", package: "swift-xet", condition: .when(traits: ["Xet"]))
         ],

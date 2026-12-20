@@ -10,6 +10,30 @@ final class AFMDwarfStarHubResolverTests: XCTestCase {
         return directory
     }
 
+    func testLegacyWeightCopiesOnlyAPrefixAndChecksEqualLengthBlobs() async throws {
+        typealias Transfer = AFMDwarfStarResumableDownload
+        let root = try temporaryDirectory()
+        let blob = root.appendingPathComponent("weight")
+        let partial = blob.appendingPathExtension("incomplete")
+        try Data("abc".utf8).write(to: blob)
+        let old = try FileHandle(forWritingTo: blob)
+        defer { try? old.close() }
+        XCTAssertFalse(try Transfer.prepareWeight(blob: blob, partial: partial, expectedBytes: 4, expectedSHA256: nil))
+        try old.seekToEnd()
+        try old.write(contentsOf: Data("d".utf8))
+        XCTAssertEqual(try Data(contentsOf: partial), Data("abc".utf8))
+        let writer = try await Transfer.acquireWriter(
+            partial: partial, cachedArtifact: blob, expectedBytes: 4, reuseBySize: false)
+        XCTAssertNotNil(writer)
+        defer { try? writer?.close() }
+        let hash = try Transfer.sha256(blob)
+        XCTAssertEqual(Transfer.normalizeSHA256(hash.uppercased()), hash)
+        XCTAssertNil(Transfer.normalizeSHA256(String(repeating: "a", count: 40)))
+        XCTAssertTrue(try Transfer.prepareWeight(blob: blob, partial: partial, expectedBytes: 4, expectedSHA256: hash))
+        try Data("xxxx".utf8).write(to: blob)
+        XCTAssertFalse(try Transfer.prepareWeight(blob: blob, partial: partial, expectedBytes: 4, expectedSHA256: hash))
+    }
+
     func testUpgradeIsolatesWritersAndReusesCompletedLegacySnapshot() throws {
         let old = try temporaryDirectory()
         let current = AFMDwarfStarHubResolver(cacheDirectory: old).downloadDirectory
@@ -342,5 +366,17 @@ final class AFMDwarfStarHubResolverTests: XCTestCase {
         let bytes = Data(value.utf8)
         append(UInt64(bytes.count), to: &data)
         data.append(bytes)
+    }
+}
+
+extension AFMDwarfStarHubResolverTests {
+    func testResumeRequiresExactSuffixBeforeAppending() {
+        typealias Transfer = AFMDwarfStarResumableDownload
+        XCTAssertTrue(Transfer.acceptsRange(status: 200, contentRange: nil, offset: 0, total: 40))
+        XCTAssertTrue(Transfer.acceptsRange(status: 206, contentRange: "bytes 20-39/40", offset: 20, total: 40))
+        XCTAssertFalse(Transfer.acceptsRange(status: 200, contentRange: nil, offset: 20, total: 40))
+        for range in [nil, "bytes 19-39/40", "bytes 20-39/41", "bytes 20-38/40"] {
+            XCTAssertFalse(Transfer.acceptsRange(status: 206, contentRange: range, offset: 20, total: 40))
+        }
     }
 }

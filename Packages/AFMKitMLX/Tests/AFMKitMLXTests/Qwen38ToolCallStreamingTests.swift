@@ -6,6 +6,15 @@ import MLXLMCommon
 import Testing
 
 struct Qwen38ToolCallStreamingTests {
+    @Test("Only malformed Qwen2 JSON tool examples select the Hermes template")
+    func malformedToolExample() {
+        let broken = #"{{\"name\": <function-name>, \"arguments\": <args-json-object>}}"#
+        #expect(MLXModelService.needsHermesTemplate(modelType: "qwen2", template: broken))
+        #expect(!MLXModelService.needsHermesTemplate(modelType: "qwen3", template: broken))
+        #expect(!MLXModelService.needsHermesTemplate(modelType: "qwen2", template: String(broken.dropFirst())))
+        #expect(!MLXModelService.needsHermesTemplate(modelType: "qwen2", template: nil))
+    }
+
     @Test("Tool prompt omits default strict false without changing request policy")
     func toolPromptOmitsFalseStrictMetadata() throws {
         let absent = RequestTool(type: "function", function: .init(

@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import Darwin
 import AFMKitCore
+import AFMKitHubDownloads
 import AFMOpenAICompat
 import CoreImage
 import os
@@ -634,8 +635,21 @@ public final class MLXModelService:
         Self.isToolCallParserDisabled(toolCallParser)
     }
 
+    // Affected Qwen2.5 tokenizers literally teach the model to output
+    // {{"name": ..., "arguments": ...}}. The extra braces are not valid JSON.
+    static func needsHermesTemplate(modelType: String?, template: String?) -> Bool {
+        guard modelType == "qwen2", let template else { return false }
+        let example = template.replacingOccurrences(of: "\\\"", with: "\"")
+        return example.contains(#"{{"name": <function-name>, "arguments": <args-json-object>}}"#)
+    }
+
     func resolvedChatTemplateToolCallParser(logBypass: Bool = false) -> String? {
-        let format = withStateLock({ currentToolCallFormat })
+        let (format, modelType) = withStateLock { (currentToolCallFormat, currentModelArchitecture?.canonicalModelType) }
+        if toolCallParser == nil, Self.needsHermesTemplate(
+            modelType: modelType, template: nativeTemplates?.selected(override: nil, hasTools: true)
+        ) {
+            return "hermes"
+        }
         let parser = Self.effectiveChatTemplateToolCallParser(
             configuredParser: toolCallParser,
             detectedFormat: format
@@ -7442,11 +7456,22 @@ public final class MLXModelService:
                 repo: repoID,
                 kind: .model,
                 etag: blobKey)
+            let tracked = weight >= 16 * 1024 * 1024
+                ? destination.appendingPathExtension("incomplete") : destination
+            let progress = Progress(totalUnitCount: weight)
+            if tracked != destination {
+                // Older clients left both completed shards and interrupted prefixes
+                // at the final blob path. Count them before taking the first rate sample.
+                let existing = AFMHubResumableDownload.fileSize(destination)
+                if existing == weight || (existing < weight && !FileManager.default.fileExists(atPath: tracked.path)) {
+                    progress.completedUnitCount = existing
+                }
+            }
             return AFMDownloadProgressUserInfo.File(
                 path: entry.path,
                 expectedBytes: weight,
-                destination: destination,
-                progress: Progress(totalUnitCount: weight))
+                destination: tracked,
+                progress: progress)
         }
 
         let monitor = Task {
@@ -7459,12 +7484,8 @@ public final class MLXModelService:
         defer { monitor.cancel() }
 
         let indexed = Array(zip(entries.indices, entries))
-        #if Xet
         let lfsEntries = indexed.filter { ($0.1.size ?? 0) < 16 * 1024 * 1024 }
-        let xetEntries = indexed.filter { ($0.1.size ?? 0) >= 16 * 1024 * 1024 }
-        #else
-        let lfsEntries = indexed
-        #endif
+        let weightEntries = indexed.filter { ($0.1.size ?? 0) >= 16 * 1024 * 1024 }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             var active = 0
@@ -7507,63 +7528,112 @@ public final class MLXModelService:
             for try await _ in group {}
         }
 
-        #if Xet
-        // Large files are processed sequentially while each Xet transfer uses
-        // its own parallel CAS fetches. Try Xet explicitly so logs/progress can
-        // report the transport that actually succeeded; fall back to LFS only
-        // when Xet is unavailable for that file/environment.
-        for (index, entry) in xetEntries {
+        // Keep one writer per large file. An incomplete file is never a snapshot entry.
+        for (index, entry) in weightEntries {
+            let file = files[index]
+            guard let partial = file.destination else { throw MLXServiceError.invalidModel(entry.path) }
+            let blob = partial.deletingPathExtension()
             do {
                 try FileManager.default.createDirectory(
-                    at: files[index].destination!.deletingLastPathComponent(),
-                    withIntermediateDirectories: true)
-                do {
-                    files[index].setTransport("xet")
-                    print("Hugging Face transport selected: xet file=\(entry.path)")
-                    _ = try await client.downloadFile(
-                        entry,
-                        from: repoID,
-                        to: files[index].destination,
-                        revision: revision,
-                        progress: files[index].progress,
-                        transport: .xet)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    guard !Task.isCancelled else { throw CancellationError() }
-                    files[index].setTransport("xet-fallback-lfs")
-                    print("Hugging Face transport fallback: xet failed for \(entry.path): \(error.localizedDescription); retrying with lfs")
-                    try? FileManager.default.removeItem(at: files[index].destination!)
-                    _ = try await client.downloadFile(
-                        entry,
-                        from: repoID,
-                        to: files[index].destination,
-                        revision: revision,
-                        progress: files[index].progress,
-                        transport: .lfs)
+                    at: blob.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let lease = try await AFMHubResumableDownload.acquireWriter(
+                    partial: partial, cachedArtifact: blob, expectedBytes: file.expectedBytes, reuseBySize: false)
+                defer { try? lease?.close() }
+                if lease != nil {
+                    try await Self.transferWeight(entry, repoID: repoID, revision: revision,
+                        client: client, file: file, partial: partial, blob: blob)
                 }
-                try await cache.storeFile(
-                    at: files[index].destination!,
-                    repo: repoID,
-                    kind: .model,
-                    revision: revision,
-                    filename: entry.path,
-                    etag: Self.hubBlobKey(
-                        repoID: repoID,
-                        revision: revision,
-                        entry: entry),
-                    ref: "main")
-                files[index].progress.totalUnitCount = files[index].expectedBytes
-                files[index].progress.completedUnitCount = files[index].progress.totalUnitCount
+                try await cache.storeFile(at: blob, repo: repoID, kind: .model,
+                    revision: revision, filename: entry.path, etag: blob.lastPathComponent, ref: "main")
+                file.progress.totalUnitCount = file.expectedBytes
+                file.progress.completedUnitCount = file.expectedBytes
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 throw MLXServiceError.downloadFailed("\(entry.path): \(error.localizedDescription)")
             }
         }
-        #endif
+        monitor.cancel()
+        await monitor.value
         AFMDownloadProgressUserInfo.enrich(aggregate, files: files)
         progressHandler?(aggregate)
+    }
+
+    private static func transferWeight(
+        _ entry: Git.TreeEntry, repoID: HuggingFace.Repo.ID, revision: String,
+        client: HuggingFace.HubClient, file: AFMDownloadProgressUserInfo.File,
+        partial: URL, blob: URL
+    ) async throws {
+        typealias Transfer = AFMHubResumableDownload
+        let fm = FileManager.default
+        let expected = file.expectedBytes
+        // Older versions wrote the Xet prefix directly into the revision-specific blob.
+        for url in [partial, blob] {
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               attrs[.type] as? FileAttributeType != .typeRegular {
+                throw AFMHubDownloadError.invalidResponse("Unexpected cache file type.")
+            }
+        }
+        let token = await client.bearerToken
+        let metadata: AFMHubXetMetadata?
+        let logger = Logger(subsystem: "com.maclocal.afm", category: "HubDownloads")
+        do {
+            metadata = try await Transfer.fetchXetMetadata(repositoryID: repoID.description,
+                revision: revision, path: entry.path, expectedBytes: expected, token: token, host: client.host)
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            // Do not log signed URLs or authorization headers.
+            logger.warning("Hub metadata unavailable, using manifest (code \(String(describing: type(of: error)), privacy: .public) \((error as NSError).code))")
+            metadata = nil
+        }
+        try Task.checkCancellation()
+        guard (metadata?.expectedBytes ?? expected) == expected else {
+            throw AFMHubDownloadError.invalidResponse("The weight size differs from the pinned manifest.")
+        }
+        let digest = metadata?.expectedSHA256 ?? Transfer.normalizeSHA256(entry.oid)
+        if try Transfer.prepareWeight(blob: blob, partial: partial, expectedBytes: expected, expectedSHA256: digest) {
+            return
+        }
+        var offset = Transfer.fileSize(partial)
+        file.progress.completedUnitCount = offset
+        #if Xet
+        if offset == 0 {
+            file.setTransport("xet")
+            do {
+                // Preserve HubClient's auth, endpoint and Xet policy on cold downloads.
+                // Its Xet progress is a 0...100 fraction, so track physical file bytes.
+                _ = try await client.downloadFile(entry, from: repoID, to: partial,
+                    revision: revision, progress: nil, transport: .xet)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                logger.warning("Xet transfer interrupted, checking HTTPS fallback (code \(String(describing: type(of: error)), privacy: .public) \((error as NSError).code))")
+                // Xet writes a contiguous prefix. Keep it when falling back to HTTPS.
+            }
+            offset = Transfer.fileSize(partial)
+        }
+        #endif
+        try Task.checkCancellation()
+        if offset < expected {
+            file.setTransport(offset == 0 ? "lfs" : "lfs-range")
+            try await Transfer.downloadLFSRange(repositoryID: repoID.description, revision: revision,
+                path: entry.path, destination: partial, offset: offset, expectedBytes: expected,
+                token: token, host: client.host) { count in
+                    file.progress.completedUnitCount = count
+                }
+        }
+        try Task.checkCancellation()
+        file.setTransport("verifying")
+        do {
+            try Transfer.publish(partial: partial, blob: blob, expectedBytes: expected,
+                expectedSHA256: digest)
+        } catch AFMHubDownloadError.checksumMismatch(let expectedHash, let actualHash) {
+            // Do not retry an invalid full-length prefix forever or publish it to consumers.
+            // Leave a zero-byte marker so a bad legacy prefix is not adopted again.
+            try Data().write(to: partial, options: .atomic)
+            throw AFMHubDownloadError.checksumMismatch(expected: expectedHash, actual: actualHash)
+        }
     }
 
     private static func hubBlobKey(
