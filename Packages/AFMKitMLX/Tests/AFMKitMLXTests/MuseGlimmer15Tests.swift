@@ -9,6 +9,78 @@ import XCTest
 final class MuseGlimmer15Tests: XCTestCase {
     private let effortTemplate = "{{ reasoning_effort_map[reasoning_effort] }}"
 
+    // Frozen BF16 samples from MLX 0.33 on M3 Ultra. Use integer inputs with
+    // exact power-of-two scaling so the fixtures do not depend on an RNG.
+    private func vector(_ shape: [Int], _ stride: Int) -> MLXArray {
+        let count = shape.reduce(1, *)
+        let values = (0..<count).map { Float(($0 * stride) % 1009 - 504) / 256 }
+        return MLXArray(values).reshaped(shape).asType(.bfloat16)
+    }
+
+    private func requireMuseKernels() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        guard MuseGlimmerKernels.supported, Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("Requires M3 Ultra Metal kernels")
+        }
+    }
+
+    func testMuseAffineRoundingAndSmallBatchTails() throws {
+        try requireMuseKernels()
+        let w = MLXArray((0..<(4096 * 512)).map { UInt32($0) &* 2_654_435_761 })
+            .reshaped(4096, 512)
+        let scales = vector([4096, 64], 97)
+        let biases = vector([4096, 64], 107)
+        let cases: [(Int, [Float])] = [
+            (1, [-712, -422, 236, -298, 165, -0.2099609375, 696, 520]),
+            (4, [-372, 104, 282, -532, 310, -70.5, -236, 880]),
+            (5, [-48.25, -169, 139, 51.5, 230, 844, 692, -260]),
+            (8, [-640, 167, 233, 90, -90, 340, -446, -78.5]),
+            (9, [1072, 252, 8.4375, 54.25, -15.5625, -13.9375, -328, -209]),
+            (16, [-142, 252, -40.75, 414, 24, 296, 25.75, -12]),
+        ]
+        for (m, expected) in cases {
+            let x = vector([1, m, 4096], 379)
+            let y = try XCTUnwrap(MuseGlimmerKernels.project(x, w, scales, biases, 64, 4))
+            XCTAssertEqual(y.shape, [1, m, 4096])
+            XCTAssertEqual(y[0, m-1, 32..<40].asType(.float32).asArray(Float.self), expected)
+        }
+        for m in [2, 3, 17] {
+            let x = vector([1, m, 4096], 379)
+            XCTAssertNil(MuseGlimmerKernels.project(x, w, scales, biases, 64, 4))
+        }
+    }
+
+    func testMuseSplitAttentionCausalAndPartialTiles() throws {
+        try requireMuseKernels()
+        let cases: [(Int, Int, [Float])] = [
+            (3, 128, [0.049072265625, 0.03662109375, -0.1484375, 0.140625]),
+            (5, 4101, [0.0038604736328125, -0.00921630859375, -0.00482177734375, 0.00885009765625]),
+            (8, 255, [0.0242919921875, -0.0810546875, 0.08056640625, 0.05224609375]),
+        ]
+        for (m, length, expected) in cases {
+            let q = vector([1, 32, m, 128], 183)
+            let k = vector([1, 2, length, 128], 223)
+            let v = vector([1, 2, length, 128], 317)
+            let y = try XCTUnwrap(MuseGlimmerKernels.attention(q, k, v, scale: 1 / sqrt(128)))
+            XCTAssertEqual(y.shape, q.shape)
+            XCTAssertEqual(y[0, 31, m-1, 0..<4].asType(.float32).asArray(Float.self), expected)
+        }
+    }
+
+    func testMusePreciseGate() throws {
+        try requireMuseKernels()
+        let x = vector([1, 1, 4096], 193)
+        let values = vector([1, 1, 4096], 307)
+        let cases: [(Bool, [Float])] = [
+            (false, [0.0281982421875, 0.69921875, -1.0546875, -0.224609375]),
+            (true, [-0.0159912109375, 0.1318359375, -0.9921875, -0.37890625]),
+        ]
+        for (swish, expected) in cases {
+            let y = MuseGlimmerKernels.gate(x, values, swish: swish, inference: true)
+            XCTAssertEqual(y[0, 0, 28..<32].asType(.float32).asArray(Float.self), expected)
+        }
+    }
+
     func testMuseCenteredKernelMatchesMLXLMBFloat16Rounding() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         guard HardwareInfo.isModelOwnedCompiledDecodeSupported,

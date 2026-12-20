@@ -58,11 +58,19 @@ public final class PreparedAffineQuantizedProjectionFusion {
         self.parameterReplacements = parameterReplacements
     }
 
+    /// Model-specific fast paths may decline a projection by returning nil.
+    public typealias Projection = (
+        _ input: MLXArray, _ weight: MLXArray, _ scales: MLXArray,
+        _ biases: MLXArray?, _ groupSize: Int, _ bits: Int
+    ) -> MLXArray?
+
     /// Execute the shared projection. Shape mismatches fail closed so the
     /// owning model can continue through its source projection modules.
-    public func project(_ input: MLXArray) -> [MLXArray]? {
+    public func project(
+        _ input: MLXArray, using project: PreparedAffineQuantizedProjectionFusion.Projection? = nil
+    ) -> [MLXArray]? {
         guard input.dim(-1) == inputDimensions else { return nil }
-        let combined = quantizedMM(
+        let combined = project?(input, weight, scales, biases, groupSize, bits) ?? quantizedMM(
             input,
             weight,
             scales: scales,
@@ -125,11 +133,13 @@ public final class AffineQuantizedProjectionFusionCache {
 
     /// Return nil when no compatible state is published or the runtime input
     /// does not satisfy the prepared input contract.
-    public func project(_ input: MLXArray) -> [MLXArray]? {
+    public func project(
+        _ input: MLXArray, using project: PreparedAffineQuantizedProjectionFusion.Projection? = nil
+    ) -> [MLXArray]? {
         lock.lock()
         let snapshot = prepared
         lock.unlock()
-        return snapshot?.project(input)
+        return snapshot?.project(input, using: project)
     }
 }
 

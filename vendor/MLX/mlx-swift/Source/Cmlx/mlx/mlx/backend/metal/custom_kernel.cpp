@@ -7,6 +7,7 @@
 #include "mlx/fast_primitives.h"
 
 #include <fmt/format.h>
+#include <string_view>
 
 namespace mlx::core::fast {
 
@@ -49,8 +50,16 @@ void CustomKernel::eval_gpu(
 
   std::string lib_name = fmt::format(
       "{}_{:x}_{}", name_, std::hash<std::string>{}(source_), compile_options_);
-  auto lib = d.get_library(
-      lib_name, compile_options_, [this] { return metal::utils() + source_; });
+  auto lib = d.get_library(lib_name, compile_options_, [this] {
+    // Metal runtime compilation has no filesystem include path. Opt in to
+    // the bundled Steel tile helpers only for kernels requesting this header.
+    constexpr std::string_view header = "#include <mlx/steel_attention.h>";
+    if (source_.compare(0, header.size(), header) == 0) {
+      return std::string(metal::utils()) + metal::steel_attention() +
+          source_.substr(header.size());
+    }
+    return metal::utils() + source_;
+  });
   auto kernel = d.get_kernel(name_, lib);
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);

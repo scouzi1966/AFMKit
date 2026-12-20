@@ -383,10 +383,14 @@ private class MuseGlimmerTextMLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray, inference: Bool) -> MLXArray {
-        if inference, x.dim(1) == 1, let pair = projections.project(x) {
-            return downProj(silu(pair[0]) * pair[1])
+        if inference, x.dim(1) == 1, let pair = projections.project(x, using: MuseGlimmerKernels.project) {
+            let h = MuseGlimmerKernels.gate(pair[0], pair[1], swish: true, inference: true)
+            return MuseGlimmerKernels.linear(downProj, h, inference: true)
         }
-        return downProj(silu(gateProj(x)) * upProj(x))
+        let g = MuseGlimmerKernels.linear(gateProj, x, inference: inference)
+        let u = MuseGlimmerKernels.linear(upProj, x, inference: inference)
+        let h = MuseGlimmerKernels.gate(g, u, swish: true, inference: inference)
+        return MuseGlimmerKernels.linear(downProj, h, inference: inference)
     }
 }
 
@@ -467,10 +471,13 @@ private class MuseGlimmerTextAttention: Module {
 
         // Only single-token decode benefits from the larger matrix-vector
         // product. Keep the independent, contiguous projections for prefill.
-        let parts = length == 1 && cache != nil ? projections.project(x) : nil
-        var queries = (parts?[0] ?? queryProj(queryInput)).reshaped(batch, queryCount, heads, headDimensions)
-        var keys = (parts?[1] ?? keyProj(x)).reshaped(batch, length, kvHeads, headDimensions)
-        var values = (parts?[2] ?? valueProj(x)).reshaped(batch, length, kvHeads, headDimensions)
+        let parts = length == 1 && cache != nil ? projections.project(x, using: MuseGlimmerKernels.project) : nil
+        func project(_ linear: Linear, _ input: MLXArray) -> MLXArray {
+            MuseGlimmerKernels.linear(linear, input, inference: cache != nil)
+        }
+        var queries = (parts?[0] ?? project(queryProj, queryInput)).reshaped(batch, queryCount, heads, headDimensions)
+        var keys = (parts?[1] ?? project(keyProj, x)).reshaped(batch, length, kvHeads, headDimensions)
+        var values = (parts?[2] ?? project(valueProj, x)).reshaped(batch, length, kvHeads, headDimensions)
 
         queries = (qkNorm(queries) * qkScaleFactor).transposed(0, 2, 1, 3)
         keys = qkNorm(keys).transposed(0, 2, 1, 3)
@@ -482,19 +489,25 @@ private class MuseGlimmerTextAttention: Module {
             keys = rope(keys, offset: offset)
         }
 
-        var output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
+        var output: MLXArray
+        if (3...8).contains(length), !isSliding, case .causal = mask, let cache,
+           type(of: cache) == StandardKVCache.self, MuseGlimmerKernels.supported {
+            let (k, v) = cache.update(keys: keys, values: values)
+            output = MuseGlimmerKernels.attention(queries, k, v, scale: scale)
+                ?? MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: k, values: v, scale: scale, mask: mask)
+        } else {
+            output = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values,
+                cache: cache, scale: scale, mask: mask)
+        }
         output = output.transposed(0, 2, 1, 3).reshaped(batch, queryCount, -1)
 
         // Gate is computed from the layer input, not the attention output.
-        output = output * sigmoid(parts?[3] ?? gateProj(queryInput))
-        return outputProj(output)
+        output = MuseGlimmerKernels.gate(
+            parts?[3] ?? project(gateProj, queryInput), output,
+            swish: false, inference: cache != nil)
+        return project(outputProj, output)
     }
 }
 
@@ -651,7 +664,8 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
                         lastTokenOnly: lastTokenOnly)
 
         let hidden = lastTokenOnly && out.dim(1) > 1 ? out[0..., (-1)..., 0...] : out
-        var logits = lmHead(hidden) * config.outputMultiplier
+        var logits = MuseGlimmerKernels.linear(lmHead, hidden, inference: cache != nil)
+            * config.outputMultiplier
         let cap = config.finalLogitSoftcapping
         if cap > 0 {
             logits = tanh(logits / cap) * cap
