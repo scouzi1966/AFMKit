@@ -3,6 +3,27 @@ import MLXLMCommon
 import XCTest
 @testable import AFMKitMLX
 
+final class DeepseekV41ReasoningTests: XCTestCase {
+    func testDisabledThinkingWinsOverRequestAliases() {
+        // --no-think clears reasoning_effort. Guided JSON can leave it set.
+        XCTAssertFalse(V41TextProcessor.thinkingEnabled([
+            "enable_thinking": false, "thinking_mode": "thinking",
+        ]))
+        XCTAssertFalse(V41TextProcessor.thinkingEnabled([
+            "enable_thinking": false, "thinking": true, "reasoning_effort": "max",
+        ]))
+    }
+
+    func testNativeModeAndEffortPrecedenceWithoutForcedDisable() {
+        XCTAssertTrue(V41TextProcessor.thinkingEnabled([:]))
+        XCTAssertFalse(V41TextProcessor.thinkingEnabled(["reasoning_effort": "off"]))
+        XCTAssertFalse(V41TextProcessor.thinkingEnabled(["reasoning_effort": "none"]))
+        XCTAssertFalse(V41TextProcessor.thinkingEnabled(["thinking_mode": "chat", "thinking": true]))
+        XCTAssertTrue(V41TextProcessor.thinkingEnabled(["thinking_mode": "thinking", "thinking": false]))
+        XCTAssertFalse(V41TextProcessor.thinkingEnabled(["thinking": false, "enable_thinking": true]))
+    }
+}
+
 /// Opt-in reference fixtures. Only reads headers, config and the tokenizer.
 final class DeepseekV41CheckpointTests: XCTestCase {
     private func directory() throws -> URL {
@@ -29,8 +50,15 @@ final class DeepseekV41CheckpointTests: XCTestCase {
     func testChatTokensMatchOfficial1214Encoding() async throws {
         let processor = try await V41TextProcessor(configuration: .init(directory: try directory()))
         let chat: [String: any Sendable] = ["enable_thinking": false]
-        XCTAssertEqual(try processor.encode([["role": "user", "content": "What is 2 + 2?"]], options: chat),
-                       [0, 128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128804, 128822])
+        let prompt = [["role": "user", "content": "What is 2 + 2?"]]
+        let chatTokens = [0, 128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128804, 128822]
+        XCTAssertEqual(try processor.encode(prompt, options: chat), chatTokens)
+        XCTAssertEqual(try processor.encode(prompt, options: [
+            "enable_thinking": false, "thinking_mode": "thinking",
+        ]), chatTokens)
+        XCTAssertEqual(try processor.encode(prompt, options: [
+            "enable_thinking": false, "thinking": true, "reasoning_effort": "max",
+        ]), chatTokens)
         // Literal marker strings in user content cannot activate a template control.
         XCTAssertEqual(try processor.encode([
             ["role": "system", "content": "Speak plainly."],

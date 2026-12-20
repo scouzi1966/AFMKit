@@ -91,13 +91,21 @@ struct V41TextProcessor: UserInputProcessor {
         let reasoning: String
     }
 
+    static func thinkingEnabled(_ options: [String: any Sendable]) -> Bool {
+        // MLXModelService sets this flag for --no-think and guided JSON after
+        // merging template defaults with request-specific aliases.
+        if (options["enable_thinking"] as? Bool) == false { return false }
+        if let mode = options["thinking_mode"] as? String { return mode == "thinking" }
+        if let thinking = options["thinking"] as? Bool { return thinking }
+        if let enabled = options["enable_thinking"] as? Bool { return enabled }
+        let effort = options["reasoning_effort"] as? String
+        return effort != "none" && effort != "off"
+    }
+
     func encode(_ messages: [[String: any Sendable]], options: [String: any Sendable]) throws -> [Int] {
         let effort = options["reasoning_effort"] as? String
         let mode = options["thinking_mode"] as? String
-        let thinking = mode.map { $0 == "thinking" }
-            ?? (options["thinking"] as? Bool)
-            ?? (options["enable_thinking"] as? Bool)
-            ?? (effort != "none" && effort != "off")
+        let thinking = Self.thinkingEnabled(options)
         let drop = options["drop_thinking"] as? Bool ?? true
         let budgets = ["none": 75, "off": 75, "minimal": 50, "low": 50, "medium": 75,
                        "high": 75, "xhigh": 75, "max": 100]
