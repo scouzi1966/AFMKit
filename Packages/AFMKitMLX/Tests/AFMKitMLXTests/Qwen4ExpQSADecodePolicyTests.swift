@@ -6,6 +6,38 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testTiledGreedySelectionPreservesMLXWinner() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let size = 248320
+        let index = MLXArray(0..<size).asType(.float32)
+        for dtype: DType in [.bfloat16, .float32] {
+            func compare(_ values: MLXArray) {
+                let logits = values.asType(dtype).reshaped(1, size)
+                let expected = argMax(logits, axis: -1)
+                let actual = ArgMaxSampler.tileWinner(logits)
+                XCTAssertEqual(actual.shape, expected.shape)
+                XCTAssertEqual(actual.dtype, expected.dtype)
+                XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
+                XCTAssertTrue(arrayEqual(ArgMaxSampler().sample(logits: logits), expected).item(Bool.self))
+            }
+            compare(index)
+            compare(-index)
+            compare(sin(index * 0.197))
+            compare(MLXArray.full([size], values: MLXArray(-Float.infinity)))
+            for value: Float in [1, .infinity, .nan] {
+                var tied = [Float](repeating: -1, count: size)
+                tied[512] = value
+                tied[size - 1] = value
+                compare(MLXArray(tied))
+                tied[511] = value
+                compare(MLXArray(tied))
+            }
+        }
+        let batched = sin(MLXArray(0..<1024).asType(.float32)).reshaped(2, 512)
+        XCTAssertTrue(arrayEqual(ArgMaxSampler().sample(logits: batched),
+                                 argMax(batched, axis: -1)).item(Bool.self))
+    }
+
     func testCommunitySingletonProjectionMatchesMLX() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         try checkSingletonProjection(bits: 4)

@@ -3,6 +3,9 @@
 import Foundation
 import MLX
 import Tokenizers
+#if canImport(Metal)
+import Metal
+#endif
 
 /// A `LogitSampler` is responsible for sampling `logits` produced by
 /// a ``LanguageModel`` to produce a token.
@@ -223,8 +226,36 @@ public struct GenerateParameters: Sendable {
 public struct ArgMaxSampler: LogitSampler {
     public init() {}
 
+    private static let tiledQwen4: Bool = {
+        if let override = ProcessInfo.processInfo.environment["AFM_QWEN4_TILED_ARGMAX"] {
+            return override == "1"
+        }
+        #if canImport(Metal)
+        return MTLCreateSystemDefaultDevice()?.name == "Apple M3 Ultra"
+        #else
+        return false
+        #endif
+    }()
+
+    // A single 248,320-token row leaves the native reduction with one
+    // threadgroup. Run independent tiles, then select among their winners.
+    // Both stages use MLX argMax in token order to preserve tie handling.
+    static func tileWinner(_ logits: MLXArray) -> MLXArray {
+        let width = 512
+        let rows = logits.reshaped(-1, width)
+        let columns = argMax(rows, axis: -1, keepDims: true)
+        let peaks = takeAlong(rows, columns, axis: -1)
+        let tile = argMax(peaks.reshaped(1, -1), axis: -1)
+        return (tile * width + take(columns, tile)).asType(tile.dtype)
+    }
+
     public func sample(logits: MLXArray) -> MLXArray {
-        argMax(logits, axis: -1)
+        if Self.tiledQwen4, logits.shape == [1, 248320],
+           logits.dtype == .bfloat16 || logits.dtype == .float32,
+           Device.defaultDevice().deviceType == .gpu {
+            return Self.tileWinner(logits)
+        }
+        return argMax(logits, axis: -1)
     }
 }
 
