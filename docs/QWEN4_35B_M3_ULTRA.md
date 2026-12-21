@@ -2,8 +2,37 @@
 
 ## Serial text updates on December 21, 2026
 
-The latest M3 Ultra run paired maclocal-api `ffef0d9` with AFMKit
-`6582420`. The historical experiments below describe earlier versions.
+The M3 Ultra runs paired maclocal-api `ffef0d9` with AFMKit `bb98131`
+for the final split attention kernel and `6582420` for the earlier
+cache and decode measurements below.
+
+**Four sparse reads per step.** The split kernel now loads four key and
+value fragments before processing their scores. It keeps the original
+32 softmax chains per head and the order of all FP32 updates. Separate
+key and value strides also work with interleaved heads. The eight-read
+schedule used by [MLX-Serve](https://github.com/ddalcu/mlx-serve/blob/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c/src/kernels/attention/qsa_decode_parts.metal#L54)
+ran slower in the AFM trials.
+
+With the same MLX Community 4-bit snapshot, each server received a
+short warm-up and a matched warm-up, then three fresh 4,448–4,449-token
+prompts. The medians below pool two launches per engine, with the
+order of the reference servers reversed on the repeat. All measured
+requests reported zero cached tokens. These are ordinary decode
+tokens/s with greedy text generation and thinking off.
+
+| Generated tokens | AFM | oMLX 0.8.7 | MLX-Serve 26.12.6 | AFM lead vs oMLX | AFM lead vs MLX-Serve |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 159.27 | 152.41 | 144.80 | 4.50% | 9.99% |
+| 1,024 | 157.02 | 151.76 | 143.74 | 3.47% | 9.24% |
+
+At 256 generated tokens AFM reached 2,917 prefill tokens/s, with
+1.543 s to first visible text and 3.152 s total. Client decode was
+158.05 tokens/s. The 10% goal against both engines remains open.
+All twelve 4K answers matched the previous AFM build. The engines
+generated different answers. The new AFM executable had SHA-256
+`e8afd29aa058e0972a1914a71c731dec2734a18c2afd2a212265933a7c0ba5b6`.
+
+### Earlier cache and decode measurements with AFMKit 6582420
 
 **Reusing a shared prompt.** With prefix caching enabled, the 40-layer,
 2,048-wide Qwen4 MoE text model can now save one additional recurrent
@@ -33,7 +62,7 @@ row on M3 Ultra and selects larger command buffers during Qwen4 prompt
 normalization. Set `AFM_QWEN4_PREFILL_BUFFERS=0` for the previous buffer
 limits. The historical explicit `1` still enables broader shape detection.
 
-The split attention kernel pairs sparse addresses without changing
+The earlier split kernel paired sparse addresses without changing
 softmax order. The 4-bit embedding path reads eight head tables per
 dispatch in their original layout. Set `AFM_QWEN4_HEAD_LOOKUP=0` to use
 individual lookups. Dedicated 8-bit affine projections also cover the
