@@ -18,6 +18,30 @@ import Tokenizers
 import Hub
 import HuggingFace
 
+/// Muse uses byte-level BPE. A token can end mid-scalar, so keep those
+/// bytes until the next token or flush them with the tokenizer's normal
+/// replacement at end of stream. Never diff by Swift grapheme count.
+struct MuseStreamDecoder {
+    let decode: ([Int]) -> String
+    private var pending: [Int] = []
+
+    init(decode: @escaping ([Int]) -> String) { self.decode = decode }
+
+    mutating func append(_ token: Int) -> String {
+        pending.append(token)
+        let text = decode(pending)
+        if text.utf8.isEmpty || text.unicodeScalars.last == "\u{FFFD}" { return "" }
+        pending.removeAll(keepingCapacity: true)
+        return text
+    }
+
+    mutating func finish() -> String {
+        guard !pending.isEmpty else { return "" }
+        defer { pending.removeAll() }
+        return decode(pending)
+    }
+}
+
 private enum AFMMLXPreflightedMediaContext {
     @TaskLocal static var request: AFMMLXResolvedMediaRequest?
 }
@@ -4904,7 +4928,7 @@ public final class MLXModelService:
                                                               blockSize: block, onToken: emit)
                                 } else if let gen = mtpBinding?.generator {
                                     if case .muse = gen {
-                                        var decoder = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
+                                        var decoder = MuseStreamDecoder { context.tokenizer.decode(tokens: $0) }
                                         var prefillTime = 0.0
                                         var count = 0
                                         _ = gen.generate(
@@ -4914,12 +4938,16 @@ public final class MLXModelService:
                                             onToken: { id in
                                                 guard !Task.isCancelled else { return false }
                                                 count += 1
-                                                decoder.append(token: id)
-                                                if let delta = decoder.next(), !delta.isEmpty {
+                                                let delta = decoder.append(id)
+                                                if !delta.isEmpty {
                                                     continuation.yield(StreamChunk(text: delta))
                                                 }
                                                 return true
                                             })
+                                        let tail = decoder.finish()
+                                        if !Task.isCancelled, !tail.isEmpty {
+                                            continuation.yield(StreamChunk(text: tail))
+                                        }
                                         return (count, 0, prefillTime)
                                     }
                                     if case .glm(let generator) = gen,

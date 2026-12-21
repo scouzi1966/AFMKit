@@ -382,8 +382,8 @@ private class MuseGlimmerTextMLP: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray, inference: Bool) -> MLXArray {
-        if inference, x.dim(1) == 1 || (4...8).contains(x.dim(1)),
+    func callAsFunction(_ x: MLXArray, inference: Bool, verifying: Bool) -> MLXArray {
+        if inference, x.dim(1) == 1 || (verifying && (4...8).contains(x.dim(1))),
            let pair = projections.project(x, using: MuseGlimmerKernels.project) {
             let h = MuseGlimmerKernels.gate(pair[0], pair[1], swish: true, inference: true)
             return MuseGlimmerKernels.linear(downProj, h, inference: true)
@@ -569,7 +569,7 @@ private class MuseGlimmerDecoderLayer: Module {
         let residual = tailOnly ? x[0..., (-32)..., 0...] : x
         let h = postAttentionLayerNorm.normalized(attn, residual: residual, inference: inference)
         let normalized = preFeedforwardLayerNorm.normalized(h, inference: inference)
-        let up = mlp(normalized, inference: inference)
+        let up = mlp(normalized, inference: inference, verifying: verifying)
         return postFeedforwardLayerNorm.normalized(up, residual: h, inference: inference)
     }
 }
@@ -610,7 +610,8 @@ private class MuseGlimmerTextModel: Module {
         cache: [KVCache?]? = nil,
         inputEmbedding: MLXArray? = nil,
         lastTokenOnly: Bool = false,
-        draft: MuseDraftContext? = nil
+        draft: MuseDraftContext? = nil,
+        verifying: Bool = false
     ) -> MLXArray {
         var h: MLXArray
         if let inputEmbedding {
@@ -638,7 +639,7 @@ private class MuseGlimmerTextModel: Module {
                 && !layer.isSliding && !layer.selfAttention.useRope
                 && layerCache[i].map { type(of: $0) == StandardKVCache.self } == true
             h = layer(h, mask: layer.isSliding ? slidingMask : fullMask,
-                      cache: layerCache[i], tailOnly: tailOnly, verifying: draft != nil)
+                      cache: layerCache[i], tailOnly: tailOnly, verifying: verifying)
             draft?.record(h, at: i)
         }
         return norm(h)
@@ -1303,7 +1304,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     func draftForward(
         _ tokens: MLXArray, cache: [KVCache], capture: MuseDraftContext?, prefill: Bool
     ) -> MLXArray {
-        let hidden = languageModel.model(tokens, cache: cache, draft: capture)
+        let hidden = languageModel.model(tokens, cache: cache, draft: capture, verifying: !prefill)
         if prefill { return hidden }
         let c = config.textConfiguration
         let logits = draftLogits(hidden) * c.outputMultiplier

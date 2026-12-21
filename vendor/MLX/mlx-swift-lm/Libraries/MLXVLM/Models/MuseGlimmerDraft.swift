@@ -39,13 +39,13 @@ public final class MuseGlimmerDraftGenerator {
         let draft = MuseDraftContext(weights: weights)
         let cache = model.newCache(parameters: nil)
         let tokens = MLXArray(promptIds.map { Int32($0) }).reshaped(1, -1)
-        let step = max(1, prefillStepSize ?? 2048)
+        let step = max(1, prefillStepSize ?? MuseDraftHistory.window)
         var start = 0
         while start < promptIds.count - 1 {
             if Task.isCancelled { return [] }
             let end = min(start + step, promptIds.count - 1)
             // The assistant only uses its final sliding window.
-            let keep = end > promptIds.count - 2048
+            let keep = end > promptIds.count - MuseDraftHistory.window
             _ = model.draftForward(tokens[0..., start..<end], cache: cache,
                                    capture: keep ? draft : nil, prefill: true)
             if keep {
@@ -70,24 +70,31 @@ public final class MuseGlimmerDraftGenerator {
         }
         guard emit(first) else { return output }
         var current = first
-        var committed = 1
+        // All preceding prefill chunks were already committed or skipped by
+        // absolute offset. Only the last prompt token is still pending.
+        draft.commit(count: 1)
+        assert(draft.position == promptIds.count)
         var rounds = 0
         var accepted = 0
         generation: while !Task.isCancelled && output.count < maxTokens {
-            draft.commit(count: committed)
             let proposed = draft.propose(model: model, primary: current, depth: depth)
             let ids = concatenated([MLXArray(Int32(current)).reshaped(1, 1), proposed], axis: 1)
             let scores = model.draftForward(ids, cache: cache, capture: draft, prefill: false)
             let selected = MLX.argMax(scores, axis: -1).asType(.int32)
             let winners = selected.asArray(Int32.self)
             let matched = Self.acceptedCount(proposals: proposed.asArray(Int32.self), winners: winners)
-            committed = matched + 1
-            accepted += matched
+            let committed = matched + 1
             rounds += 1
+            let before = output.count
             for token in winners.prefix(committed) {
                 current = Int(token)
-                if !emit(current) { break generation }
+                if !emit(current) {
+                    // EOS, cancellation or a token cap may cut a matching block short.
+                    accepted += min(matched, output.count - before)
+                    break generation
+                }
             }
+            accepted += matched
             guard !Task.isCancelled, !eosIds.contains(current), output.count < maxTokens else { break }
             let rejected = depth - matched
             if rejected > 0 {
@@ -99,19 +106,50 @@ public final class MuseGlimmerDraftGenerator {
                     }
                 }
             }
+            draft.commit(count: committed)
         }
         if ProcessInfo.processInfo.environment["AFM_MUSE_STATS"] == "1" {
-            print("[Muse DFlash] rounds=\(rounds) accepted=\(accepted) output=\(output.count)")
+            let stats = "[Muse DFlash] rounds=\(rounds) accepted=\(accepted) output=\(output.count)\n"
+            FileHandle.standardError.write(Data(stats.utf8))
         }
         return output
+    }
+}
+
+/// Only verified target rows enter this cache. RoPE offsets remain absolute
+/// when old prompt chunks are skipped or evicted from the sliding window.
+struct MuseDraftHistory {
+    static let window = 2048
+    private(set) var position = 0
+    private(set) var layers = [(MLXArray, MLXArray)]()
+
+    mutating func skipPrefix(to offset: Int) {
+        precondition(layers.isEmpty && offset >= position)
+        position = offset
+    }
+
+    mutating func append(_ projected: [(MLXArray, MLXArray)], count: Int) {
+        if layers.isEmpty || count >= Self.window {
+            layers = projected
+        } else {
+            let start = max(0, layers[0].0.dim(2) + count - Self.window)
+            func join(_ old: MLXArray, _ new: MLXArray) -> MLXArray {
+                concatenated([old[0..., 0..., start..., 0...], new], axis: 2)
+            }
+            layers = zip(layers, projected).map { old, new in
+                (join(old.0, new.0), join(old.1, new.1))
+            }
+        }
+        position += count
+        asyncEval(layers.flatMap { [$0.0, $0.1] })
     }
 }
 
 final class MuseDraftContext {
     private let weights: MuseDraftWeights
     private var pending = [MLXArray]()
-    private var history = [(MLXArray, MLXArray)]()
-    private var position = 0
+    private var history = MuseDraftHistory()
+    var position: Int { history.position }
     init(weights: MuseDraftWeights) { self.weights = weights }
 
     func record(_ hidden: MLXArray, at index: Int) {
@@ -121,11 +159,11 @@ final class MuseDraftContext {
         }
     }
 
-    func advance(to offset: Int) { position = offset }
+    func advance(to offset: Int) { history.skipPrefix(to: offset) }
 
     func commit(count: Int) {
         precondition(count > 0 && pending.count == 5)
-        let first = max(0, count - 2048)
+        let first = max(0, count - MuseDraftHistory.window)
         let rows = pending.map { $0[0..., first..<count, 0...] }
         pending.removeAll(keepingCapacity: true)
         let w = weights
@@ -133,33 +171,21 @@ final class MuseDraftContext {
         var next = [(MLXArray, MLXArray)]()
         for i in 0..<5 {
             let name = "layers.\(i).self_attn."
-            let (k, v) = w.kv(ctx, name, offset: position + first)
-            if history.isEmpty || count >= 2048 {
-                next.append((k, v))
-            } else {
-                let (oldK, oldV) = history[i]
-                let start = max(0, oldK.dim(2) + count - 2048)
-                func append(_ old: MLXArray, _ x: MLXArray) -> MLXArray {
-                    concatenated([old[0..., 0..., start..., 0...], x], axis: 2)
-                }
-                next.append((append(oldK, k), append(oldV, v)))
-            }
+            next.append(w.kv(ctx, name, offset: position + first))
         }
-        history = next
-        position += count
-        asyncEval(next.flatMap { [$0.0, $0.1] })
+        history.append(next, count: count)
     }
 
     func propose(model: MuseGlimmer, primary: Int, depth: Int) -> MLXArray {
         let length = depth + 1
         let ids = [Int32(primary)] + [Int32](repeating: 201818, count: depth)
         var h = model.draftEmbedding(MLXArray(ids).reshaped(1, length))
-        let past = history[0].0.dim(2)
+        let past = history.layers[0].0.dim(2)
         let mask: MLXFast.ScaledDotProductAttentionMaskMode
-        if past + depth > 2048 {
+        if past + depth > MuseDraftHistory.window {
             let row = MLXArray(0..<length).reshaped(length, 1)
             let col = MLXArray(0..<(past + length)).reshaped(1, past + length)
-            mask = .array(col .>= row + (past - 2048))
+            mask = .array(col .>= row + (past - MuseDraftHistory.window))
         } else {
             mask = .none
         }
@@ -171,8 +197,8 @@ final class MuseDraftContext {
             let q = w.rotate(w.linear(x, a + "q_proj"), heads: 32, norm: a + "q_norm", offset: position)
             let (k, v) = w.kv(x, a, offset: position)
             let y = MLXFast.scaledDotProductAttention(queries: q,
-                keys: concatenated([history[i].0, k], axis: 2),
-                values: concatenated([history[i].1, v], axis: 2),
+                keys: concatenated([history.layers[i].0, k], axis: 2),
+                values: concatenated([history.layers[i].1, v], axis: 2),
                 scale: 1 / sqrt(Float(128)), mask: mask)
             let out = w.linear(y.transposed(0, 2, 1, 3).reshaped(1, length, 4096), a + "o_proj")
             h = h + w.convolve(out, kernel, base + "attention_conv", 1)
@@ -189,7 +215,7 @@ final class MuseDraftContext {
 final class MuseDraftWeights {
 
     private let tensors: [String: MLXArray]
-    private let projections: [String: (MLXArray, MLXArray, MLXArray?)]
+    private let projections: [String: (MLXArray, MLXArray, MLXArray)]
 
     func norm(_ x: MLXArray, _ name: String) -> MLXArray {
         MLXFast.rmsNorm(x, weight: tensors[name + ".weight"]!, eps: 1e-5)
@@ -220,14 +246,20 @@ final class MuseDraftWeights {
     }
 
     func convolve(_ x: MLXArray, _ kernel: MLXArray, _ name: String, _ stage: Int) -> MLXArray {
-        let count = x.dim(1)
         let base = tensors[name + ".base_kernel"]!.reshaped(2, 2, 416, 16)
         let dynamic = kernel[0..., stage, 0..., 0...].expandedDimensions(axis: -1)
         let coeff = base[stage, 0..., 0..., 0...] + dynamic
-        let prev = concatenated([MLXArray.zeros([1, 1, 6656], dtype: x.dtype),
-            x[0..., ..<(count - 1), 0...]], axis: 1)
+        let prev = Self.previousProposalRows(x)
         let current = x * coeff[0..., 0, 0..., 0...].reshaped(x.shape)
         return current + prev * coeff[0..., 1, 0..., 0...].reshaped(x.shape)
+    }
+
+    // DFlash2 convolves the anchor and masks within one proposal only.
+    // Prefill supplies K/V directly, never convolution inputs. Carrying the
+    // previous block's last mask here would leak an unverified prediction.
+    static func previousProposalRows(_ x: MLXArray) -> MLXArray {
+        concatenated([MLXArray.zeros([1, 1, x.dim(2)], dtype: x.dtype),
+            x[0..., ..<(x.dim(1) - 1), 0...]], axis: 1)
     }
 
     // Condition each position's top-16 candidates on the preceding proposal.
@@ -287,7 +319,7 @@ final class MuseDraftWeights {
         try Self.validate(config)
         let raw = try MLX.loadArrays(url: directory.appendingPathComponent("model.safetensors"))
         var fixed = [String: MLXArray]()
-        var packed = [String: (MLXArray, MLXArray, MLXArray?)]()
+        var packed = [String: (MLXArray, MLXArray, MLXArray)]()
         func tensor(_ name: String, _ shape: [Int]) throws -> MLXArray {
             guard let t = raw[name], t.shape == shape, t.dtype == .bfloat16
             else { throw Failure.invalidTensor(name) }
@@ -295,7 +327,9 @@ final class MuseDraftWeights {
         }
         func matrix(_ name: String, _ rows: Int, _ cols: Int) throws {
             let weight = try tensor(name + ".weight", [rows, cols])
-            packed[name] = MLX.quantized(weight, groupSize: 64, bits: 4)
+            let (matrix, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)
+            guard let biases else { throw Failure.invalidTensor(name) }
+            packed[name] = (matrix, scales, biases)
         }
         func keep(_ name: String, _ shape: [Int]) throws {
             fixed[name] = try tensor(name, shape)
@@ -323,7 +357,7 @@ final class MuseDraftWeights {
             for n in ["gate", "up"] { try matrix(b + "mlp." + n + "_proj", 19968, 6656) }
             try matrix(b + "mlp.down_proj", 6656, 19968)
         }
-        eval(Array(fixed.values) + packed.values.flatMap { [$0.0, $0.1, $0.2!] })
+        eval(Array(fixed.values) + packed.values.flatMap { [$0.0, $0.1, $0.2] })
         tensors = fixed
         projections = packed
     }

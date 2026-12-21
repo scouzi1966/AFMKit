@@ -67,6 +67,44 @@ final class MuseGlimmer15Tests: XCTestCase {
         }
     }
 
+    func testDraftStreamPreservesSplitScalarsCombiningMarksAndTruncatedTail() {
+        for input in [Array("Aé🇨🇦e\u{301}".utf8), [0x41, 0xE2, 0x82], [0xEF, 0xBF, 0xBD]] {
+            var decoder = MuseStreamDecoder { String(decoding: $0.map(UInt8.init), as: UTF8.self) }
+            var streamed = ""
+            for byte in input { streamed += decoder.append(Int(byte)) }
+            streamed += decoder.finish()
+            XCTAssertEqual(Array(streamed.utf8), Array(String(decoding: input, as: UTF8.self).utf8))
+            XCTAssertEqual(decoder.finish(), "")
+        }
+    }
+
+    func testDraftPromptHistoryKeepsSuffixAndAbsolutePosition() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        var history = MuseDraftHistory()
+        let window = MuseDraftHistory.window
+        history.skipPrefix(to: window)
+        func append(_ ids: Range<Int>) {
+            let rows = MLXArray(ids).reshaped(1, 1, -1, 1)
+            history.append([(rows, rows + 1)], count: ids.count)
+        }
+        append(window..<(2 * window))
+        append((2 * window)..<(2 * window + 1)) // last prompt token before first draft
+        XCTAssertEqual(history.position, 2 * window + 1)
+        XCTAssertEqual(history.layers[0].0.asArray(Int32.self).map(Int.init), Array((window + 1)...(2 * window)))
+        append((2 * window + 1)..<(2 * window + 4)) // verified prefix
+        XCTAssertEqual(history.position, 2 * window + 4)
+        XCTAssertEqual(history.layers[0].1.asArray(Int32.self).map(Int.init), Array((window + 5)...(2 * window + 4)))
+    }
+
+    func testDraftConvolutionRestartsAtEachAnchor() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for anchor in [11, 22] {
+            let block = MLXArray([Int32(anchor), 99, 98]).reshaped(1, 3, 1)
+            let previous = MuseDraftWeights.previousProposalRows(block)
+            XCTAssertEqual(previous.asArray(Int32.self), [0, Int32(anchor), 99])
+        }
+    }
+
     func testDraftAcceptsOnlyTheMatchingPrefix() {
         let count = MuseGlimmerDraftGenerator.acceptedCount
         XCTAssertEqual(count([], [12]), 0)
