@@ -1,5 +1,47 @@
 # Qwen4-35B-A3B community MLX decode on M3 Ultra
 
+## Serial text updates on December 21, 2026
+
+The latest M3 Ultra run paired maclocal-api `ffef0d9` with AFMKit
+`6582420`. The historical experiments below describe earlier versions.
+
+**Reusing a shared prompt.** With prefix caching enabled, the 40-layer,
+2,048-wide Qwen4 MoE text model can now save one additional recurrent
+state on a serial cache miss. It uses the last complete 1,024-token chunk
+before the near-end snapshot. This preserves the original prefill splits.
+Changing more than the last 31 tokens can now reuse work when the new
+prompt shares that chunk. The entry uses memory and counts against the
+existing cache limit. Set `AFM_QWEN4_REPLAY_CHUNK=0` to disable it.
+The optimization requires serial prefill overlap and does not change
+vision or batch scheduling.
+
+On the 512 GB M3 Ultra, we primed each server with a common opening
+and then changed the leading word of the final Swift tutorial request.
+For 4,452–4,453 input tokens and 256 generated tokens, AFM reused 4,096
+tokens and returned first text in 244 ms. Median total times across
+two launches and six follow-ups per engine were 1.890 s for AFM,
+2.154 s for oMLX 0.8.7 and 3.324 s for MLX-Serve 26.12.6 without MTP
+or PLD. The same AFM build took 3.163 s with the extra entry disabled.
+The six answers matched full recomputation. oMLX reused more tokens
+and finished sooner on the shorter and longer shared prompts.
+
+**Fresh prompts.** The same 4-bit snapshot with the uncached tutorial
+requests below reached 2,937 prefill and 155.93 decode tokens/s at
+4,448–4,449 tokens. The packaged AFM v0.9.21 control reached 2,740 and
+148.69 respectively. AFM now uses eight lanes per packed gated-delta
+row on M3 Ultra and selects larger command buffers during Qwen4 prompt
+normalization. Set `AFM_QWEN4_PREFILL_BUFFERS=0` for the previous buffer
+limits. The historical explicit `1` still enables broader shape detection.
+
+The split attention kernel pairs sparse addresses without changing
+softmax order. The 4-bit embedding path reads eight head tables per
+dispatch in their original layout. Set `AFM_QWEN4_HEAD_LOOKUP=0` to use
+individual lookups. Dedicated 8-bit affine projections also cover the
+mixed-precision oQ4e and oQ6e checkpoints. Their ordinary decode rates
+rose from 40.59 to 104.96 and from 39.05 to 92.17 tokens/s respectively,
+with identical output on the three measured requests per checkpoint.
+The opt-in MTP throughput profile changed all six longer responses.
+
 ## Hyper-connection benchmark
 
 The test used a 512 GB M3 Ultra and `mlx-community/Qwen4-35B-A3B-4bit`.
@@ -693,7 +735,7 @@ decode tokens/s relative to the initial default. All six explicit AFM
 settings and the repeat matched the initial AFM text and cache checks.
 The two servers produced different text on the same prompts.
 
-### Opt-in prompt scheduling
+### Earlier opt-in prompt scheduling
 
 Launch the release CLI with `AFM_QWEN4_PREFILL_BUFFERS=1` to test
 larger buffers during prompt processing. Leave the variable unset for
