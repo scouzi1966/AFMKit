@@ -59,6 +59,50 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             eos: eos, rows: rows, shards: Array(tables.dropLast())))
     }
 
+    func testShardedHeadLookupMatchesQuantizedEmbeddings() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let stride = 11
+        let rows = (0..<16).map { Int64(8 * stride + ($0.isMultiple(of: 2) ? -1 : 1)) }
+        let offsets = rows.indices.map { rows.prefix($0).reduce(Int64(0), +) }
+        let eos = 248046
+        let multipliers: [Int64] = [Int64.max, 31775391, 61814311]
+        for bits in [4, 6] {
+            let tables: [Embedding] = (0..<128).map { index in
+                let range = MLXArray(0..<(stride * 128)).asType(.float32)
+                let values = sin(range * Float(0.013) + Float(index)).asType(.bfloat16)
+                return QuantizedEmbedding(
+                    weight: values.reshaped(stride, 128), groupSize: 32, bits: bits)
+            }
+            func gather(_ history: [Int64], _ counts: [Int64], _ shards: [Embedding]) -> MLXArray? {
+                Qwen4ShardedHeadLookup.call(
+                    history: MLXArray(history).reshaped(1, 3), multipliers: MLXArray(multipliers),
+                    eos: eos, rows: counts, stride: stride, shards: shards)
+            }
+            // The first two cases touch both edges of the nine-shard windows.
+            for history: [Int64] in [[0, 0, 0], [0, 0, 2], [47, 7, 11], [4, 248046, 11]] {
+                let reference = qwen4MappedNGramRowIDs(
+                    previous: Array(history.prefix(2)), input: [history[2]], batchSize: 1, inputLength: 1,
+                    contextLength: 2, ngramSize: 3, headsPerNgram: 8, eosTokenID: Int64(eos),
+                    headSizes: rows, headOffsets: offsets, multipliers: multipliers)
+                let actual = try XCTUnwrap(gather(history, rows, tables))
+                let expected = concatenated(reference.rowIDs.map { id in
+                    let index = Int(id)
+                    return tables[index / stride](MLXArray([Int32(index % stride)]).reshaped(1, 1))
+                }, axis: -1)
+                XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "\(bits) bits, \(history)")
+            }
+            XCTAssertNil(gather([1, 2, 3], rows, Array(tables.dropLast())))
+            var wide = rows
+            wide[0] = Int64(9 * stride + 1)
+            XCTAssertNil(gather([1, 2, 3], wide, tables))
+            var mixed = tables
+            mixed[3] = QuantizedEmbedding(
+                weight: MLXArray.zeros([stride, 128], dtype: .bfloat16),
+                groupSize: 32, bits: bits == 4 ? 6 : 4)
+            XCTAssertNil(gather([1, 2, 3], rows, mixed))
+        }
+    }
+
     func testCommunityExpertVectorsMatchBothDecodeStages() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         // Only the eight accessed experts are needed for the two kernel comparisons.

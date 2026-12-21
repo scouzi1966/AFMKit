@@ -4881,6 +4881,100 @@ enum Qwen4HeadLookup {
     }
 }
 
+// oQ partitions one padded table into 128 equal shards. Each hash head
+// spans at most nine of them, including partial shards at both ends.
+// Bind that window so decode never resolves device indices on the CPU.
+enum Qwen4ShardedHeadLookup {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SHARDED_LOOKUP"] != "0"
+
+    // Three inputs per shard, three for the hash and one output use all
+    // 31 Metal buffer slots. Only the selected row is read.
+    private static let gather: MLXFast.MLXFastKernel = {
+        let bindings = (0..<9).flatMap { ["wt\($0)", "sc\($0)", "bi\($0)"] }
+        let cases = (0..<9).map { i in
+            """
+            case \(i): {
+                const uint bit = col * BITS;
+                const uint word = row * (4 * BITS) + bit / 32;
+                const uint shift = bit % 32;
+                uint code = wt\(i)[word] >> shift;
+                if constexpr (BITS == 6) {
+                    if (shift > 26) code |= wt\(i)[word + 1] << (32 - shift);
+                }
+                code &= (1u << BITS) - 1;
+                output[col] = sc\(i)[g] * uchar(code) + bi\(i)[g];
+                break;
+            }
+            """
+        }.joined(separator: "\n")
+        return MLXFast.metalKernel(
+            name: "qwen4_sharded_head_lookup",
+            inputNames: ["history", "multipliers", "params"] + bindings,
+            outputNames: ["output"], source: """
+                const uint col = thread_position_in_threadgroup.x;
+                const ulong last = ulong(history[1]);
+                const ulong before = last == EOS ? ulong(EOS) : ulong(history[0]);
+                ulong hash = ulong(history[2]) * ulong(multipliers[0]);
+                hash ^= last * ulong(multipliers[1]);
+                if (params[2]) hash ^= before * ulong(multipliers[2]);
+                const long modulus = long(params[0]);
+                const long rem = as_type<long>(hash) % modulus;
+                const uint index = uint(rem < 0 ? rem + modulus : rem) + params[1];
+                const uint row = index % STRIDE;
+                const uint g = row * 4 + col / 32;
+                switch (index / STRIDE) {
+                    \(cases)
+                }
+                """)
+    }()
+
+    static func call(
+        history: MLXArray, multipliers: MLXArray, eos: Int, rows: [Int64],
+        stride: Int, shards: [Embedding]
+    ) -> MLXArray? {
+        guard enabled, history.shape == [1, 3], history.dtype == .int64,
+              multipliers.shape == [3], multipliers.dtype == .int64,
+              rows.count == 16, shards.count == 128,
+              stride > 0, stride <= Int(Int32.max) / 128,
+              let bits = (shards.first as? QuantizedEmbedding)?.bits, bits == 4 || bits == 6,
+              Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+
+        var inputs = [MLXArray]()
+        inputs.reserveCapacity(3 * shards.count)
+        for shard in shards {
+            guard let q = shard as? QuantizedEmbedding, type(of: q) == QuantizedEmbedding.self,
+                  q.mode == .affine, q.bits == bits, q.groupSize == 32,
+                  q.weight.dtype == .uint32, q.weight.shape == [stride, 4 * bits],
+                  q.scales.dtype == .bfloat16, q.scales.shape == [stride, 4],
+                  let bias = q.biases, bias.dtype == q.scales.dtype, bias.shape == q.scales.shape
+            else { return nil }
+            inputs.append(q.weight)
+            inputs.append(q.scales)
+            inputs.append(bias)
+        }
+
+        var heads = [MLXArray]()
+        var offset = 0
+        for (head, count) in rows.enumerated() {
+            guard count > 0, count <= Int64(shards.count * stride - offset) else { return nil }
+            // Back up the final window if fewer than nine shards remain.
+            let first = min(offset / stride, shards.count - 9)
+            let start = offset - first * stride
+            guard start + Int(count) <= 9 * stride else { return nil }
+            let params = MLXArray([UInt32(count), UInt32(start), head < 8 ? 0 : 1])
+            let bindings = inputs[(first * 3)..<(first * 3 + 27)]
+            heads.append(gather([history, multipliers, params] + bindings,
+                template: [("BITS", bits), ("STRIDE", stride), ("EOS", eos)],
+                grid: (128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, 1, 128]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0])
+            offset += Int(count)
+        }
+        return concatenated(heads, axis: -1)
+    }
+}
+
 final class Qwen4ExpNGramEmbedding: Module {
     static let residentCPULookupEnabled =
         QwenMTPExecutionProfile.environment["AFM_QWEN_RESIDENT_CPU_NGRAM"] == "1"
@@ -5126,6 +5220,13 @@ final class Qwen4ExpNGramEmbedding: Module {
            let result = Qwen4HeadLookup.call(
                history: history, multipliers: layerMultipliers, eos: eosTokenID,
                rows: hostHeadSizes, shards: table.shards) {
+            return result
+        }
+        if !perHeadTables, ngramSize == 3, headsPerNgram == 8, ids.shape == [1, 1],
+           let table = ngramEmbedding, table.selectiveLookupEnabled,
+           let result = Qwen4ShardedHeadLookup.call(
+               history: history, multipliers: layerMultipliers, eos: eosTokenID,
+               rows: hostHeadSizes, stride: table.rowsPerShard, shards: table.shards) {
             return result
         }
         let shiftedIDs = (0 ..< ngramSize).map { shifted(history, by: $0) }
