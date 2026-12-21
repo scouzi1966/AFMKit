@@ -354,6 +354,28 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
         }
     }
 
+    func testSplitAttentionStagesInterleavedKVHeads() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let query = cos(MLXArray(0..<(16 * 256)).asType(.float32) * 0.019)
+            .asType(.bfloat16).reshaped(1, 16, 1, 256)
+        // Time steps in K span both heads. V uses a separate capacity stride.
+        let index = MLXArray(0..<(2 * 4096 * 256)).asType(.float32)
+        let keys = sin(index * 0.0163).asType(.bfloat16)
+            .reshaped(1, 4096, 2, 256).transposed(0, 2, 1, 3)
+        let values = cos(index * 0.0121).asType(.bfloat16).reshaped(1, 2, 4096, 256)
+        let ids = (0..<512).map { Int32(($0 * 719) % 1023) }.sorted()
+        let blocks = MLXArray(ids).reshaped(1, 1, 512)
+        func run(_ split: Bool) throws -> MLXArray {
+            try XCTUnwrap(Qwen4ExpQSADecodeAttention.call(
+                queries: query, keys: keys[0..., 0..., ..<4095, 0...],
+                values: values[0..., 0..., ..<4095, 0...], scale: 0.0625,
+                selectedBlocks: blocks, compressionRatio: 4, splitForTesting: split))
+        }
+        let expected = try run(false)
+        let actual = try run(true)
+        XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
+    }
+
     func testCommunitySharedExpertGateMatchesNativeQMV() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let index = MLXArray(0..<2048).asType(.float32)

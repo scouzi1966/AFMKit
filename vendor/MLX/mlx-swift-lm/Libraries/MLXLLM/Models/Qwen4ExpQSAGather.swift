@@ -808,32 +808,37 @@ enum Qwen4ExpQSADecodeAttention {
             && dtype == .bfloat16
     }
 
+    private static func updateChain(key: String, value: String) -> String {
+        """
+            float score = 0.0f;
+            for (int element = 0; element < values_per_lane; ++element) {
+                score += query_fragment[element] * float(\(key)[element]);
+            }
+            score = metal::simd_sum(score);
+
+            const float new_maximum = metal::max(maximum, score);
+            const float previous_factor = metal::fast::exp(
+                maximum - new_maximum);
+            const float score_factor = metal::fast::exp(
+                score - new_maximum);
+            maximum = new_maximum;
+            exponential_sum = exponential_sum * previous_factor
+                + score_factor;
+            for (int element = 0; element < values_per_lane; ++element) {
+                output_fragment[element] = output_fragment[element]
+                    * previous_factor + score_factor * float(\(value)[element]);
+            }
+        """
+    }
+
     private static let accumulateToken = """
                 const device T* key = key_base
                     + (long)position * keys_strides[2]
                     + (long)lane * values_per_lane;
-                float score = 0.0f;
-                for (int element = 0; element < values_per_lane; ++element) {
-                    score += query_fragment[element] * float(key[element]);
-                }
-                score = metal::simd_sum(score);
-
-                const float new_maximum = metal::max(maximum, score);
-                const float previous_factor = metal::fast::exp(
-                    maximum - new_maximum);
-                const float score_factor = metal::fast::exp(
-                    score - new_maximum);
-                maximum = new_maximum;
-                exponential_sum = exponential_sum * previous_factor
-                    + score_factor;
-
                 const device T* value = value_base
                     + (long)position * values_strides[2]
                     + (long)lane * values_per_lane;
-                for (int element = 0; element < values_per_lane; ++element) {
-                    output_fragment[element] = output_fragment[element]
-                        * previous_factor + score_factor * float(value[element]);
-                }
+                \(updateChain(key: "key", value: "value"))
             """
 
     // Preserve the original 32 strided softmax chains per head. In the split
@@ -888,18 +893,33 @@ enum Qwen4ExpQSADecodeAttention {
             float maximum = -3.0e38f;
             float exponential_sum = 0.0f;
             int virtual_index = int(simd_group);
-            // Load the next sparse address before working on this one.
-            // Keep the softmax update order and handle the tail separately.
+            // Stage four independent KV reads per chain before consuming any.
+            // Keep the BF16 fragments in registers. Every FP32 softmax update
+            // stays in its original order, including the uncompressed tail.
             if constexpr (PAIRED) {
-                for (; virtual_index + simd_groups < selected_tokens; virtual_index += 2 * simd_groups) {
-                    const int p0 = selected[virtual_index / COMPRESSION_RATIO] * COMPRESSION_RATIO
-                        + virtual_index % COMPRESSION_RATIO;
-                    const int p1 = selected[(virtual_index + simd_groups) / COMPRESSION_RATIO]
-                        * COMPRESSION_RATIO + (virtual_index + simd_groups) % COMPRESSION_RATIO;
+                constexpr int width = 4;
+                for (; virtual_index + (width - 1) * simd_groups < selected_tokens;
+                     virtual_index += width * simd_groups) {
+                    T staged_keys[width][values_per_lane];
+                    T staged_values[width][values_per_lane];
                     #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        const int position = j == 0 ? p0 : p1;
-                        \(accumulateToken)
+                    for (int j = 0; j < width; ++j) {
+                        const int index = virtual_index + j * simd_groups;
+                        const int position = selected[index / COMPRESSION_RATIO]
+                            * COMPRESSION_RATIO + index % COMPRESSION_RATIO;
+                        const device T* key = key_base + (long)position * keys_strides[2]
+                            + (long)lane * values_per_lane;
+                        const device T* value = value_base + (long)position * values_strides[2]
+                            + (long)lane * values_per_lane;
+                        #pragma unroll
+                        for (int i = 0; i < values_per_lane; ++i) {
+                            staged_keys[j][i] = key[i];
+                            staged_values[j][i] = value[i];
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < width; ++j) {
+                        \(updateChain(key: "staged_keys[j]", value: "staged_values[j]"))
                     }
                 }
             }
