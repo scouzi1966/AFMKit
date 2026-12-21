@@ -265,25 +265,29 @@ final class ACEWaveDecoder {
 
     /// Coalesce pairs of full windows on Macs with enough unified memory.
     /// The kept samples still have the same 16-frame margin on either side.
-    static func chunkSize(total: Int, chunk: Int, overlap: Int, memory: UInt64, available: UInt64) -> Int {
-        guard memory >= 48 << 30, available >= 8 << 30, chunk == 128, overlap == 32,
+    static func chunkSize(total: Int, chunk: Int, overlap: Int, memory: UInt64, available: UInt64,
+                          staged: Bool = false) -> Int {
+        guard !staged, memory >= 48 << 30, available >= 8 << 30, chunk == 128, overlap == 32,
               total >= 2 * chunk - overlap, (total - overlap).isMultiple(of: 2 * (chunk - overlap))
         else { return chunk }
         return 2 * chunk - overlap
     }
 
-    func decode(_ latent: MLXArray) throws -> [Float] {
+    func decode(_ latent: MLXArray, staged: Bool = false, progress: NativeACEMusic.ProgressHandler? = nil) throws -> [Float] {
         guard latent.ndim == 2, latent.dim(1) == 128 else { throw Failure("Expected [frames, 128] latents.") }
         let total = latent.dim(0)
         guard total > 0 else { return [] }
         let chunk = Self.chunkSize(total: total, chunk: config.chunk_frames, overlap: config.chunk_overlap,
-                                   memory: ProcessInfo.processInfo.physicalMemory, available: Self.availableMemory())
+                                   memory: ProcessInfo.processInfo.physicalMemory, available: Self.availableMemory(),
+                                   staged: staged)
+        ACEBufferPool.trace("wave window \(chunk)")
         let hop = chunk - config.chunk_overlap
         let last = max(0, total - chunk)
         let elements = 2 * config.samples_per_latent
         var pcm: [Float] = []
         pcm.reserveCapacity(total * elements)
         var start = 0
+        progress?(.decoding(0, total))
         while true {
             try Task.checkCancellation()
             let end = min(total, start + chunk)
@@ -292,6 +296,7 @@ final class ACEWaveDecoder {
             let skip = pcm.count - start * elements
             let limit = audio.count - (start == last ? 0 : (config.chunk_overlap / 2) * elements)
             pcm.append(contentsOf: audio[skip..<limit])
+            progress?(.decoding(pcm.count / elements, total))
             if start == last { break }
             start = min(start + hop, last)
         }

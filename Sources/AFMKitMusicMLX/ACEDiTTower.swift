@@ -186,7 +186,7 @@ struct ACEDiTTower {
                 q.transposed(0, 2, 1, 3))
     }
 
-    func callAsFunction(_ sequence: MLXArray, audioStart: Int = 0) throws -> MLXArray {
+    func callAsFunction(_ sequence: MLXArray, audioStart: Int = 0, staged: Bool = false) throws -> MLXArray {
         var x = sequence.expandedDimensions(axis: 0)
         let length = sequence.dim(0)
         let reverse = MLXArray((0..<length).reversed().map(Int32.init))
@@ -218,6 +218,9 @@ struct ACEDiTTower {
             let gates = silu(matmul(hidden, weights["mlp.gate_proj.weight"]!.T))
             let up = matmul(hidden, weights["mlp.up_proj.weight"]!.T)
             x = x + matmul(gates * up, weights["mlp.down_proj.weight"]!.T)
+            // Keep the full context and math intact while bounding the lazy
+            // graph for long songs. Do not keep multiple layers in flight.
+            if staged && length > 1024 { try checkedEval(x) }
         }
         return rms(x, norm)[0]
     }

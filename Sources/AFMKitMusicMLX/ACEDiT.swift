@@ -21,14 +21,21 @@ final class ACEDiT {
         let sampler: Sampler
     }
 
-    private let tokenizer: any Tokenizer
-    private let promptEncoder: ACEDiTTower
-    private let lyricEncoder: ACEDiTTower
+    private struct TextEncoders {
+        let tokenizer: any Tokenizer
+        let prompt: ACEDiTTower
+        let lyrics: ACEDiTTower
+    }
+    private let staged: Bool
+    private var encoders: TextEncoders?
     private let backbone: ACEDiTTower
-    private let weights: [String: MLXArray]
+    private var weights: [String: MLXArray]
     private let shift: Float
 
-    init(directory: URL) throws {
+    private let steps = 15
+
+    init(directory: URL, staged: Bool = false) throws {
+        self.staged = staged
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let settings = try JSONDecoder().decode(Settings.self, from: data)
         guard settings.patch_size == 1, settings.tower.hidden_size == 2048,
@@ -45,13 +52,14 @@ final class ACEDiT {
             }
             return Config(object)
         }
-        tokenizer = try AutoTokenizer.from(tokenizerConfig: localJSON("tokenizer_config.json"),
+        let tokenizer = try AutoTokenizer.from(tokenizerConfig: localJSON("tokenizer_config.json"),
                                            tokenizerData: localJSON("tokenizer.json"), strict: false)
         let all = try MLX.loadArrays(url: directory.appendingPathComponent("weights.safetensors"))
-        promptEncoder = try ACEDiTTower(settings.text_tower, weights: all, prefix: "prompt_encoder",
+        let promptEncoder = try ACEDiTTower(settings.text_tower, weights: all, prefix: "prompt_encoder",
                                         norm: "prompt_encoder.norm.weight", bidirectional: false)
-        lyricEncoder = try ACEDiTTower(settings.text_tower, weights: all, prefix: "lyrics_encoder",
+        let lyricEncoder = try ACEDiTTower(settings.text_tower, weights: all, prefix: "lyrics_encoder",
                                        norm: "lyrics_encoder.norm.weight", bidirectional: false)
+        encoders = TextEncoders(tokenizer: tokenizer, prompt: promptEncoder, lyrics: lyricEncoder)
         backbone = try ACEDiTTower(settings.tower, weights: all, prefix: "model",
                                   norm: "model.final_norm.weight", bidirectional: true)
         var w = [String: MLXArray]()
@@ -82,7 +90,9 @@ final class ACEDiT {
             try load("model.\(name).bias", [output])
         }
         weights = w
-        try checkedEval(Array(all.values))
+        // The safetensors loader is lazy. In a staged render defer the audio
+        // backbone until after the two large text towers have been released.
+        if !staged { try checkedEval(Array(all.values)) }
     }
 
     private func linear(_ x: MLXArray, _ name: String) -> MLXArray {
@@ -91,6 +101,7 @@ final class ACEDiT {
 
     private func textCondition(caption: String, lyrics: String, seconds: Int, bpm: Int?,
                                key: String?, meter: Int?) throws -> MLXArray {
+        guard let encoders else { throw ACEDiTError("text encoders already released") }
         let words = lyrics.replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let detected = words.isEmpty ? "zxx" : (NLLanguageRecognizer.dominantLanguage(for: words)?.rawValue ?? "en")
@@ -113,7 +124,7 @@ final class ACEDiT {
         let lyric = "# Languages\n\(language)\n\n# Lyric\n\(lyrics)<|endoftext|>\n"
         func encode(_ text: String, _ limit: Int, _ name: String, _ tower: ACEDiTTower) throws -> MLXArray {
             let table = weights["\(name)_encoder.embed_tokens.weight"]!
-            let ids = tokenizer.encode(text: text).prefix(limit)
+            let ids = encoders.tokenizer.encode(text: text).prefix(limit)
             guard !ids.isEmpty, ids.allSatisfy({ (0..<table.dim(0)).contains($0) }) else {
                 throw ACEDiTError("invalid \(name) token IDs")
             }
@@ -122,22 +133,36 @@ final class ACEDiT {
             try checkedEval(result)
             return result
         }
-        let p = try encode(prompt, 512, "prompt", promptEncoder)
-        let l = try encode(lyric, 2048, "lyrics", lyricEncoder)
+        let p = try encode(prompt, 512, "prompt", encoders.prompt)
+        let l = try encode(lyric, 2048, "lyrics", encoders.lyrics)
         let vocal = weights["model.vocal_ref_encoder.null_token"]!.reshaped(1, -1)
         return concatenated([linear(p, "prompt_proj"), linear(l, "lyric_proj"), vocal], axis: 0)
     }
 
     func generate(codes: [Int], caption: String, lyrics: String, bpm: Int?, key: String?,
-                  meter: Int?, seed: UInt64) throws -> MLXArray {
+                  meter: Int?, seed: UInt64, reference: MLXArray? = nil, songSeconds: Int? = nil,
+                  progress: NativeACEMusic.ProgressHandler? = nil) throws -> MLXArray {
+        progress?(.synthesizing(0, steps))
         try Task.checkCancellation()
         let frames = codes.count
         // The time embedding table has 4095 nonzero marks, one for every five audio frames.
         guard (1...20474).contains(frames), codes.allSatisfy({ (0..<32768).contains($0) }) else {
             throw ACEDiTError("invalid music sequence")
         }
-        let text = try textCondition(caption: caption, lyrics: lyrics, seconds: (frames + 24) / 25,
+        let locked = reference?.dim(0) ?? 0
+        guard locked < frames, locked <= 256, reference == nil || reference?.shape == [locked, 128] else {
+            throw ACEDiTError("invalid continuation context")
+        }
+        let text = try textCondition(caption: caption, lyrics: lyrics, seconds: songSeconds ?? ((frames + 24) / 25),
                                      bpm: bpm, key: key, meter: meter)
+        if staged {
+            try checkedEval(text)
+            encoders = nil
+            weights.removeValue(forKey: "prompt_encoder.embed_tokens.weight")
+            weights.removeValue(forKey: "lyrics_encoder.embed_tokens.weight")
+            Memory.clearCache()
+        }
+        ACEBufferPool.trace("text encoded")
         // A final odd frame gets a silence partner. It participates in attention but never moves.
         let count = frames + frames % 2
         let positions = 0..<count
@@ -163,8 +188,17 @@ final class ACEDiT {
         let input = weights["model.proj_in.weight"]!.reshaped(2048, 8192)
         let output = weights["model.proj_out.weight"]!.reshaped(2048, 2048)
         try checkedEval(text, context, music, valid, noise, frequencies)
-        let state = try solve(noise) { latent, time in
-            let target = linear(latent.asType(.bfloat16), "target_proj")
+        let state = try solve(noise, progress: progress) { latent, time in
+            // ACE Flash MLX streaming recipe. At every evaluation (including the
+            // midpoint) show the solver the committed sound at this noise level.
+            let conditioned: MLXArray
+            if let reference {
+                let known = reference * (1 - time) + noise[..<locked, 0...] * time
+                conditioned = concatenated([known, latent[locked..., 0...]], axis: 0)
+            } else {
+                conditioned = latent
+            }
+            let target = linear(conditioned.asType(.bfloat16), "target_proj")
             let patches = concatenated([target, context], axis: 1)
             let audio = addMM(weights["model.proj_in.bias"]!, patches, input.T) + music
             let theta = frequencies * time
@@ -172,16 +206,18 @@ final class ACEDiT {
             let timeRow = linear(silu(linear(t, "t_embed.mlp.0")), "t_embed.mlp.2")
             let sequence = concatenated([text, timeRow, audio], axis: 0)
             let start = text.dim(0) + 1
-            let hidden = try backbone(sequence, audioStart: start)
+            let hidden = try backbone(sequence, audioStart: start, staged: staged)
             let expanded = addMM(weights["model.proj_out.bias"]!, hidden[start..., 0...], output)
             return linear(expanded, "flow_head").asType(.float32) * valid
+        }
+        if let reference {
+            return concatenated([reference, state[locked..<frames, 0...]], axis: 0)
         }
         return state[..<frames, 0...]
     }
 
     // The default AB3 recipe uses 15 intervals and 16 model evaluations, including midpoint startup.
-    private func solve(_ noise: MLXArray, velocity: (MLXArray, Float) throws -> MLXArray) throws -> MLXArray {
-        let steps = 15
+    private func solve(_ noise: MLXArray, progress: NativeACEMusic.ProgressHandler?, velocity: (MLXArray, Float) throws -> MLXArray) throws -> MLXArray {
         let grid: [Double] = (0...steps).map { index in
             let t = Float(steps - index) / Float(steps)
             return Double(shift * t / (1 + (shift - 1) * t))
@@ -218,6 +254,8 @@ final class ACEDiT {
             }
             state = state - value * Float(h)
             try checkedEval(state)
+            ACEBufferPool.trace("solver step \(index + 1)")
+            progress?(.synthesizing(index + 1, steps))
         }
         return state
     }

@@ -46,6 +46,156 @@
       "targetFallback": "Swift.Sendable"
     },
     {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+      "target": "s:SH",
+      "targetFallback": "Swift.Hashable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+      "target": "s:SQ",
+      "targetFallback": "Swift.Equatable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+      "target": "s:SY",
+      "targetFallback": "Swift.RawRepresentable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+      "target": "s:s16SendableMetatypeP",
+      "targetFallback": "Swift.SendableMetatype"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+      "target": "s:s8SendableP",
+      "targetFallback": "Swift.Sendable"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO10tokenLimityA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO11fixedLengthyA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO8endTokenyA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO8rawValueAESgSS_tcfc",
+      "sourceOrigin": {
+        "displayName": "RawRepresentable.init(rawValue:)",
+        "identifier": "s:SY8rawValuexSg03RawB0Qz_tcfc"
+      },
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+      "target": "s:s16SendableMetatypeP",
+      "targetFallback": "Swift.SendableMetatype"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+      "target": "s:s8SendableP",
+      "targetFallback": "Swift.Sendable"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV10stopReasonAC04StopH0Ovp",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV10tokenCountSivp",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV10tokenLimitSivp",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV15synthesisFramesSivp",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV7samplesSaySfGvp",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC11performance6prompt6lyrics5score8duration4seed15retainForRetake8progressAC11PerformanceVSS_S2SSgSds6UInt64VSbyAC8ProgressOYbcSgtYaKF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+      "target": "s:SH",
+      "targetFallback": "Swift.Hashable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+      "target": "s:SQ",
+      "targetFallback": "Swift.Equatable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+      "target": "s:s16SendableMetatypeP",
+      "targetFallback": "Swift.SendableMetatype"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+      "target": "s:s8SendableP",
+      "targetFallback": "Swift.Sendable"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO11recommended08physicalF0AEs6UInt64V_tFZ",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO6stagedyA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO8residentyA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO"
+    },
+    {
       "kind": "memberOf",
       "source": "s:14AFMKitMusicMLX14NativeACEMusicC12radioSection6prompt5score8duration4seedSaySfGSS_SSSds6UInt32VtYaKF",
       "sourceOrigin": {
@@ -56,7 +206,22 @@
     },
     {
       "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC12retakeEnding2of7keeping4seed8progressAC11PerformanceVAJ_Sds6UInt64VyAC8ProgressOYbcSgtYaKF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC14modelDirectory4bits8settings12memoryPolicyAC10Foundation3URLV_SiAA21ACEGenerationSettingsVAC06MemoryK0OtKcfc",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "memberOf",
       "source": "s:14AFMKitMusicMLX14NativeACEMusicC14modelDirectoryAC10Foundation3URLV_tKcfc",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera",
       "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
     },
     {
@@ -135,6 +300,59 @@
       "target": "s:14AFMKitMusicMLX14NativeACEMusicC7FailureO"
     },
     {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO",
+      "target": "s:SQ",
+      "targetFallback": "Swift.Equatable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO",
+      "target": "s:s16SendableMetatypeP",
+      "targetFallback": "Swift.SendableMetatype"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO",
+      "target": "s:s8SendableP",
+      "targetFallback": "Swift.Sendable"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO11normalizingyA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO12synthesizingyAESi_SitcAEmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO7loadingyA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO8decodingyAESi_SitcAEmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO8planningyA2EmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO9composingyAESi_SitcAEmF",
+      "target": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO"
+    },
+    {
       "kind": "memberOf",
       "source": "s:14AFMKitMusicMLX14NativeACEMusicC8generate5model6prompt6lyrics8duration4seed6format10Foundation4DataVSS_S2SSds6UInt32VSgSStYaKF",
       "sourceOrigin": {
@@ -142,6 +360,90 @@
         "identifier": "s:11AFMKitMusic0B10GeneratingP8generate5model6prompt6lyrics8duration4seed6format10Foundation4DataVSS_S2SSds6UInt32VSgSStYaKF"
       },
       "target": "s:14AFMKitMusicMLX14NativeACEMusicC"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+      "target": "s:SE",
+      "targetFallback": "Swift.Encodable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+      "target": "s:SQ",
+      "targetFallback": "Swift.Equatable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+      "target": "s:Se",
+      "targetFallback": "Swift.Decodable"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+      "target": "s:s16SendableMetatypeP",
+      "targetFallback": "Swift.SendableMetatype"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+      "target": "s:s8SendableP",
+      "targetFallback": "Swift.Sendable"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV11songMaximumSiSgvp",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV11songMinimumSiSgvp",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV13fixedDurationSbvp",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV14followSongFormSbSgvp",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV3bpmSiSgvp",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV3keySSSgvp",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV4fromACs7Decoder_p_tKcfc",
+      "sourceOrigin": {
+        "displayName": "Decodable.init(from:)",
+        "identifier": "s:Se4fromxs7Decoder_p_tKcfc"
+      },
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV5meterSiSgvp",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsV8validateyyKF",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+    },
+    {
+      "kind": "memberOf",
+      "source": "s:14AFMKitMusicMLX21ACEGenerationSettingsVACycfc",
+      "target": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
     }
   ],
   "symbols": [
@@ -167,7 +469,7 @@
             "text": "ACE Music V1 Flash in process. Model files are read only from the supplied directory."
           },
           {
-            "text": "Each instance accepts one request at a time and keeps weights warm between sections."
+            "text": "Each instance accepts one request at a time and can release weights between stages."
           }
         ],
         "module": "AFMKitMusicMLX"
@@ -205,6 +507,1622 @@
       },
       "pathComponents": [
         "NativeACEMusic"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "enum"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "StopReason"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO"
+      },
+      "kind": {
+        "displayName": "Enumeration",
+        "identifier": "swift.enum"
+      },
+      "names": {
+        "navigator": [
+          {
+            "kind": "identifier",
+            "spelling": "StopReason"
+          }
+        ],
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "enum"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "StopReason"
+          }
+        ],
+        "title": "NativeACEMusic.StopReason"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "StopReason"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "tokenLimit"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO10tokenLimityA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "tokenLimit"
+          }
+        ],
+        "title": "NativeACEMusic.StopReason.tokenLimit"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "StopReason",
+        "tokenLimit"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "fixedLength"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO11fixedLengthyA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "fixedLength"
+          }
+        ],
+        "title": "NativeACEMusic.StopReason.fixedLength"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "StopReason",
+        "fixedLength"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "endToken"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO8endTokenyA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "endToken"
+          }
+        ],
+        "title": "NativeACEMusic.StopReason.endToken"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "StopReason",
+        "endToken"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "init"
+        },
+        {
+          "kind": "text",
+          "spelling": "?("
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "rawValue"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:SS",
+          "spelling": "String"
+        },
+        {
+          "kind": "text",
+          "spelling": ")"
+        }
+      ],
+      "functionSignature": {
+        "parameters": [
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "rawValue"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:SS",
+                "spelling": "String"
+              }
+            ],
+            "name": "rawValue"
+          }
+        ]
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO8rawValueAESgSS_tcfc"
+      },
+      "kind": {
+        "displayName": "Initializer",
+        "identifier": "swift.init"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "init"
+          },
+          {
+            "kind": "text",
+            "spelling": "?("
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "rawValue"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:SS",
+            "spelling": "String"
+          },
+          {
+            "kind": "text",
+            "spelling": ")"
+          }
+        ],
+        "title": "init(rawValue:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "StopReason",
+        "init(rawValue:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "struct"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "Performance"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Transient, renderer-scoped continuation. Never serialize a user's token history."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV"
+      },
+      "kind": {
+        "displayName": "Structure",
+        "identifier": "swift.struct"
+      },
+      "names": {
+        "navigator": [
+          {
+            "kind": "identifier",
+            "spelling": "Performance"
+          }
+        ],
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "struct"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "Performance"
+          }
+        ],
+        "title": "NativeACEMusic.Performance"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Performance"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "stopReason"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+          "spelling": "StopReason"
+        },
+        {
+          "kind": "text",
+          "spelling": " { "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "get"
+        },
+        {
+          "kind": "text",
+          "spelling": " }"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV10stopReasonAC04StopH0Ovp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "stopReason"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC10StopReasonO",
+            "spelling": "StopReason"
+          }
+        ],
+        "title": "stopReason"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Performance",
+        "stopReason"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "tokenCount"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": " { "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "get"
+        },
+        {
+          "kind": "text",
+          "spelling": " }"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV10tokenCountSivp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "tokenCount"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          }
+        ],
+        "title": "tokenCount"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Performance",
+        "tokenCount"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "tokenLimit"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": " { "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "get"
+        },
+        {
+          "kind": "text",
+          "spelling": " }"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV10tokenLimitSivp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "tokenLimit"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          }
+        ],
+        "title": "tokenLimit"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Performance",
+        "tokenLimit"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "let"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "synthesisFrames"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Work actually sent to the acoustic model, including its locked overlap."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV15synthesisFramesSivp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "let"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "synthesisFrames"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          }
+        ],
+        "title": "synthesisFrames"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Performance",
+        "synthesisFrames"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "let"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "samples"
+        },
+        {
+          "kind": "text",
+          "spelling": ": ["
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Sf",
+          "spelling": "Float"
+        },
+        {
+          "kind": "text",
+          "spelling": "]"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV7samplesSaySfGvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "let"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "samples"
+          },
+          {
+            "kind": "text",
+            "spelling": ": ["
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Sf",
+            "spelling": "Float"
+          },
+          {
+            "kind": "text",
+            "spelling": "]"
+          }
+        ],
+        "title": "samples"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Performance",
+        "samples"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "func"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "performance"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "prompt"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:SS",
+          "spelling": "String"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "lyrics"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:SS",
+          "spelling": "String"
+        },
+        {
+          "kind": "text",
+          "spelling": " = \"\", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "score"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:SS",
+          "spelling": "String"
+        },
+        {
+          "kind": "text",
+          "spelling": "? = nil, "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "duration"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Sd",
+          "spelling": "Double"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "seed"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:s6UInt64V",
+          "spelling": "UInt64"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "retainForRetake"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Sb",
+          "spelling": "Bool"
+        },
+        {
+          "kind": "text",
+          "spelling": " = true, "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "progress"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera",
+          "spelling": "ProgressHandler"
+        },
+        {
+          "kind": "text",
+          "spelling": "? = nil) "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "async"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "throws"
+        },
+        {
+          "kind": "text",
+          "spelling": " -> "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+          "spelling": "Performance"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Generate 48 kHz stereo PCM and keep the context needed for a new ending."
+          },
+          {
+            "text": "Passing false for retainForRetake avoids retaining the acoustic reference."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "functionSignature": {
+        "parameters": [
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "prompt"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:SS",
+                "spelling": "String"
+              }
+            ],
+            "name": "prompt"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "lyrics"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:SS",
+                "spelling": "String"
+              }
+            ],
+            "name": "lyrics"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "score"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:SS",
+                "spelling": "String"
+              },
+              {
+                "kind": "text",
+                "spelling": "?"
+              }
+            ],
+            "name": "score"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "duration"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:Sd",
+                "spelling": "Double"
+              }
+            ],
+            "name": "duration"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "seed"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:s6UInt64V",
+                "spelling": "UInt64"
+              }
+            ],
+            "name": "seed"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "retainForRetake"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:Sb",
+                "spelling": "Bool"
+              }
+            ],
+            "name": "retainForRetake"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "progress"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+                "spelling": "NativeACEMusic"
+              },
+              {
+                "kind": "text",
+                "spelling": "."
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera",
+                "spelling": "ProgressHandler"
+              },
+              {
+                "kind": "text",
+                "spelling": "?"
+              }
+            ],
+            "name": "progress"
+          }
+        ],
+        "returns": [
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+            "spelling": "Performance"
+          }
+        ]
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC11performance6prompt6lyrics5score8duration4seed15retainForRetake8progressAC11PerformanceVSS_S2SSgSds6UInt64VSbyAC8ProgressOYbcSgtYaKF"
+      },
+      "kind": {
+        "displayName": "Instance Method",
+        "identifier": "swift.method"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "func"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "performance"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "prompt"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:SS",
+            "spelling": "String"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "lyrics"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:SS",
+            "spelling": "String"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "score"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:SS",
+            "spelling": "String"
+          },
+          {
+            "kind": "text",
+            "spelling": "?, "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "duration"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Sd",
+            "spelling": "Double"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "seed"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:s6UInt64V",
+            "spelling": "UInt64"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "retainForRetake"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Sb",
+            "spelling": "Bool"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "progress"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera",
+            "spelling": "ProgressHandler"
+          },
+          {
+            "kind": "text",
+            "spelling": "?) "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "async"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "throws"
+          },
+          {
+            "kind": "text",
+            "spelling": " -> "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+            "spelling": "Performance"
+          }
+        ],
+        "title": "performance(prompt:lyrics:score:duration:seed:retainForRetake:progress:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "performance(prompt:lyrics:score:duration:seed:retainForRetake:progress:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "enum"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "MemoryPolicy"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Change weight residency only. Precision, musical context and solver settings are unchanged."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO"
+      },
+      "kind": {
+        "displayName": "Enumeration",
+        "identifier": "swift.enum"
+      },
+      "names": {
+        "navigator": [
+          {
+            "kind": "identifier",
+            "spelling": "MemoryPolicy"
+          }
+        ],
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "enum"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "MemoryPolicy"
+          }
+        ],
+        "title": "NativeACEMusic.MemoryPolicy"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "MemoryPolicy"
+      ],
+      "swiftExtension": {
+        "extendedModule": "AFMKitMusicMLX",
+        "typeKind": "swift.class"
+      }
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "static"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "func"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "recommended"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "physicalMemory"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:s6UInt64V",
+          "spelling": "UInt64"
+        },
+        {
+          "kind": "text",
+          "spelling": ") -> "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+          "spelling": "MemoryPolicy"
+        }
+      ],
+      "functionSignature": {
+        "parameters": [
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "physicalMemory"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:s6UInt64V",
+                "spelling": "UInt64"
+              }
+            ],
+            "name": "physicalMemory"
+          }
+        ],
+        "returns": [
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+            "spelling": "MemoryPolicy"
+          }
+        ]
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO11recommended08physicalF0AEs6UInt64V_tFZ"
+      },
+      "kind": {
+        "displayName": "Type Method",
+        "identifier": "swift.type.method"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "static"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "func"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "recommended"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "physicalMemory"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:s6UInt64V",
+            "spelling": "UInt64"
+          },
+          {
+            "kind": "text",
+            "spelling": ") -> "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+            "spelling": "MemoryPolicy"
+          }
+        ],
+        "title": "recommended(physicalMemory:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "MemoryPolicy",
+        "recommended(physicalMemory:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "staged"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO6stagedyA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "staged"
+          }
+        ],
+        "title": "NativeACEMusic.MemoryPolicy.staged"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "MemoryPolicy",
+        "staged"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "resident"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO8residentyA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "resident"
+          }
+        ],
+        "title": "NativeACEMusic.MemoryPolicy.resident"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "MemoryPolicy",
+        "resident"
       ]
     },
     {
@@ -543,6 +2461,720 @@
       "declarationFragments": [
         {
           "kind": "keyword",
+          "spelling": "func"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "retakeEnding"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "of"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "internalParam",
+          "spelling": "original"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+          "spelling": "Performance"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "keeping"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "internalParam",
+          "spelling": "seconds"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Sd",
+          "spelling": "Double"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "seed"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:s6UInt64V",
+          "spelling": "UInt64"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "progress"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera",
+          "spelling": "ProgressHandler"
+        },
+        {
+          "kind": "text",
+          "spelling": "? = nil) "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "async"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "throws"
+        },
+        {
+          "kind": "text",
+          "spelling": " -> "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+          "spelling": "Performance"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Keep the first seconds of the original waveform exactly. Continue from"
+          },
+          {
+            "text": "its musical context with a different seed, without another planning pass."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "functionSignature": {
+        "parameters": [
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "original"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+                "spelling": "NativeACEMusic"
+              },
+              {
+                "kind": "text",
+                "spelling": "."
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+                "spelling": "Performance"
+              }
+            ],
+            "internalName": "original",
+            "name": "of"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "seconds"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:Sd",
+                "spelling": "Double"
+              }
+            ],
+            "internalName": "seconds",
+            "name": "keeping"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "seed"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:s6UInt64V",
+                "spelling": "UInt64"
+              }
+            ],
+            "name": "seed"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "progress"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+                "spelling": "NativeACEMusic"
+              },
+              {
+                "kind": "text",
+                "spelling": "."
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera",
+                "spelling": "ProgressHandler"
+              },
+              {
+                "kind": "text",
+                "spelling": "?"
+              }
+            ],
+            "name": "progress"
+          }
+        ],
+        "returns": [
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+            "spelling": "Performance"
+          }
+        ]
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC12retakeEnding2of7keeping4seed8progressAC11PerformanceVAJ_Sds6UInt64VyAC8ProgressOYbcSgtYaKF"
+      },
+      "kind": {
+        "displayName": "Instance Method",
+        "identifier": "swift.method"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "func"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "retakeEnding"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "of"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+            "spelling": "Performance"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "keeping"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Sd",
+            "spelling": "Double"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "seed"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:s6UInt64V",
+            "spelling": "UInt64"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "progress"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera",
+            "spelling": "ProgressHandler"
+          },
+          {
+            "kind": "text",
+            "spelling": "?) "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "async"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "throws"
+          },
+          {
+            "kind": "text",
+            "spelling": " -> "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC11PerformanceV",
+            "spelling": "Performance"
+          }
+        ],
+        "title": "retakeEnding(of:keeping:seed:progress:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "retakeEnding(of:keeping:seed:progress:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "init"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "modelDirectory"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:10Foundation3URLV",
+          "spelling": "URL"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "bits"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "settings"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+          "spelling": "ACEGenerationSettings"
+        },
+        {
+          "kind": "text",
+          "spelling": " = .init(), "
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "memoryPolicy"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+          "spelling": "MemoryPolicy"
+        },
+        {
+          "kind": "text",
+          "spelling": " = .resident) "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "throws"
+        }
+      ],
+      "functionSignature": {
+        "parameters": [
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "modelDirectory"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:10Foundation3URLV",
+                "spelling": "URL"
+              }
+            ],
+            "name": "modelDirectory"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "bits"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:Si",
+                "spelling": "Int"
+              }
+            ],
+            "name": "bits"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "settings"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+                "spelling": "ACEGenerationSettings"
+              }
+            ],
+            "name": "settings"
+          },
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "memoryPolicy"
+              },
+              {
+                "kind": "text",
+                "spelling": ": "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+                "spelling": "NativeACEMusic"
+              },
+              {
+                "kind": "text",
+                "spelling": "."
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+                "spelling": "MemoryPolicy"
+              }
+            ],
+            "name": "memoryPolicy"
+          }
+        ]
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC14modelDirectory4bits8settings12memoryPolicyAC10Foundation3URLV_SiAA21ACEGenerationSettingsVAC06MemoryK0OtKcfc"
+      },
+      "kind": {
+        "displayName": "Initializer",
+        "identifier": "swift.init"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "init"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "modelDirectory"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:10Foundation3URLV",
+            "spelling": "URL"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "bits"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "settings"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX21ACEGenerationSettingsV",
+            "spelling": "ACEGenerationSettings"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "memoryPolicy"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+            "spelling": "NativeACEMusic"
+          },
+          {
+            "kind": "text",
+            "spelling": "."
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC12MemoryPolicyO",
+            "spelling": "MemoryPolicy"
+          },
+          {
+            "kind": "text",
+            "spelling": ") "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "throws"
+          }
+        ],
+        "title": "init(modelDirectory:bits:settings:memoryPolicy:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "init(modelDirectory:bits:settings:memoryPolicy:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
           "spelling": "init"
         },
         {
@@ -646,6 +3278,93 @@
       "pathComponents": [
         "NativeACEMusic",
         "init(modelDirectory:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "typealias"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "ProgressHandler"
+        },
+        {
+          "kind": "text",
+          "spelling": " = "
+        },
+        {
+          "kind": "attribute",
+          "spelling": "@Sendable"
+        },
+        {
+          "kind": "text",
+          "spelling": " ("
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC",
+          "spelling": "NativeACEMusic"
+        },
+        {
+          "kind": "text",
+          "spelling": "."
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO",
+          "spelling": "Progress"
+        },
+        {
+          "kind": "text",
+          "spelling": ") -> "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:s4Voida",
+          "spelling": "Void"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC15ProgressHandlera"
+      },
+      "kind": {
+        "displayName": "Type Alias",
+        "identifier": "swift.typealias"
+      },
+      "names": {
+        "navigator": [
+          {
+            "kind": "identifier",
+            "spelling": "ProgressHandler"
+          }
+        ],
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "typealias"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "ProgressHandler"
+          }
+        ],
+        "title": "NativeACEMusic.ProgressHandler"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "ProgressHandler"
       ]
     },
     {
@@ -1045,6 +3764,480 @@
         "NativeACEMusic",
         "Failure",
         "badAudio"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "enum"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "Progress"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Stage counts describe completed units of work. Composition can end before its limit."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO"
+      },
+      "kind": {
+        "displayName": "Enumeration",
+        "identifier": "swift.enum"
+      },
+      "names": {
+        "navigator": [
+          {
+            "kind": "identifier",
+            "spelling": "Progress"
+          }
+        ],
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "enum"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "Progress"
+          }
+        ],
+        "title": "NativeACEMusic.Progress"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Progress"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "normalizing"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO11normalizingyA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "normalizing"
+          }
+        ],
+        "title": "NativeACEMusic.Progress.normalizing"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Progress",
+        "normalizing"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "synthesizing"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": ")"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO12synthesizingyAESi_SitcAEmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "synthesizing"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": ")"
+          }
+        ],
+        "title": "NativeACEMusic.Progress.synthesizing(_:_:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Progress",
+        "synthesizing(_:_:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "loading"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO7loadingyA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "loading"
+          }
+        ],
+        "title": "NativeACEMusic.Progress.loading"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Progress",
+        "loading"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "decoding"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": ")"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO8decodingyAESi_SitcAEmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "decoding"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": ")"
+          }
+        ],
+        "title": "NativeACEMusic.Progress.decoding(_:_:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Progress",
+        "decoding(_:_:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "planning"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO8planningyA2EmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "planning"
+          }
+        ],
+        "title": "NativeACEMusic.Progress.planning"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Progress",
+        "planning"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "case"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "composing"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": ", "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": ")"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX14NativeACEMusicC8ProgressO9composingyAESi_SitcAEmF"
+      },
+      "kind": {
+        "displayName": "Case",
+        "identifier": "swift.enum.case"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "case"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "composing"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": ", "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": ")"
+          }
+        ],
+        "title": "NativeACEMusic.Progress.composing(_:_:)"
+      },
+      "pathComponents": [
+        "NativeACEMusic",
+        "Progress",
+        "composing(_:_:)"
       ]
     },
     {
@@ -1468,6 +4661,808 @@
       "pathComponents": [
         "NativeACEMusic",
         "generate(model:prompt:lyrics:duration:seed:format:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "struct"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "ACEGenerationSettings"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Timing and optional musical metadata for a native ACE performance."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV"
+      },
+      "kind": {
+        "displayName": "Structure",
+        "identifier": "swift.struct"
+      },
+      "names": {
+        "navigator": [
+          {
+            "kind": "identifier",
+            "spelling": "ACEGenerationSettings"
+          }
+        ],
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "struct"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "ACEGenerationSettings"
+          }
+        ],
+        "title": "ACEGenerationSettings"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "songMaximum"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": "?"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV11songMaximumSiSgvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "songMaximum"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": "?"
+          }
+        ],
+        "title": "songMaximum"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "songMaximum"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "songMinimum"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": "?"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Hard performance bounds, independent of the requested plan duration."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV11songMinimumSiSgvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "songMinimum"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": "?"
+          }
+        ],
+        "title": "songMinimum"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "songMinimum"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "fixedDuration"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Sb",
+          "spelling": "Bool"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Lock to the requested length instead of sampling an end token."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV13fixedDurationSbvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "fixedDuration"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Sb",
+            "spelling": "Bool"
+          }
+        ],
+        "title": "fixedDuration"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "fixedDuration"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "followSongForm"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Sb",
+          "spelling": "Bool"
+        },
+        {
+          "kind": "text",
+          "spelling": "?"
+        }
+      ],
+      "docComment": {
+        "lines": [
+          {
+            "text": "Let ACE propose timing from the lyrics and structure. Nil keeps the"
+          },
+          {
+            "text": "original pinned plan for existing recipes, radio and scored work."
+          }
+        ],
+        "module": "AFMKitMusicMLX"
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV14followSongFormSbSgvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "followSongForm"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Sb",
+            "spelling": "Bool"
+          },
+          {
+            "kind": "text",
+            "spelling": "?"
+          }
+        ],
+        "title": "followSongForm"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "followSongForm"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "bpm"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": "?"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV3bpmSiSgvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "bpm"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": "?"
+          }
+        ],
+        "title": "bpm"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "bpm"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "key"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:SS",
+          "spelling": "String"
+        },
+        {
+          "kind": "text",
+          "spelling": "?"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV3keySSSgvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "key"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:SS",
+            "spelling": "String"
+          },
+          {
+            "kind": "text",
+            "spelling": "?"
+          }
+        ],
+        "title": "key"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "key"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "init"
+        },
+        {
+          "kind": "text",
+          "spelling": "("
+        },
+        {
+          "kind": "externalParam",
+          "spelling": "from"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "internalParam",
+          "spelling": "decoder"
+        },
+        {
+          "kind": "text",
+          "spelling": ": any "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:s7DecoderP",
+          "spelling": "Decoder"
+        },
+        {
+          "kind": "text",
+          "spelling": ") "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "throws"
+        }
+      ],
+      "functionSignature": {
+        "parameters": [
+          {
+            "declarationFragments": [
+              {
+                "kind": "identifier",
+                "spelling": "decoder"
+              },
+              {
+                "kind": "text",
+                "spelling": ": any "
+              },
+              {
+                "kind": "typeIdentifier",
+                "preciseIdentifier": "s:s7DecoderP",
+                "spelling": "Decoder"
+              }
+            ],
+            "internalName": "decoder",
+            "name": "from"
+          }
+        ]
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV4fromACs7Decoder_p_tKcfc"
+      },
+      "kind": {
+        "displayName": "Initializer",
+        "identifier": "swift.init"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "init"
+          },
+          {
+            "kind": "text",
+            "spelling": "("
+          },
+          {
+            "kind": "externalParam",
+            "spelling": "from"
+          },
+          {
+            "kind": "text",
+            "spelling": ": any "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:s7DecoderP",
+            "spelling": "Decoder"
+          },
+          {
+            "kind": "text",
+            "spelling": ") "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "throws"
+          }
+        ],
+        "title": "init(from:)"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "init(from:)"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "var"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "meter"
+        },
+        {
+          "kind": "text",
+          "spelling": ": "
+        },
+        {
+          "kind": "typeIdentifier",
+          "preciseIdentifier": "s:Si",
+          "spelling": "Int"
+        },
+        {
+          "kind": "text",
+          "spelling": "?"
+        }
+      ],
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV5meterSiSgvp"
+      },
+      "kind": {
+        "displayName": "Instance Property",
+        "identifier": "swift.property"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "var"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "meter"
+          },
+          {
+            "kind": "text",
+            "spelling": ": "
+          },
+          {
+            "kind": "typeIdentifier",
+            "preciseIdentifier": "s:Si",
+            "spelling": "Int"
+          },
+          {
+            "kind": "text",
+            "spelling": "?"
+          }
+        ],
+        "title": "meter"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "meter"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "func"
+        },
+        {
+          "kind": "text",
+          "spelling": " "
+        },
+        {
+          "kind": "identifier",
+          "spelling": "validate"
+        },
+        {
+          "kind": "text",
+          "spelling": "() "
+        },
+        {
+          "kind": "keyword",
+          "spelling": "throws"
+        }
+      ],
+      "functionSignature": {
+        "returns": [
+          {
+            "kind": "text",
+            "spelling": "()"
+          }
+        ]
+      },
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsV8validateyyKF"
+      },
+      "kind": {
+        "displayName": "Instance Method",
+        "identifier": "swift.method"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "func"
+          },
+          {
+            "kind": "text",
+            "spelling": " "
+          },
+          {
+            "kind": "identifier",
+            "spelling": "validate"
+          },
+          {
+            "kind": "text",
+            "spelling": "() "
+          },
+          {
+            "kind": "keyword",
+            "spelling": "throws"
+          }
+        ],
+        "title": "validate()"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "validate()"
+      ]
+    },
+    {
+      "accessLevel": "public",
+      "declarationFragments": [
+        {
+          "kind": "keyword",
+          "spelling": "init"
+        },
+        {
+          "kind": "text",
+          "spelling": "()"
+        }
+      ],
+      "functionSignature": {},
+      "identifier": {
+        "interfaceLanguage": "swift",
+        "precise": "s:14AFMKitMusicMLX21ACEGenerationSettingsVACycfc"
+      },
+      "kind": {
+        "displayName": "Initializer",
+        "identifier": "swift.init"
+      },
+      "names": {
+        "subHeading": [
+          {
+            "kind": "keyword",
+            "spelling": "init"
+          },
+          {
+            "kind": "text",
+            "spelling": "()"
+          }
+        ],
+        "title": "init()"
+      },
+      "pathComponents": [
+        "ACEGenerationSettings",
+        "init()"
       ]
     }
   ]

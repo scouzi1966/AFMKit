@@ -29,7 +29,8 @@ enum ACEAudioOutput {
         }
     }
 
-    static func normalize(_ samples: inout [Float]) throws {
+    @discardableResult
+    static func normalize(_ samples: inout [Float]) throws -> Float {
         guard !samples.isEmpty, samples.count.isMultiple(of: 2) else {
             throw NativeACEMusic.Failure.badAudio
         }
@@ -74,5 +75,6 @@ enum ACEAudioOutput {
         if scale != 1 {
             for i in samples.indices { samples[i] *= scale }
         }
+        return scale
     }
 }
