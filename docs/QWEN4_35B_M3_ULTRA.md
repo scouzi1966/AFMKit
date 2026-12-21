@@ -3,7 +3,7 @@
 ## Serial text updates on December 21, 2026
 
 The M3 Ultra runs paired maclocal-api `ffef0d9` with AFMKit `bb98131`
-for the final split attention kernel and `6582420` for the earlier
+for the split attention kernel and `6582420` for the earlier
 cache and decode measurements below.
 
 **Four sparse reads per step.** The split kernel now loads four key and
@@ -31,6 +31,45 @@ At 256 generated tokens AFM reached 2,917 prefill tokens/s, with
 All twelve 4K answers matched the previous AFM build. The engines
 generated different answers. The new AFM executable had SHA-256
 `e8afd29aa058e0972a1914a71c731dec2734a18c2afd2a212265933a7c0ba5b6`.
+
+### Follow-up with AFMKit `696b12c`
+
+On the same machine, the next release-mode build reached 164.06
+tokens/s with 256 generated tokens and 162.90 with 1,024. Each AFM
+median covers six uncached responses from two launches. Each reference
+median includes the six earlier requests and three new requests from
+one more launch. We kept the same prompt lengths, weights and settings.
+
+| Generated tokens | AFM | oMLX 0.8.7 | MLX-Serve 26.12.6 | AFM lead vs oMLX | AFM lead vs MLX-Serve |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 164.06 | 152.15 | 144.20 | 7.83% | 13.78% |
+| 1,024 | 162.90 | 151.69 | 143.89 | 7.39% | 13.21% |
+
+**4-bit hyper-connections.** Both [oMLX](https://github.com/jundot/omlx/blob/70b48f6a02321430db2276d0fd7d0454724db2a0/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py#L985)
+and [MLX-Serve](https://github.com/ddalcu/mlx-serve/blob/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c/src/sdk/blocks/hc/hc_decode2.zig#L1)
+can combine a pending residual update, normalization and part of the
+projection in one GPU dispatch. AFM now computes all four streams in
+each group on M3 Ultra. This preserves the order of the original FP32
+sums, the BF16 gates and the separate eager and traced mean constants.
+The 256-token median with `AFM_QWEN4_PENDING_BANKS=0` was 158.54 in a
+three-request control with the same executable.
+
+**Mixed precision.** [oMLX can join the embedding shards](https://github.com/jundot/omlx/blob/70b48f6a02321430db2276d0fd7d0454724db2a0/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py#L5285)
+to avoid a host wait during decode. AFMKit `3c1b4db` keeps the original
+128 buffers for each tensor family. Each hash head can reach at most
+nine consecutive shards, so the GPU can select a row without a host
+read or a temporary copy of the full table. The ordinary decode medians
+for oQ4e and oQ6e were 124.21 and 104.06 tokens/s. The three-request
+controls with `AFM_QWEN4_SHARDED_LOOKUP=0` reached 106.45 and 92.62.
+MTP was off. Both remain below the earlier oMLX ordinary decode rates
+of 125.75 and 116.42 tokens/s.
+
+All 33 timed responses matched AFMKit `bb98131` on the corresponding
+weights and prompt. This includes the shorter and longer prompts and
+both oQ checkpoints. The new build passed 111 focused tests with ten
+skips. Separate runs passed 11 CPU lookup tests and five tests with
+each oQ checkpoint. The executable SHA-256 was
+`4da10d3e861c607cc71fbb7eeed112ab8cd6606683c65f8d102878fa5df697c9`.
 
 ### Earlier cache and decode measurements with AFMKit 6582420
 
