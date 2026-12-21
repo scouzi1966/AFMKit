@@ -18,6 +18,30 @@ import Tokenizers
 import Hub
 import HuggingFace
 
+/// Muse uses byte-level BPE. A token can end mid-scalar, so keep those
+/// bytes until the next token or flush them with the tokenizer's normal
+/// replacement at end of stream. Never diff by Swift grapheme count.
+struct MuseStreamDecoder {
+    let decode: ([Int]) -> String
+    private var pending: [Int] = []
+
+    init(decode: @escaping ([Int]) -> String) { self.decode = decode }
+
+    mutating func append(_ token: Int) -> String {
+        pending.append(token)
+        let text = decode(pending)
+        if text.utf8.isEmpty || text.unicodeScalars.last == "\u{FFFD}" { return "" }
+        pending.removeAll(keepingCapacity: true)
+        return text
+    }
+
+    mutating func finish() -> String {
+        guard !pending.isEmpty else { return "" }
+        defer { pending.removeAll() }
+        return decode(pending)
+    }
+}
+
 private enum AFMMLXPreflightedMediaContext {
     @TaskLocal static var request: AFMMLXResolvedMediaRequest?
 }
@@ -42,6 +66,7 @@ private enum MTPGeneratorRuntime: @unchecked Sendable {
     case llm(Qwen3_5MoEMTPGenerator)
     case vlm(MTPGenerator)
     case qwenNext(Qwen4ExpMTPGenerator)
+    case muse(MuseGlimmerDraftGenerator)
     case glm(GLM5NextMTPGenerator)
     case deepseek(DeepseekV4DSparkGenerator)
 
@@ -55,6 +80,7 @@ private enum MTPGeneratorRuntime: @unchecked Sendable {
         maxTokens: Int,
         eosIds: Set<Int>,
         parameters: GenerateParameters? = nil,
+        onPrepared: (() -> Void)? = nil,
         onToken: ((Int) -> Bool)? = nil
     ) -> [Int] {
         switch self {
@@ -72,6 +98,9 @@ private enum MTPGeneratorRuntime: @unchecked Sendable {
                 eosIds: eosIds,
                 onToken: onToken
             )
+        case .muse(let generator):
+            generator.generate(promptIds: promptIds, maxTokens: maxTokens, eosIds: eosIds,
+                               prefillStepSize: parameters?.prefillStepSize, onPrepared: onPrepared, onToken: onToken)
         case .qwenNext(let generator):
             generator.generate(
                 promptIds: promptIds,
@@ -2303,12 +2332,16 @@ public final class MLXModelService:
         // A local DFlash2 directory explicitly overrides an embedded head.
         // Never infer this from a target name or download a drafter implicitly.
         let draftDirectory: URL? = {
-            guard mtpEnabled, modelArchitecture.canonicalModelType == "qwen4_moe",
+            guard mtpEnabled, ["qwen4_moe", "muse_glimmer"].contains(modelArchitecture.canonicalModelType),
                   let id = mtpModelID,
                   let url = resolver.localFilesystemURLIfExists(NSString(string: id).expandingTildeInPath),
                   Qwen4ExpMTPGenerator.isDFlashDirectory(url) else { return nil }
             return url
         }()
+        if mtpEnabled, modelArchitecture.canonicalModelType == "muse_glimmer", draftDirectory == nil {
+            throw MLXServiceError.loadFailed(
+                "Muse requires --mtp-model pointing to a local Muse Glimmer 1.5 DFlash2 assistant directory")
+        }
         let usesEmbeddedMTP = draftDirectory == nil && AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
             canonicalModelType: modelArchitecture.canonicalModelType,
             embeddedAssetsPresent: AFMMLXSpeculativeModelCompatibility.hasEmbeddedAssets(
@@ -2476,6 +2509,12 @@ public final class MLXModelService:
                     let policy = AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy()
                     loadedMTPBinding = try await loaded.perform {
                         (context: ModelContext) async throws -> MTPGeneratorBinding in
+                        if let muse = context.model as? MuseGlimmer {
+                            let generator = try MuseGlimmerDraftGenerator(
+                                model: muse, directory: draftDirectory, depth: mtpDepth)
+                            print("[MTP] Muse Glimmer DFlash2 loaded for greedy text, depth \(generator.depth)")
+                            return MTPGeneratorBinding(modelID: modelID, generator: .muse(generator))
+                        }
                         let generator: Qwen4ExpMTPGenerator
                         if let qwen = context.model as? Qwen4ExpModel {
                             generator = try Qwen4ExpMTPGenerator(model: qwen,
@@ -3559,7 +3598,7 @@ public final class MLXModelService:
                 hasStopSequences: !(stop?.isEmpty ?? true),
                 hasMedia: !resolvedMedia.mediaKinds.isEmpty)
         if mtpEligible {
-            if let mtpResult = try await container.perform({ context -> (String, Int, Int)? in
+            if let mtpResult = try await container.perform({ context -> (String, Int, Int, Double, Double)? in
                 guard let gen = mtpBinding?.generator else { return nil }
                 let lmInput = try await context.processor.prepare(input: scratch.userInput)
                 guard AFMMLXMTPRuntimePolicy.shouldUseSpeculativeBinding(
@@ -3573,9 +3612,11 @@ public final class MLXModelService:
                 guard !promptIds.isEmpty else { return nil }
                 let eos = context.resolvedEOSTokenIds
                 let t0 = Date.timeIntervalSinceReferenceDate
+                var promptTime = 0.0
                 let outIds = gen.generate(
                     promptIds: promptIds, maxTokens: effectiveMaxTokens,
-                    eosIds: eos, parameters: baseParameters)
+                    eosIds: eos, parameters: baseParameters,
+                    onPrepared: { promptTime = Date.timeIntervalSinceReferenceDate - t0 })
                 let gt = Date.timeIntervalSinceReferenceDate - t0
                 // strip a trailing EOS for the returned text
                 let textIds = (outIds.last.map { eos.contains($0) } ?? false) ? Array(outIds.dropLast()) : outIds
@@ -3584,12 +3625,15 @@ public final class MLXModelService:
                     let tps = gt > 0 ? Double(outIds.count) / gt : 0
                     print("[\(ts())] [MTP] generated \(outIds.count) tok in \(String(format: "%.2f", gt))s (\(String(format: "%.1f", tps)) tok/s)")
                 }
-                return (text, promptIds.count, outIds.count)
+                if case .muse = gen {
+                    return (text, promptIds.count, textIds.count, promptTime, max(0, gt - promptTime))
+                }
+                return (text, promptIds.count, outIds.count, 0, 0)
             }) {
                 serialRequestRecorded = true
                 StatsAggregator.shared.requestSucceeded(reason: "stop")
                 StatsAggregator.shared.requestCompleted()
-                return (modelID, mtpResult.0, mtpResult.1, mtpResult.2, nil, nil, 0, 0, 0, false)
+                return (modelID, mtpResult.0, mtpResult.1, mtpResult.2, nil, nil, 0, mtpResult.3, mtpResult.4, false)
             }
         }
 
@@ -4883,6 +4927,29 @@ public final class MLXModelService:
                                                               maxTokens: maxTok, eosIds: eos,
                                                               blockSize: block, onToken: emit)
                                 } else if let gen = mtpBinding?.generator {
+                                    if case .muse = gen {
+                                        var decoder = MuseStreamDecoder { context.tokenizer.decode(tokens: $0) }
+                                        var prefillTime = 0.0
+                                        var count = 0
+                                        _ = gen.generate(
+                                            promptIds: promptIds, maxTokens: maxTok, eosIds: eos,
+                                            parameters: baseParameters,
+                                            onPrepared: { prefillTime = Date.timeIntervalSinceReferenceDate - t0 },
+                                            onToken: { id in
+                                                guard !Task.isCancelled else { return false }
+                                                count += 1
+                                                let delta = decoder.append(id)
+                                                if !delta.isEmpty {
+                                                    continuation.yield(StreamChunk(text: delta))
+                                                }
+                                                return true
+                                            })
+                                        let tail = decoder.finish()
+                                        if !Task.isCancelled, !tail.isEmpty {
+                                            continuation.yield(StreamChunk(text: tail))
+                                        }
+                                        return (count, 0, prefillTime)
+                                    }
                                     if case .glm(let generator) = gen,
                                        let replayState = self.glmMTPPromptReplayCache?
                                            .findExactMatch(modelID: modelID, promptIds: promptIds)

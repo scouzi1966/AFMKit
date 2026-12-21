@@ -32,6 +32,12 @@ public enum AFMMLXMetalSchedulingPolicy {
             return nil
         }
 
+        if canonicalModelType == "muse_glimmer",
+           processorBrand.localizedCaseInsensitiveContains("M3 Ultra") {
+            return AFMMLXMetalSchedulingLimits(
+                maxOperationsPerBuffer: 128, maxMegabytesPerBuffer: 256)
+        }
+
         // The community Qwen4 expert banks trigger the default byte threshold
         // even for an eight-expert gather. Keep independent user overrides.
         if canonicalModelType == "qwen4_moe",

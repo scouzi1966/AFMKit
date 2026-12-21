@@ -4,6 +4,19 @@ import MLXVLM
 @testable import AFMKitMLX
 
 final class AFMMLXModelArchitectureTests: XCTestCase {
+    func testMuseM3UltraMetalSchedulingRespectsManualSettings() {
+        func limits(_ chip: String, _ environment: [String: String] = [:]) -> AFMMLXMetalSchedulingLimits? {
+            AFMMLXMetalSchedulingPolicy.recommendedLimits(
+                canonicalModelType: "muse_glimmer", processorBrand: chip, environment: environment)
+        }
+        XCTAssertEqual(limits("Apple M3 Ultra"), AFMMLXMetalSchedulingLimits(
+            maxOperationsPerBuffer: 128, maxMegabytesPerBuffer: 256))
+        XCTAssertNil(limits("Apple M3 Max"))
+        XCTAssertNil(limits("Apple M2 Ultra"))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_MB_PER_BUFFER": "100"]))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_OPS_PER_BUFFER": "75"]))
+    }
+
     func testQwen4M3UltraCommandBuffersRespectOverrides() {
         func limits(_ chip: String, _ env: [String: String] = [:]) -> AFMMLXMetalSchedulingLimits? {
             AFMMLXMetalSchedulingPolicy.recommendedLimits(
@@ -465,6 +478,27 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
             XCTAssertEqual(modelID, "z-lab/Qwen3.6-35B-A3B-DFlash")
             XCTAssertTrue(error.localizedDescription.contains("not a standalone language model"))
         }
+    }
+
+    func testMuseDFlash2AssistantCannotLoadAsStandaloneQwen3() {
+        let config: [String: Any] = [
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+        ]
+        XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightConfiguration(
+            config, modelID: "meta-models/Muse-Glimmer-1.5-30B-assistant"
+        )) { error in
+            guard case AFMMLXModelArchitecturePreflightError.draftOnlyArchitecture(
+                let architecture, _
+            ) = error else {
+                return XCTFail("Expected a draft-only checkpoint error")
+            }
+            XCTAssertEqual(architecture, "DFlash2DraftModel")
+            XCTAssertTrue(error.localizedDescription.contains("--mtp-model"))
+        }
+        XCTAssertEqual(AFMMLXModelArchitecture.draftOnlyArchitecture(in: [
+            "auto_map": ["AutoModel": "dflash.DFlash2DraftModel"]
+        ]), "dflash.DFlash2DraftModel")
     }
 
     func testPreflightRejectsDFlashDraftCheckpointFromAutoMap() {

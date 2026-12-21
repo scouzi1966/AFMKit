@@ -67,6 +67,87 @@ final class MuseGlimmer15Tests: XCTestCase {
         }
     }
 
+    func testDraftStreamPreservesSplitScalarsCombiningMarksAndTruncatedTail() {
+        for input in [Array("Aé🇨🇦e\u{301}".utf8), [0x41, 0xE2, 0x82], [0xEF, 0xBF, 0xBD]] {
+            var decoder = MuseStreamDecoder { String(decoding: $0.map(UInt8.init), as: UTF8.self) }
+            var streamed = ""
+            for byte in input { streamed += decoder.append(Int(byte)) }
+            streamed += decoder.finish()
+            XCTAssertEqual(Array(streamed.utf8), Array(String(decoding: input, as: UTF8.self).utf8))
+            XCTAssertEqual(decoder.finish(), "")
+        }
+    }
+
+    func testDraftPromptHistoryKeepsSuffixAndAbsolutePosition() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        var history = MuseDraftHistory()
+        let window = MuseDraftHistory.window
+        history.skipPrefix(to: window)
+        func append(_ ids: Range<Int>) {
+            let rows = MLXArray(ids).reshaped(1, 1, -1, 1)
+            history.append([(rows, rows + 1)], count: ids.count)
+        }
+        append(window..<(2 * window))
+        append((2 * window)..<(2 * window + 1)) // last prompt token before first draft
+        XCTAssertEqual(history.position, 2 * window + 1)
+        XCTAssertEqual(history.layers[0].0.asArray(Int32.self).map(Int.init), Array((window + 1)...(2 * window)))
+        append((2 * window + 1)..<(2 * window + 4)) // verified prefix
+        XCTAssertEqual(history.position, 2 * window + 4)
+        XCTAssertEqual(history.layers[0].1.asArray(Int32.self).map(Int.init), Array((window + 5)...(2 * window + 4)))
+    }
+
+    func testDraftConvolutionRestartsAtEachAnchor() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for anchor in [11, 22] {
+            let block = MLXArray([Int32(anchor), 99, 98]).reshaped(1, 3, 1)
+            let previous = MuseDraftWeights.previousProposalRows(block)
+            XCTAssertEqual(previous.asArray(Int32.self), [0, Int32(anchor), 99])
+        }
+    }
+
+    func testDraftAcceptsOnlyTheMatchingPrefix() {
+        let count = MuseGlimmerDraftGenerator.acceptedCount
+        XCTAssertEqual(count([], [12]), 0)
+        XCTAssertEqual(count([9, 8], [7, 8, 6]), 0)
+        XCTAssertEqual(count([7, 8, 9], [7, 6, 9, 5]), 1)
+        XCTAssertEqual(count([7, 8, 9], [7, 8, 9, 5]), 3)
+        XCTAssertThrowsError(try MuseDraftWeights.validate([:]))
+    }
+
+    func testDraftRollbackAfterWrappingRestoresKeysAndValues() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let cache = RotatingKVCache(maxSize: 4)
+        func append(_ ids: [Int32]) {
+            let x = MLXArray(ids).reshaped(1, 1, -1, 1)
+            _ = cache.update(keys: x, values: x + 10)
+        }
+        append([0, 1, 2, 3, 4])
+        append([5, 88, 99])
+        cache.discardSpeculativeSuffix(2)
+        XCTAssertEqual(cache.offset, 6)
+        XCTAssertEqual(cache.innerState()[0].asArray(Int32.self), [2, 3, 4, 5])
+        XCTAssertEqual(cache.innerState()[1].asArray(Int32.self), [12, 13, 14, 15])
+        append([6, 7, 8, 99])
+        cache.discardSpeculativeSuffix(1)
+        XCTAssertEqual(cache.offset, 9)
+        XCTAssertEqual(cache.innerState()[0].asArray(Int32.self), [5, 6, 7, 8])
+    }
+
+    func testDraftWindowMasksOldKeysAndFutureValues() throws {
+        try requireMuseKernels()
+        // Every query attends uniformly to 2048 keys. The first value leaves
+        // after row zero and the last value enters only on the final row.
+        let q = MLXArray.zeros([1, 32, 8, 128], dtype: .bfloat16)
+        let k = MLXArray.zeros([1, 2, 2055, 128], dtype: .bfloat16)
+        let edge = MLXArray.ones([1, 2, 1, 128], dtype: .bfloat16) * 2048
+        let v = concatenated([edge, k[0..., 0..., 1..<2054, 0...], edge * 2], axis: 2)
+        let y = try XCTUnwrap(MuseGlimmerKernels.attention(q, k, v, scale: 1, sliding: true))
+        for head in [0, 15, 16, 31] {
+            XCTAssertEqual(y[0, head, 0..., 0].asType(.float32).asArray(Float.self),
+                           [1, 0, 0, 0, 0, 0, 0, 2])
+        }
+    }
+
     func testMusePreciseGate() throws {
         try requireMuseKernels()
         let x = vector([1, 1, 4096], 193)
