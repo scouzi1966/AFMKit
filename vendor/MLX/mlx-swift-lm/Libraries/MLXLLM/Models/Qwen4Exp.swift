@@ -619,6 +619,13 @@ final class Qwen4ExpGatedResidual: Module {
             return (fused.mixed, fused.stream, fused.injection)
         }
         if verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
+           let fused = Qwen4ExpHyperConnectionFusion.mixPendingDecode(
+               input: residual, normWeight: hcNorm.weight, output: output, weights: weights,
+               epsilon: hcNorm.eps, compiled: compiledDecode,
+               down: inputMixWeightDown, up: inputMixWeightUp, inject: blockInjectWeight) {
+            return (fused.mixed, fused.stream, fused.injection)
+        }
+        if verificationPolicy == nil, hiddenSize == 2048, hcCount == 4,
            let decoded = Qwen4ExpHyperConnectionFusion.normalizePendingDecode(
                input: residual, normWeight: hcNorm.weight, output: output, weights: weights,
                epsilon: hcNorm.eps, compiled: compiledDecode) {

@@ -9,6 +9,9 @@ import MLX
 import MLXFast
 import MLXLMCommon
 import MLXNN
+#if canImport(Metal)
+import Metal
+#endif
 
 struct Qwen4ExpHyperConnectionFusionOutput {
     let mixed: MLXArray
@@ -264,6 +267,20 @@ enum Qwen4ExpHyperConnectionFusion {
     private static let pendingDecodeEnabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_PENDING_HC_NORM"] != "0"
 
+    private static func supportsPendingDecode(
+        input: MLXArray, normWeight: MLXArray, output: MLXArray, weights: MLXArray,
+        epsilon: Float, compiled: Bool
+    ) -> Bool {
+        return enabled && pendingDecodeEnabled
+            && compiled == CompiledDecodeTrace.isActive
+            && (compiled ? compiledNormEnabled : prefillNormalizationEnabled)
+            && input.shape == [1, 1, 8192] && output.shape == [1, 1, 2048]
+            && weights.shape == [1, 1, 4] && normWeight.shape == [8192]
+            && input.dtype == .bfloat16 && output.dtype == input.dtype
+            && normWeight.dtype == input.dtype && weights.dtype == input.dtype
+            && epsilon == 1e-6 && Device.defaultDevice().deviceType == .gpu
+    }
+
     /// Merge the existing one-rounding stream update into the grouped norm.
     /// The two reads use different reciprocals. Preserve each read's mode
     /// and return the updated residual for the following layer.
@@ -271,14 +288,9 @@ enum Qwen4ExpHyperConnectionFusion {
         input: MLXArray, normWeight: MLXArray, output: MLXArray, weights: MLXArray,
         epsilon: Float, compiled: Bool
     ) -> (normalized: MLXArray, stream: MLXArray)? {
-        guard enabled, pendingDecodeEnabled,
-              compiled == CompiledDecodeTrace.isActive,
-              compiled ? compiledNormEnabled : prefillNormalizationEnabled,
-              input.shape == [1, 1, 8192], output.shape == [1, 1, 2048],
-              weights.shape == [1, 1, 4], normWeight.shape == [8192],
-              input.dtype == .bfloat16, output.dtype == input.dtype,
-              normWeight.dtype == input.dtype, weights.dtype == input.dtype,
-              epsilon == 1e-6, Device.defaultDevice().deviceType == .gpu else { return nil }
+        guard supportsPendingDecode(input: input, normWeight: normWeight, output: output,
+                                    weights: weights, epsilon: epsilon, compiled: compiled)
+        else { return nil }
         return normalizeQuantizedRows(
             input: input, normWeight: normWeight, hcCount: 4, hiddenSize: 2048,
             epsilon: epsilon, pendingOutput: output, pendingWeights: weights,
@@ -563,24 +575,32 @@ enum Qwen4ExpHyperConnectionFusion {
     // Generate both branches with literal widths so Metal can unroll the
     // packed dot products and keep the weights in separate address ranges.
     private static func bankPartials(
-        width: Int, weights: String, scales: String, biases: String
+        width: Int, weights: String, scales: String, biases: String, threads: Int = 512
     ) -> String {
         """
         const device ushort* bankWords = (const device ushort*)\(weights);
-        for (uint k = tid * \(width); k < 8192; k += 512 * \(width)) {
-            float sum = 0.0f, dot = 0.0f;
-            for (uint j = 0; j < \(width); j += 4) {
-                const uint p = k + j;
-                const ushort w = bankWords[r * 2048 + p / 4];
-                const float a = float(x[p]), b = float(x[p+1]);
-                const float c = float(x[p+2]), d = float(x[p+3]);
-                sum += x[p] + x[p+1] + x[p+2] + x[p+3];
-                dot += a * (w & 15) + (b / 16.0f) * (w & 240)
-                    + (c / 256.0f) * (w & 3840) + (d / 4096.0f) * (w & 61440);
-            }
-            const uint g = r * 128 + k / 64;
-            partials[k / \(width)] = float(\(scales)[g]) * dot + sum * float(\(biases)[g]);
+        for (uint k = tid * \(width); k < 8192; k += \(threads) * \(width)) {
+            \(bankPartial(width: width, scales: scales, biases: biases, index: "k / \(width)"))
         }
+        """
+    }
+
+    private static func bankPartial(
+        width: Int, scales: String, biases: String, index: String
+    ) -> String {
+        """
+        float sum = 0.0f, dot = 0.0f;
+        for (uint j = 0; j < \(width); j += 4) {
+            const uint p = k + j;
+            const ushort w = bankWords[r * 2048 + p / 4];
+            const float a = float(x[p]), b = float(x[p+1]);
+            const float c = float(x[p+2]), d = float(x[p+3]);
+            sum += x[p] + x[p+1] + x[p+2] + x[p+3];
+            dot += a * (w & 15) + (b / 16.0f) * (w & 240)
+                + (c / 256.0f) * (w & 3840) + (d / 4096.0f) * (w & 61440);
+        }
+        const uint g = r * 128 + k / 64;
+        partials[\(index)] = float(\(scales)[g]) * dot + sum * float(\(biases)[g]);
         """
     }
 
@@ -673,10 +693,9 @@ enum Qwen4ExpHyperConnectionFusion {
     // Only the community four-stream, rank-256 affine layout is qualified.
     // Use the original packed tensors and keep the two QMV lane widths distinct.
     // The BF16 sums must round before accumulating into float, as in MLX.
-    static func decodeProjections(
-        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?,
-        parallelForTesting: Bool? = nil, vectorUpForTesting: Bool? = nil
-    ) -> (MLXArray, MLXArray)? {
+    private static func decodeWeights(
+        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?
+    ) -> (QuantizedLinear, QuantizedLinear, QuantizedLinear)? {
         guard enabled, prefillMixEnabled, decodeProjectionEnabled,
               x.ndim == 3, x.dim(1) == 1, x.dim(0) == 1, x.dim(2) == 8192,
               x.dtype == .bfloat16,
@@ -685,10 +704,7 @@ enum Qwen4ExpHyperConnectionFusion {
               let i = inject as? QuantizedLinear, d.shape == (256, 8192),
               u.shape == (8192, 256), i.shape == (4, 8192)
         else { return nil }
-        let parallel = parallelForTesting ?? parallelBanksEnabled
-        let useVector = vectorUpForTesting ?? vectorUpEnabled
-        let byteWeights = d.bits == 8
-        guard d.bits == 4 || (byteWeights && parallel && useVector) else { return nil }
+        guard d.bits == 4 || d.bits == 8 else { return nil }
         for layer in [d, u, i] {
             guard type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
                   layer.bits == d.bits, layer.groupSize == 64, layer.bias == nil,
@@ -699,6 +715,18 @@ enum Qwen4ExpHyperConnectionFusion {
                   layer.biases?.shape == layer.scales.shape
             else { return nil }
         }
+        return (d, u, i)
+    }
+
+    static func decodeProjections(
+        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?,
+        parallelForTesting: Bool? = nil, vectorUpForTesting: Bool? = nil
+    ) -> (MLXArray, MLXArray)? {
+        guard let (d, u, i) = decodeWeights(x, down: down, up: up, inject: inject) else { return nil }
+        let parallel = parallelForTesting ?? parallelBanksEnabled
+        let useVector = vectorUpForTesting ?? vectorUpEnabled
+        let byteWeights = d.bits == 8
+        guard d.bits == 4 || (byteWeights && parallel && useVector) else { return nil }
         let banks = (byteWeights ? parallelBanks8 : (parallel ? parallelBanks : decodeBanks))(
             [x, d.weight, d.scales, d.biases!, i.weight, i.scales, i.biases!, sigmoidTableBF16],
             template: [("T", x.dtype)],
@@ -711,6 +739,128 @@ enum Qwen4ExpHyperConnectionFusion {
             outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
         return (mixed, banks[1])
     }
+
+    private static let pendingBanksEnabled: Bool = {
+        if let override = ProcessInfo.processInfo.environment["AFM_QWEN4_PENDING_BANKS"] {
+            return override == "1"
+        }
+        #if canImport(Metal)
+        return MTLCreateSystemDefaultDevice()?.name == "Apple M3 Ultra"
+        #else
+        return false
+        #endif
+    }()
+
+    // The 64 down groups each compute four rows. Four more groups compute
+    // the injection gates. Each group reconstructs the same normalized
+    // vector in local memory, avoiding a separate RMS dispatch. The first
+    // 32 groups also save one SIMD group's slice each for the next read.
+    private static let pendingBanks = MLXFast.metalKernel(
+        name: "qwen4_pending_banks",
+        inputNames: ["x_in", "norm_weight", "epsilon", "pending_output", "pending_weights",
+                     "dw", "ds", "db", "iw", "isc", "ib", "table"],
+        outputNames: ["normalized", "next_stream", "activated", "gates"],
+        source: """
+            const uint block = threadgroup_position_in_grid.x;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = tid / 32;
+            const uint stream = tid / 256;
+            const uint base = stream * 2048 + (tid % 256) * 4;
+            threadgroup float squares[64];
+            threadgroup T x[8192];
+            {
+                #pragma clang fp contract(off)
+                T gamma[8], raw[8];
+                const float gate = float(pending_weights[stream]);
+                #pragma unroll
+                for (uint j = 0; j < 2; ++j) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (uint c = 0; c < 4; ++c) {
+                        const uint t = base + j * 1024 + c;
+                        const T v = T(float(x_in[t]) + float(pending_output[t % 2048]) * gate);
+                        raw[j * 4 + c] = v;
+                        gamma[j * 4 + c] = T(float(norm_weight[t]) + 1.0f);
+                        sum = float(v) * float(v) + sum;
+                    }
+                    sum = simd_sum(sum);
+                    if (lane == 0) squares[sg * 2 + j] = sum;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                // Recover the 16 partials per stream in the original order.
+                const uint src = (lane & 7) * 2 + (lane >> 3);
+                const float sq = lane < 16 ? squares[stream * 16 + src] : 0.0f;
+                const float reciprocal = COMPILED_MEAN ? 0.0004882812f : 1.0f / 2048.0f;
+                const float rms = precise::rsqrt(simd_sum(sq) * reciprocal + epsilon);
+                #pragma unroll
+                for (uint j = 0; j < 2; ++j) {
+                    #pragma unroll
+                    for (uint c = 0; c < 4; ++c) {
+                        const uint t = base + j * 1024 + c;
+                        const T v = raw[j * 4 + c];
+                        const T y = T((float(v) * rms) * float(gamma[j * 4 + c]));
+                        x[t] = y;
+                        if (block == sg) {
+                            next_stream[t] = v;
+                            normalized[t] = y;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool inj = block >= 64;
+            threadgroup float partials[2048];
+            if (inj) {
+                const uint r = block - 64;
+                \(bankPartials(width: 8, weights: "iw", scales: "isc", biases: "ib", threads: 1024))
+            } else {
+                const device ushort* bankWords = (const device ushort*)dw;
+                for (uint z = tid; z < 2048; z += 1024) {
+                    const uint k = (z % 512) * 16;
+                    const uint r = block * 4 + z / 512;
+                    \(bankPartial(width: 16, scales: "ds", biases: "db", index: "z"))
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg >= (inj ? 1u : 4u)) return;
+            float result = 0.0f;
+            for (uint t = lane; t < (inj ? 1024u : 512u); t += 32) {
+                result += partials[sg * 512 + t];
+            }
+            result = simd_sum(result);
+            if (lane == 0) {
+                const T v = T(float(T(result)) * 0.25f);
+                const T s = table[as_type<ushort>(v)];
+                if (inj) gates[block - 64] = T(2.0f * float(s));
+                else activated[block * 4 + sg] = T(float(v) * float(s));
+            }
+        """)
+
+    static func mixPendingDecode(
+        input: MLXArray, normWeight: MLXArray, output: MLXArray, weights: MLXArray,
+        epsilon: Float, compiled: Bool, down: Linear, up: Linear, inject: Linear?,
+        enabledForTesting: Bool? = nil
+    ) -> Qwen4ExpHyperConnectionFusionOutput? {
+        guard enabledForTesting ?? pendingBanksEnabled, parallelBanksEnabled, vectorUpEnabled,
+              supportsPendingDecode(input: input, normWeight: normWeight, output: output,
+                                    weights: weights, epsilon: epsilon, compiled: compiled),
+              let (d, u, i) = decodeWeights(input, down: down, up: up, inject: inject), d.bits == 4
+        else { return nil }
+        let banks = pendingBanks(
+            [input, normWeight, MLXArray(epsilon), output, weights, d.weight, d.scales,
+             d.biases!, i.weight, i.scales, i.biases!, sigmoidTableBF16],
+            template: [("T", input.dtype), ("COMPILED_MEAN", compiled)],
+            grid: (68 * 1024, 1, 1), threadGroup: (1024, 1, 1),
+            outputShapes: [input.shape, input.shape, [1, 1, 256], [1, 1, 4]],
+            outputDTypes: Array(repeating: input.dtype, count: 4), cacheConfiguration: true)
+        let mixed = vectorUp(
+            [banks[0], banks[2], u.weight, u.scales, u.biases!, sigmoidTableBF16],
+            template: [("T", input.dtype)], grid: (2048 * 32, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[1, 1, 2048]], outputDTypes: [input.dtype], cacheConfiguration: true)[0]
+        return Qwen4ExpHyperConnectionFusionOutput(mixed: mixed, injection: banks[3], stream: banks[1])
+    }
+
 
     static func mixGroupedPrefill(
         up: MLXArray,
