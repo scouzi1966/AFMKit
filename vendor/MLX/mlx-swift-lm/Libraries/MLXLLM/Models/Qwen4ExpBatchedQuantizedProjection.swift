@@ -218,19 +218,43 @@ enum Qwen4SingletonProjection {
             if (lane == 0) result[row] = T(total);
         """)
 
+    private static let byteKernel = MLXFast.metalKernel(
+        name: "qwen4_singleton_qmv8",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            const device uchar* bytes = (const device uchar*)w + row * K;
+            float total = 0.0f;
+            #pragma unroll
+            for (uint k = lane * 8; k < K; k += 256) {
+                float sum = 0.0f, dot = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    const float a = float(x[k + j]);
+                    sum += a;
+                    dot += a * bytes[k + j];
+                }
+                const uint g = row * (K / 64) + k / 64;
+                total += float(scales[g]) * dot + sum * float(biases[g]);
+            }
+            total = simd_sum(total);
+            if (lane == 0) result[row] = T(total);
+        """)
+
     static func call(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
         guard enabled, x.ndim == 3, x.dim(0) == 1, x.dim(1) == 1,
               x.dtype == .bfloat16, x.dim(2) == 2048 || x.dim(2) == 4096,
               let q = linear as? QuantizedLinear, type(of: q) == QuantizedLinear.self,
-              q.mode == .affine, q.groupSize == 64, q.bits == 4, q.bias == nil,
-              q.weight.dtype == .uint32, q.weight.ndim == 2, q.weight.dim(1) == x.dim(2) / 8,
+              q.mode == .affine, q.groupSize == 64, (q.bits == 4 || q.bits == 8), q.bias == nil,
+              q.weight.dtype == .uint32, q.weight.ndim == 2, q.weight.dim(1) == x.dim(2) / (32 / q.bits),
               let biases = q.biases, biases.dtype == x.dtype, q.scales.dtype == x.dtype,
               q.scales.shape == [q.weight.dim(0), x.dim(2) / 64], biases.shape == q.scales.shape,
               Device.defaultDevice().deviceType == .gpu else { return nil }
         let k = x.dim(2), n = q.weight.dim(0)
         guard (k == 2048 && (n == 8192 || n == 4096 || n == 512)) ||
               (k == 4096 && n == 2048) else { return nil }
-        return kernel([x, q.weight, q.scales, biases],
+        return (q.bits == 8 ? byteKernel : kernel)([x, q.weight, q.scales, biases],
             template: [("T", x.dtype), ("K", k)],
             grid: (32 * n, 1, 1), threadGroup: (64, 1, 1),
             outputShapes: [[1, 1, n]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]

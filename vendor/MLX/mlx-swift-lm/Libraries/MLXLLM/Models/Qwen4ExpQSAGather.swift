@@ -808,18 +808,49 @@ enum Qwen4ExpQSADecodeAttention {
             && dtype == .bfloat16
     }
 
+    private static let accumulateToken = """
+                const device T* key = key_base
+                    + (long)position * keys_strides[2]
+                    + (long)lane * values_per_lane;
+                float score = 0.0f;
+                for (int element = 0; element < values_per_lane; ++element) {
+                    score += query_fragment[element] * float(key[element]);
+                }
+                score = metal::simd_sum(score);
+
+                const float new_maximum = metal::max(maximum, score);
+                const float previous_factor = metal::fast::exp(
+                    maximum - new_maximum);
+                const float score_factor = metal::fast::exp(
+                    score - new_maximum);
+                maximum = new_maximum;
+                exponential_sum = exponential_sum * previous_factor
+                    + score_factor;
+
+                const device T* value = value_base
+                    + (long)position * values_strides[2]
+                    + (long)lane * values_per_lane;
+                for (int element = 0; element < values_per_lane; ++element) {
+                    output_fragment[element] = output_fragment[element]
+                        * previous_factor + score_factor * float(value[element]);
+                }
+            """
+
     // Preserve the original 32 strided softmax chains per head. In the split
-    // path, dispatch each chain independently so the 16 query heads can use
-    // more than 16 GPU threadgroups. Both paths process keys in the same order.
+    // path, adjacent SIMD groups at the same sparse address share a KV head.
+    // Dispatch neighboring chains together to keep adjacent rows in cache.
+    // Both paths process keys in the same order.
     private static let attentionSource = """
             constexpr int dimension = 256;
             constexpr int simd_groups = 32;
             constexpr int values_per_lane = dimension / 32;
 
-            const int query_head = int(threadgroup_position_in_grid.x);
+            const int query_head = PAIRED
+                ? int(thread_position_in_grid.y) : int(threadgroup_position_in_grid.x);
             const int batch = int(threadgroup_position_in_grid.z);
             const ushort lane = ushort(thread_index_in_simdgroup);
-            const ushort simd_group = ushort(thread_position_in_grid.y);
+            const ushort simd_group = PAIRED
+                ? ushort(thread_position_in_grid.x / 32) : ushort(thread_position_in_grid.y);
 
             const int query_heads = queries_shape[1];
             const int key_heads = keys_shape[1];
@@ -856,7 +887,23 @@ enum Qwen4ExpQSADecodeAttention {
 
             float maximum = -3.0e38f;
             float exponential_sum = 0.0f;
-            for (int virtual_index = int(simd_group);
+            int virtual_index = int(simd_group);
+            // Load the next sparse address before working on this one.
+            // Keep the softmax update order and handle the tail separately.
+            if constexpr (PAIRED) {
+                for (; virtual_index + simd_groups < selected_tokens; virtual_index += 2 * simd_groups) {
+                    const int p0 = selected[virtual_index / COMPRESSION_RATIO] * COMPRESSION_RATIO
+                        + virtual_index % COMPRESSION_RATIO;
+                    const int p1 = selected[(virtual_index + simd_groups) / COMPRESSION_RATIO]
+                        * COMPRESSION_RATIO + (virtual_index + simd_groups) % COMPRESSION_RATIO;
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int position = j == 0 ? p0 : p1;
+                        \(accumulateToken)
+                    }
+                }
+            }
+            for (;
                  virtual_index < visible_tokens;
                  virtual_index += simd_groups) {
                 const int position = virtual_index < selected_tokens
@@ -864,31 +911,7 @@ enum Qwen4ExpQSADecodeAttention {
                         * COMPRESSION_RATIO
                         + virtual_index % COMPRESSION_RATIO
                     : tail_start + virtual_index - selected_tokens;
-                const device T* key = key_base
-                    + (long)position * keys_strides[2]
-                    + (long)lane * values_per_lane;
-                float score = 0.0f;
-                for (int element = 0; element < values_per_lane; ++element) {
-                    score += query_fragment[element] * float(key[element]);
-                }
-                score = metal::simd_sum(score);
-
-                const float new_maximum = metal::max(maximum, score);
-                const float previous_factor = metal::fast::exp(
-                    maximum - new_maximum);
-                const float score_factor = metal::fast::exp(
-                    score - new_maximum);
-                maximum = new_maximum;
-                exponential_sum = exponential_sum * previous_factor
-                    + score_factor;
-
-                const device T* value = value_base
-                    + (long)position * values_strides[2]
-                    + (long)lane * values_per_lane;
-                for (int element = 0; element < values_per_lane; ++element) {
-                    output_fragment[element] = output_fragment[element]
-                        * previous_factor + score_factor * float(value[element]);
-                }
+                \(accumulateToken)
             }
 
         """
@@ -1023,12 +1046,12 @@ enum Qwen4ExpQSADecodeAttention {
             template: [
                 ("T", queries.dtype),
                 ("COMPRESSION_RATIO", compressionRatio),
+                ("PAIRED", split ? 1 : 0),
             ],
-            grid: (
-                queries.dim(1) * SIMDWidth,
-                SIMDGroups,
-                queries.dim(0)),
-            threadGroup: (SIMDWidth, split ? 1 : SIMDGroups, 1),
+            grid: split
+                ? (SIMDGroups * SIMDWidth, queries.dim(1), queries.dim(0))
+                : (queries.dim(1) * SIMDWidth, SIMDGroups, queries.dim(0)),
+            threadGroup: (SIMDWidth, split ? 2 : SIMDGroups, 1),
             outputShapes: [split ? [16, 32 * 258] : queries.shape],
             outputDTypes: [split ? .float32 : queries.dtype],
             cacheConfiguration: true)[0]

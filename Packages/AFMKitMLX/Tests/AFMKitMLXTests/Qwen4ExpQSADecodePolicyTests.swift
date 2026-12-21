@@ -8,10 +8,15 @@ import XCTest
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
     func testCommunitySingletonProjectionMatchesMLX() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
+        try checkSingletonProjection(bits: 4)
+        try checkSingletonProjection(bits: 8)
+    }
+
+    private func checkSingletonProjection(bits: Int) throws {
         for (n, k) in [(512, 2048), (4096, 2048), (8192, 2048), (2048, 4096)] {
             let indices = MLXArray(0..<(n * k)).asType(.float32)
             let weight = (sin(indices * 0.017) / Float(32)).asType(.bfloat16)
-            let q = QuantizedLinear(weight: weight.reshaped(n, k), bias: nil, groupSize: 64, bits: 4)
+            let q = QuantizedLinear(weight: weight.reshaped(n, k), bias: nil, groupSize: 64, bits: bits)
             let column = MLXArray(0..<k).asType(.float32)
             for seed: Float in [0.003, 0.128, 0.679, 1.66] {
                 let x = cos(column * seed).asType(.bfloat16).reshaped(1, 1, k)
@@ -20,6 +25,38 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             }
             XCTAssertNil(Qwen4SingletonProjection.call(q, MLXArray.zeros([1, 2, k], dtype: .bfloat16)))
         }
+    }
+
+    func testPerHeadLookupMatchesIndividualEmbeddings() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let rows = (0..<16).map { Int64(13 + 2 * $0) }
+        let multipliers: [Int64] = [141972633, 31775391, 61814311]
+        let tables: [Embedding] = rows.enumerated().map { index, count in
+            let range = MLXArray(0..<(Int(count) * 128)).asType(.float32)
+            let values = sin(range * Float(0.013) + Float(index)).asType(.bfloat16)
+            return QuantizedEmbedding(weight: values.reshaped(Int(count), 128), groupSize: 64, bits: 4)
+        }
+        let eos = 248046
+        for history: [Int64] in [[248046, 248046, 4], [4, 248046, 11], [47, 7, 11], [7, 11, 248046]] {
+            let reference = qwen4MappedNGramRowIDs(
+                previous: Array(history.prefix(2)), input: [history[2]], batchSize: 1, inputLength: 1,
+                contextLength: 2, ngramSize: 3, headsPerNgram: 8, eosTokenID: Int64(eos),
+                headSizes: rows, headOffsets: Array(repeating: 0, count: 16), multipliers: multipliers)
+            let x = MLXArray(history).reshaped(1, 3)
+            let actual = try XCTUnwrap(Qwen4HeadLookup.call(
+                history: x, multipliers: MLXArray(multipliers), eos: eos,
+                rows: rows, shards: tables))
+            let expected = concatenated(zip(tables, reference.rowIDs).map { table, index in
+                table(MLXArray([Int32(index)]).reshaped(1, 1))
+            }, axis: -1)
+            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
+        }
+        XCTAssertNil(Qwen4HeadLookup.call(
+            history: MLXArray.zeros([1, 3], dtype: .int64), multipliers: MLXArray(multipliers),
+            eos: eos, rows: Array(rows.reversed()), shards: tables))
+        XCTAssertNil(Qwen4HeadLookup.call(
+            history: MLXArray.zeros([1, 3], dtype: .int64), multipliers: MLXArray(multipliers),
+            eos: eos, rows: rows, shards: Array(tables.dropLast())))
     }
 
     func testCommunityExpertVectorsMatchBothDecodeStages() throws {
@@ -69,10 +106,16 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
 
     func testCommunitySharedExpertMatchesComposedMLX() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
+        try checkSharedExpert(bits: 4)
+        try checkSharedExpert(bits: 8)
+    }
+
+    private func checkSharedExpert(bits: Int) throws {
         func projection(_ n: Int, _ k: Int, _ seed: Float) -> QuantizedLinear {
             let indices = MLXArray(0..<(n * k)).asType(.float32)
             let weight = (sin(indices * seed) / Float(32)).asType(.bfloat16)
-            return QuantizedLinear(weight: weight.reshaped(n, k), bias: nil, groupSize: 64, bits: 4)
+            return QuantizedLinear(weight: weight.reshaped(n, k), bias: nil,
+                groupSize: bits == 8 && n > 1 ? 128 : 64, bits: bits)
         }
         let gate = projection(512, 2048, 0.0123)
         let up = projection(512, 2048, 0.0311)
@@ -94,6 +137,11 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
                 XCTAssertTrue(arrayEqual(result, routed + shared).item(Bool.self))
             }
         }
+        let wrongScore = QuantizedLinear(weight: MLXArray.ones([1, 2048], dtype: .bfloat16),
+            bias: nil, groupSize: 128, bits: bits)
+        let input = MLXArray.zeros([1, 1, 2048], dtype: .bfloat16)
+        XCTAssertNil(Qwen4SharedDecode.prepare(
+            input, gate: gate, up: up, down: down, score: wrongScore))
         let batch = MLXArray.zeros([1, 2, 2048], dtype: .bfloat16)
         XCTAssertNil(Qwen4SharedDecode.call(
             batch, routed: batch, gate: gate, up: up, down: down, score: score))

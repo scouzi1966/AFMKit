@@ -477,6 +477,89 @@ enum Qwen4ExpHyperConnectionFusion {
             }
         """)
 
+    // oQ checkpoints use affine8 for the hyper-connections. MLX assigns
+    // four values per lane for the narrow injection and eight otherwise.
+    // Preserve the original lane-local addition order before simd_sum.
+    private static let parallelBanks8 = MLXFast.metalKernel(
+        name: "qwen4_parallel_decode_banks8",
+        inputNames: ["x", "dw", "ds", "db", "iw", "isc", "ib", "table"],
+        outputNames: ["activated", "gates"],
+        source: """
+            const uint row = threadgroup_position_in_grid.x;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const bool inj = row >= 256;
+            const uint r = inj ? row - 256 : row;
+            threadgroup float partials[2048];
+            if (inj) {
+                \(bytePartials(width: 4, weights: "iw", scales: "isc", biases: "ib"))
+            } else {
+                \(bytePartials(width: 8, weights: "dw", scales: "ds", biases: "db"))
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid >= 32) return;
+            float result = 0.0f;
+            for (uint t = lane; t < (inj ? 2048u : 1024u); t += 32) result += partials[t];
+            result = simd_sum(result);
+            if (lane == 0) {
+                const T v = T(float(T(result)) * 0.25f);
+                const T s = table[as_type<ushort>(v)];
+                if (inj) gates[r] = T(2.0f * float(s));
+                else activated[r] = T(float(v) * float(s));
+            }
+        """)
+
+    private static func bytePartials(
+        width: Int, weights: String, scales: String, biases: String
+    ) -> String {
+        """
+        const device uchar* bytes = (const device uchar*)\(weights);
+        for (uint k = tid * \(width); k < 8192; k += 512 * \(width)) {
+            float sum = 0.0f, dot = 0.0f;
+            for (uint j = 0; j < \(width); ++j) {
+                const float a = float(x[k + j]);
+                sum += a;
+                dot += a * bytes[r * 8192 + k + j];
+            }
+            const uint g = r * 128 + k / 64;
+            partials[k / \(width)] = float(\(scales)[g]) * dot + sum * float(\(biases)[g]);
+        }
+        """
+    }
+
+    private static let vectorUp8 = MLXFast.metalKernel(
+        name: "qwen4_vector_up_mix8",
+        inputNames: ["x", "active", "uw", "us", "ub", "table"],
+        outputNames: ["mixed"],
+        source: """
+            const uint col = thread_position_in_grid.x / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const uint k = lane * 8;
+            const device uchar* bytes = (const device uchar*)uw;
+            float sum = 0.0f;
+            for (uint j = 0; j < 8; ++j) sum += float(active[k + j]);
+            T u[4];
+            #pragma unroll
+            for (uint stream = 0; stream < 4; ++stream) {
+                const uint row = stream * 2048 + col;
+                float dot = 0.0f;
+                for (uint j = 0; j < 8; ++j) {
+                    dot += float(active[k + j]) * bytes[row * 256 + k + j];
+                }
+                const uint g = row * 4 + k / 64;
+                u[stream] = T(simd_sum(float(us[g]) * dot + sum * float(ub[g])));
+            }
+            if (!lane) {
+                T total = T(0);
+                #pragma unroll
+                for (uint stream = 0; stream < 4; ++stream) {
+                    const T product = T(float(x[stream * 2048 + col]) * float(table[as_type<ushort>(u[stream])]));
+                    total = T(float(total) + float(product));
+                }
+                mixed[col] = T(float(total) * 0.25f);
+            }
+        """)
+
     // Generate both branches with literal widths so Metal can unroll the
     // packed dot products and keep the weights in separate address ranges.
     private static func bankPartials(
@@ -602,25 +685,27 @@ enum Qwen4ExpHyperConnectionFusion {
               let i = inject as? QuantizedLinear, d.shape == (256, 8192),
               u.shape == (8192, 256), i.shape == (4, 8192)
         else { return nil }
+        let parallel = parallelForTesting ?? parallelBanksEnabled
+        let useVector = vectorUpForTesting ?? vectorUpEnabled
+        let byteWeights = d.bits == 8
+        guard d.bits == 4 || (byteWeights && parallel && useVector) else { return nil }
         for layer in [d, u, i] {
             guard type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
-                  layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
+                  layer.bits == d.bits, layer.groupSize == 64, layer.bias == nil,
                   layer.weight.dtype == .uint32, layer.scales.dtype == .bfloat16,
                   layer.biases?.dtype == .bfloat16,
-                  layer.weight.shape == [layer.shape.0, layer.shape.1 / 8],
+                  layer.weight.shape == [layer.shape.0, layer.shape.1 / (32 / d.bits)],
                   layer.scales.shape == [layer.shape.0, layer.shape.1 / 64],
                   layer.biases?.shape == layer.scales.shape
             else { return nil }
         }
-        let parallel = parallelForTesting ?? parallelBanksEnabled
-        let banks = (parallel ? parallelBanks : decodeBanks)(
+        let banks = (byteWeights ? parallelBanks8 : (parallel ? parallelBanks : decodeBanks))(
             [x, d.weight, d.scales, d.biases!, i.weight, i.scales, i.biases!, sigmoidTableBF16],
             template: [("T", x.dtype)],
             grid: (260 * (parallel ? 512 : 32), 1, 1), threadGroup: (parallel ? 512 : 64, 1, 1),
             outputShapes: [[1, 1, 256], [1, 1, 4]],
             outputDTypes: [x.dtype, x.dtype], cacheConfiguration: true)
-        let useVector = vectorUpForTesting ?? vectorUpEnabled
-        let mixed = (useVector ? vectorUp : decodeUpMix)(
+        let mixed = (byteWeights ? vectorUp8 : (useVector ? vectorUp : decodeUpMix))(
             [x, banks[0], u.weight, u.scales, u.biases!, sigmoidTableBF16],
             template: [("T", x.dtype)], grid: (2048 * 32, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]

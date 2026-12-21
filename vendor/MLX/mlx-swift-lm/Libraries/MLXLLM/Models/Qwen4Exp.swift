@@ -4161,12 +4161,12 @@ enum Qwen4SharedDecode {
             const uint lane = thread_index_in_simdgroup;
             const uint group = thread_position_in_grid.x / 32;
             if (group == 0) {
-                const T z = shared_projection<T,2048,8>(x, sw, ss, sb, 0, lane);
+                const T z = shared_projection<T,2048,8,SHARED_BITS>(x, sw, ss, sb, 0, lane);
                 if (!lane) active[512] = table[as_type<ushort>(z)];
             } else {
                 const uint row = group - 1;
-                const T a = shared_projection<T,2048,16>(x, gw, gs, gb, row, lane);
-                const T b = shared_projection<T,2048,16>(x, uw, us, ub, row, lane);
+                const T a = shared_projection<T,2048,16,SHARED_BITS>(x, gw, gs, gb, row, lane);
+                const T b = shared_projection<T,2048,16,SHARED_BITS>(x, uw, us, ub, row, lane);
                 if (!lane) {
                     const T s = a * table[as_type<ushort>(a)];
                     active[row] = s * b;
@@ -4189,12 +4189,12 @@ enum Qwen4SharedDecode {
             threadgroup T pair[2];
             if (row == 512) {
                 if (sg == 0) {
-                    const T z = shared_projection<T,2048,8>(x, sw, ss, sb, 0, lane);
+                    const T z = shared_projection<T,2048,8,SHARED_BITS>(x, sw, ss, sb, 0, lane);
                     if (!lane) active[512] = table[as_type<ushort>(z)];
                 }
                 return;
             }
-            const T value = shared_projection<T,2048,16>(
+            const T value = shared_projection<T,2048,16,SHARED_BITS>(
                 x, sg ? uw : gw, sg ? us : gs, sg ? ub : gb, row, lane);
             if (!lane) pair[sg] = value;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4212,7 +4212,7 @@ enum Qwen4SharedDecode {
         source: """
             const uint lane = thread_index_in_simdgroup;
             const uint row = thread_position_in_grid.x / 32;
-            const T a = shared_projection<T,512,16>(x, w, scales, biases, row, lane);
+            const T a = shared_projection<T,512,16,SHARED_BITS>(x, w, scales, biases, row, lane);
             if (!lane) result[row] = x[512] * a;
         """, header: header)
 
@@ -4223,7 +4223,7 @@ enum Qwen4SharedDecode {
                                    parallelForTesting: parallelForTesting) else { return nil }
         let d = shared.projection
         let b = downKernel([shared.activation, d.weight, d.scales, d.biases!],
-            template: [("T", x.dtype)],
+            template: [("T", x.dtype), ("SHARED_BITS", d.bits)],
             grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
         return routed + b
@@ -4236,11 +4236,14 @@ enum Qwen4SharedDecode {
               let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
               let d = down as? QuantizedLinear, let s = score as? QuantizedLinear
         else { return nil }
+        let bits = g.bits
+        guard bits == 4 || bits == 8 else { return nil }
         for (layer, n, k) in [(g, 512, 2048), (u, 512, 2048), (d, 2048, 512), (s, 1, 2048)] {
+            let group = bits == 8 && n != 1 ? 128 : 64
             guard type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
-                  layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
-                  layer.weight.dtype == .uint32, layer.weight.shape == [n, k / 8],
-                  layer.scales.dtype == x.dtype, layer.scales.shape == [n, k / 64],
+                  layer.bits == bits, layer.groupSize == group, layer.bias == nil,
+                  layer.weight.dtype == .uint32, layer.weight.shape == [n, k / (32 / bits)],
+                  layer.scales.dtype == x.dtype, layer.scales.shape == [n, k / group],
                   layer.biases?.dtype == x.dtype, layer.biases?.shape == layer.scales.shape
             else { return nil }
         }
@@ -4251,7 +4254,7 @@ enum Qwen4SharedDecode {
         let a = (parallel ? parallelGateUp : gateUp)(
             [x, g.weight, g.scales, g.biases!, u.weight, u.scales, u.biases!,
              s.weight, s.scales, s.biases!, Qwen4ExpHyperConnectionFusion.sigmoidTableBF16],
-            template: [("T", x.dtype)],
+            template: [("T", x.dtype), ("SHARED_BITS", d.bits)],
             grid: (513 * threads, 1, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[513]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
         return Qwen4SharedDown(activation: a, projection: d)
@@ -4798,6 +4801,86 @@ func qwen4MappedNGramRowIDs(
     return (rowIDs, nextHistory)
 }
 
+// Each of the community checkpoint's 16 hash heads owns its own affine
+// embedding. Eight heads per kernel fit under Metal's buffer argument limit.
+// Keep the hash, addressing and 128-value unpack on device during decode.
+enum Qwen4HeadLookup {
+    private static let enabled =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_HEAD_LOOKUP"] != "0"
+
+    private static let gather: MLXFast.MLXFastKernel = {
+        let bindings = (0..<8).flatMap { ["wt\($0)", "sc\($0)", "bi\($0)"] }
+        let cases = (0..<8).map { i in
+            """
+            case \(i): {
+                const long modulus = long(ROWS\(i));
+                const long rem = as_type<long>(hash) % modulus;
+                const uint row = uint(rem < 0 ? rem + modulus : rem);
+                const uint g = row * (128 / GS) + col / GS;
+                const uint packed = wt\(i)[row * 16 + col / 8];
+                const uchar code = uchar((packed >> (4 * (col % 8))) & 15u);
+                output[h * 128 + col] = sc\(i)[g] * code + bi\(i)[g];
+                break;
+            }
+            """
+        }.joined(separator: "\n")
+        return MLXFast.metalKernel(
+            name: "qwen4_head_lookup", inputNames: ["history", "multipliers"] + bindings,
+            outputNames: ["output"], source: """
+                const uint h = threadgroup_position_in_grid.x;
+                const uint col = thread_position_in_threadgroup.x;
+                const ulong last = ulong(history[1]);
+                const ulong before = last == EOS ? ulong(EOS) : ulong(history[0]);
+                // Match wrapping Int64 multiplication and positive remainder.
+                ulong hash = ulong(history[2]) * ulong(multipliers[0]);
+                hash ^= last * ulong(multipliers[1]);
+                if constexpr (BASE == 8) hash ^= before * ulong(multipliers[2]);
+                switch (h) {
+                    \(cases)
+                }
+                """)
+    }()
+
+    static func call(
+        history: MLXArray, multipliers: MLXArray, eos: Int,
+        rows: [Int64], shards: [Embedding]
+    ) -> MLXArray? {
+        guard enabled, history.shape == [1, 3], history.dtype == .int64,
+              multipliers.shape == [3], multipliers.dtype == .int64,
+              rows.count == 16, shards.count == 16,
+              Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        var inputs = [MLXArray]()
+        inputs.reserveCapacity(48)
+        for (shard, count) in zip(shards, rows) {
+            guard let q = shard as? QuantizedEmbedding, type(of: q) == QuantizedEmbedding.self,
+                  q.mode == .affine, q.bits == 4, q.groupSize == 64,
+                  count > 0, count <= Int64(Int32.max) / 16,
+                  q.weight.dtype == .uint32, q.weight.shape == [Int(count), 16],
+                  q.scales.dtype == .bfloat16, q.scales.shape == [Int(count), 2],
+                  let bias = q.biases, bias.dtype == q.scales.dtype, bias.shape == q.scales.shape
+            else { return nil }
+            inputs.append(q.weight)
+            inputs.append(q.scales)
+            inputs.append(bias)
+        }
+        let groups = [0, 8].map { base in
+            // Derive the modulus directly from the validated weight shapes.
+            var arguments: [(String, any KernelTemplateArg)] = [
+                ("BASE", base), ("GS", 64), ("EOS", eos),
+            ]
+            for i in 0..<8 {
+                arguments.append(("ROWS\(i)", Int(rows[base + i])))
+            }
+            return gather([history, multipliers] + inputs[(base * 3)..<(base * 3 + 24)],
+                template: arguments,
+                grid: (8 * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, 1, 1024]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+        }
+        return concatenated(groups, axis: -1)
+    }
+}
+
 final class Qwen4ExpNGramEmbedding: Module {
     static let residentCPULookupEnabled =
         QwenMTPExecutionProfile.environment["AFM_QWEN_RESIDENT_CPU_NGRAM"] == "1"
@@ -5038,6 +5121,13 @@ final class Qwen4ExpNGramEmbedding: Module {
         (cache as? Qwen4ExpLayerCache)?.hostNGramHistory = nil
         let history = concatenated([previous, ids], axis: 1)
         cache?[3] = history[0..., (history.dim(1) - contextLength)...]
+        if perHeadTables, ngramSize == 3, headsPerNgram == 8, ids.shape == [1, 1],
+           let table = ngramEmbedding, table.selectiveLookupEnabled,
+           let result = Qwen4HeadLookup.call(
+               history: history, multipliers: layerMultipliers, eos: eosTokenID,
+               rows: hostHeadSizes, shards: table.shards) {
+            return result
+        }
         let shiftedIDs = (0 ..< ngramSize).map { shifted(history, by: $0) }
         var blocks = [MLXArray]()
         for order in 2 ... ngramSize {
