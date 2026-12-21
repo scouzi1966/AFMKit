@@ -803,6 +803,13 @@ final class Qwen4ExpMultimodalRoPE {
         return (cos(embedding).asType(dtype), sin(embedding).asType(dtype))
     }
 
+    // Implicit text positions have identical temporal, height and width
+    // coordinates. The query kernel only needs the first copy of each angle.
+    fileprivate func indexAngles(offset: Int) -> (MLXArray, MLXArray) {
+        let angles = invFreq * Float(offset)
+        return (cos(angles).asType(.bfloat16), sin(angles).asType(.bfloat16))
+    }
+
     func fusedAngleTable(positionIDs: MLXArray, dtype: DType) -> MLXArray {
         let (cosine, sine) = frequencies(positionIDs: positionIDs, dtype: dtype)
         let half = invFreq.dim(0)
@@ -869,7 +876,16 @@ final class Qwen4ExpQSAPositionTables {
     private let rope: Qwen4ExpMultimodalRoPE
     private var tables: [Key: (MLXArray, MLXArray)] = [:]
 
+    private var indexAngles: [Int: (MLXArray, MLXArray)] = [:]
+
     init(rope: Qwen4ExpMultimodalRoPE) { self.rope = rope }
+
+    func queryAngles(offset: Int) -> (MLXArray, MLXArray) {
+        if let angles = indexAngles[offset] { return angles }
+        let angles = rope.indexAngles(offset: offset)
+        indexAngles[offset] = angles
+        return angles
+    }
 
     func matches(_ other: Qwen4ExpMultimodalRoPE) -> Bool {
         rope.hasSameGeometry(as: other)
@@ -2337,6 +2353,17 @@ final class Qwen4ExpQSAIndexer: Module {
         sharedTables: Qwen4ExpQSAPositionTables? = nil,
         offset: Int = 0
     ) -> MLXArray {
+        if let sharedTables, batch == 1, length == 1,
+           heads == 4, headDim == 128, qLayerNorm.groupSize == headDim,
+           rope.dimensions == 64, sharedTables.matches(rope),
+           Qwen4ExpQKNormRoPEFusion.fusedIndexEnabled {
+            let (cosine, sine) = sharedTables.queryAngles(offset: offset)
+            if let fused = Qwen4ExpQKNormRoPEFusion.indexQueries(
+                queryRows, weight: qLayerNorm.weight, eps: qLayerNorm.eps,
+                cosine: cosine, sine: sine) {
+                return fused
+            }
+        }
         let normalized = qLayerNorm(
             queryRows.reshaped(batch, length, heads, headDim)
         ).transposed(0, 2, 1, 3)

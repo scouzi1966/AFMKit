@@ -6,6 +6,30 @@ import XCTest
 @testable import MLXLLM
 
 final class QwenQSAPreparationTests: XCTestCase {
+    func testSingletonIndexQueryMatchesCompiledRMSAndRotation() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        try XCTSkipUnless(Qwen4ExpQKNormRoPEFusion.fusedIndexEnabled)
+        MLXRandom.seed(959)
+        let indexer = try makeIndexer()
+        let tables = Qwen4ExpQSAPositionTables(rope: indexer.rope)
+        let raw = MLXRandom.normal([1, 4, 128]).asType(.bfloat16)
+        for offset in [0, 2_047, 2_048, 4_448, 4_449, 5_471, 32_768, 131_071, 4_448] {
+            let pos = MLXArray([Int32(offset)]).reshaped(1, 1)
+            let (cosine, sine) = tables.queryAngles(offset: offset)
+            let q = MLXRandom.normal([1, 1, 1_024]).asType(.bfloat16)[.ellipsis, .stride(by: 2)]
+            let expected = indexer.sparsePreparationForTesting(
+                queryRows: q, rawKeys: raw, queryPositions: pos, blockPositions: pos,
+                compiled: true)[0]
+            let norm = indexer.qLayerNorm
+            let actual = try XCTUnwrap(Qwen4ExpQKNormRoPEFusion.indexQueries(
+                q, weight: norm.weight, eps: norm.eps, cosine: cosine, sine: sine))
+            exact(expected, actual, "QSA query at \(offset)")
+            XCTAssertNil(Qwen4ExpQKNormRoPEFusion.indexQueries(
+                q, weight: norm.weight.asType(.float32), eps: norm.eps,
+                cosine: cosine, sine: sine))
+        }
+    }
+
     func testSharedTablesUsePostNormalizationDtype() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         MLXRandom.seed(934)
