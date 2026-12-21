@@ -27,6 +27,30 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
         }
     }
 
+    func testGatedOutputProjectionMatchesSeparateGateAndQMV() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let indices = MLXArray(0..<(2048 * 4096)).asType(.float32)
+        let weight = (sin(indices * 0.027) / Float(32)).asType(.bfloat16).reshaped(2048, 4096)
+        let q = QuantizedLinear(weight: weight, bias: nil, groupSize: 64, bits: 4)
+        let column = MLXArray(0..<4096).asType(.float32)
+        let norm = cos(column[..<128] * 0.31).asType(.bfloat16)
+        for seed: Float in [0.003, 0.128, 0.679, 1.66] {
+            let x = cos(column * seed).asType(.bfloat16).reshaped(1, 1, 32, 128)
+            let gate = (sin(column * seed) * 2).asType(.bfloat16).reshaped(x.shape)
+            for sigmoid in [true, false] {
+                let gated = try XCTUnwrap(Qwen4ExpGatedNormFusion.call(
+                    values: x, gate: gate, weight: norm, epsilon: 1e-6, sigmoidGate: sigmoid))
+                let actual = try XCTUnwrap(Qwen4SingletonProjection.gatedProjection(
+                    q, values: x, gate: gate, weight: norm, epsilon: 1e-6,
+                    sigmoidGate: sigmoid, enabledForTesting: true))
+                XCTAssertTrue(arrayEqual(actual, q(gated.reshaped(1, 1, 4096))).item(Bool.self))
+            }
+            XCTAssertNil(Qwen4SingletonProjection.gatedProjection(
+                q, values: x, gate: gate.reshaped(1, 1, 4096), weight: norm, epsilon: 1e-6,
+                sigmoidGate: true, enabledForTesting: true))
+        }
+    }
+
     func testPerHeadLookupMatchesIndividualEmbeddings() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let rows = (0..<16).map { Int64(13 + 2 * $0) }

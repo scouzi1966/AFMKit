@@ -3634,6 +3634,12 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                     self.inProjZ, x, verificationPolicy: nil,
                     role: .gatedDelta, communityDecode: self.communityDecode)
                     .reshaped(b, l, self.valueHeads, self.valueHeadDim)
+                if self.communityDecode,
+                   let output = Qwen4SingletonProjection.gatedProjection(
+                       self.outProj, values: step.output, gate: z, weight: self.norm.weight,
+                       epsilon: self.norm.eps, sigmoidGate: self.norm.sigmoidGate) {
+                    return [output, step.convolution, step.state]
+                }
                 let output = qwen4ExpVerificationLinear(
                     self.outProj,
                     self.norm(step.output, gate: z).reshaped(b, l, self.valueDim),
