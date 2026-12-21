@@ -174,7 +174,20 @@ The 1.5 template accepts `reasoning_effort` values `low`, `medium`, `high` and
 `xhigh`. Omitting effort preserves its default. Disabling thinking selects
 `low`, since this checkpoint always reasons. The provider separates reasoning
 from user-visible text and retains structured ATEM calls and named tool results.
-Video input and speculative decoding are outside this integration.
+Video input is unsupported.
+
+Ordinary decoding uses the main checkpoint alone. To enable speculative
+decoding for greedy text, download the
+[official Muse 1.5 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
+separately (5.54 GB of weights). Set `mtpEnabled` to `true`, `mtpModelID` to
+the local folder containing `config.json` and `model.safetensors`, and
+`mtpDepth` to `7` for the M3 Ultra configuration. The loader packs the
+assistant projections to 4-bit in memory. It leaves the files on disk intact.
+
+The target model verifies the draft and supplies every emitted token. Batched
+verification can round differently from single-token generation, so greedy
+answers can differ. Sampling, tools, media, stop sequences and constrained
+output use the ordinary generation path.
 
 ### GLM-5.3-Flash checkpoint note
 

@@ -361,6 +361,7 @@ final class MLXGenerationAdmissionTests: XCTestCase {
 
     func testSerialAdmissionQueuesUntilCapacityAndRecordsQueueLatency() async throws {
         let collector = InferenceTelemetryCollector()
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let service = MLXModelService(
             resolver: MLXCacheResolver(),
             telemetryObserver: collector
@@ -389,6 +390,7 @@ final class MLXGenerationAdmissionTests: XCTestCase {
 
     func testSerialAdmissionTimeoutIsProviderFailure() async throws {
         let collector = InferenceTelemetryCollector()
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let service = MLXModelService(
             resolver: MLXCacheResolver(),
             telemetryObserver: collector
@@ -413,6 +415,7 @@ final class MLXGenerationAdmissionTests: XCTestCase {
 
     func testSerialAdmissionCancellationMapsToAbort() async throws {
         let collector = InferenceTelemetryCollector()
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let service = MLXModelService(
             resolver: MLXCacheResolver(),
             telemetryObserver: collector
@@ -438,6 +441,7 @@ final class MLXGenerationAdmissionTests: XCTestCase {
     }
 
     func testSerialAdmissionDrainSignalResumesAfterRelease() async throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let service = MLXModelService(
             resolver: MLXCacheResolver(),
             telemetryObserver: InferenceTelemetryCollector()
@@ -453,6 +457,7 @@ final class MLXGenerationAdmissionTests: XCTestCase {
     }
 
     func testCancelledSerialAdmissionDrainSignalDoesNotRequireRelease() async throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let service = MLXModelService(
             resolver: MLXCacheResolver(),
             telemetryObserver: InferenceTelemetryCollector()

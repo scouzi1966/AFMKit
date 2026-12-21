@@ -4,6 +4,19 @@ import MLXVLM
 @testable import AFMKitMLX
 
 final class AFMMLXModelArchitectureTests: XCTestCase {
+    func testMuseM3UltraMetalSchedulingRespectsManualSettings() {
+        func limits(_ chip: String, _ environment: [String: String] = [:]) -> AFMMLXMetalSchedulingLimits? {
+            AFMMLXMetalSchedulingPolicy.recommendedLimits(
+                canonicalModelType: "muse_glimmer", processorBrand: chip, environment: environment)
+        }
+        XCTAssertEqual(limits("Apple M3 Ultra"), AFMMLXMetalSchedulingLimits(
+            maxOperationsPerBuffer: 128, maxMegabytesPerBuffer: 256))
+        XCTAssertNil(limits("Apple M3 Max"))
+        XCTAssertNil(limits("Apple M2 Ultra"))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_MB_PER_BUFFER": "100"]))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_OPS_PER_BUFFER": "75"]))
+    }
+
     func testQwen4M3UltraCommandBuffersRespectOverrides() {
         func limits(_ chip: String, _ env: [String: String] = [:]) -> AFMMLXMetalSchedulingLimits? {
             AFMMLXMetalSchedulingPolicy.recommendedLimits(
