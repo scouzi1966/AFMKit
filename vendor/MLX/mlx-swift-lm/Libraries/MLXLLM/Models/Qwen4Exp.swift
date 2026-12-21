@@ -7367,6 +7367,12 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
         try model.applyMappedNGramResidency(policy)
     }
 
+    /// The 35B community text trunk shares this model class with Qwen Next.
+    package var supportsQwen4ChunkReplay: Bool {
+        configuration.modelType == "qwen4_moe_text" && configuration.hiddenSize == 2048
+            && configuration.hiddenLayers == 40
+    }
+
     public var consumesHostTokenIDs: Bool {
         (usesMappedNGramTable || (Qwen4ExpNGramEmbedding.residentCPULookupEnabled
             && !configuration.pleLayerIDs.isEmpty)) && !Self.resolveMappedNGramTokenAtPLE
