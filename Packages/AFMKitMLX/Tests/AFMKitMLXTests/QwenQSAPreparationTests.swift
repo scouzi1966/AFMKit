@@ -63,7 +63,7 @@ final class QwenQSAPreparationTests: XCTestCase {
         let rope = Qwen4ExpMultimodalRoPE(dimensions: 64, base: 10_000_000,
                                          mropeSection: [11, 11, 10])
         for prefix in [2_044, 2_048, 2_189, 4_096] {
-            for width in [2, 4, 7, 8] {
+            for width in [1, 2, 4, 7, 8] {
                 // Include an imported cache with non-sequential text positions.
                 // It must not substitute a synthetic sequential block table.
                 for positionMode in 0..<3 {
@@ -95,8 +95,8 @@ final class QwenQSAPreparationTests: XCTestCase {
                                 let selection = indexer(MLXArray.zeros([1, width, 16], dtype: .bfloat16),
                                     positionIDs: vision ? stacked([currentPositions, currentPositions + 3,
                                         currentPositions + 7]) : nil, cache: cache,
-                                    verificationPolicy: .strictSingletonEquivalent, projectedQK: qk,
-                                    positionTables: sharing ? tables : nil)
+                                    verificationPolicy: width == 1 ? nil : .strictSingletonEquivalent,
+                                    projectedQK: qk, positionTables: sharing ? tables : nil)
                                 switch selection {
                                 case .mask(let value), .blocks(let value), .decodeScores(let value): return value
                                 case nil: return nil

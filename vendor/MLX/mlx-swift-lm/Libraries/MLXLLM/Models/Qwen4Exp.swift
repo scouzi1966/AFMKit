@@ -6589,6 +6589,16 @@ private final class Qwen4ExpModelInner: Module {
         QwenMTPExecutionProfile.environment["AFM_QWEN_VERIFY_SHARED_ASYNC_LADDER"] ?? "0") ?? 0)
     private static let deferVerificationHC =
         ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_DEFER_HC"] == "1"
+    private static let shareDecodeQSAPositions: Bool = {
+        if let override = ProcessInfo.processInfo.environment["AFM_QWEN4_DECODE_QSA_POSITIONS"] {
+            return override == "1"
+        }
+        #if canImport(Metal)
+        return MTLCreateSystemDefaultDevice()?.name == "Apple M3 Ultra"
+        #else
+        return false
+        #endif
+    }()
     private static let shareVerificationQSAPositions =
         ProcessInfo.processInfo.environment["AFM_QWEN_VERIFY_SHARED_QSA_POSITIONS"] == "1"
     private static let deferInterLayerHyperConnectionWriteDecode =
@@ -6753,10 +6763,15 @@ private final class Qwen4ExpModelInner: Module {
             && profiler == nil
             && ProcessInfo.processInfo.environment["VMLX_DSV4_STAGE_PROFILE"] != "1"
             ? Qwen4ExpDeferredPLE() : nil
-        let qsaPositionTables = Self.shareVerificationQSAPositions
-            && verificationPolicy == .strictSingletonEquivalent && positionIDs == nil
-            && hidden.dim(0) == 1 && hidden.dim(1) > 1
+        // Share only the per-forward trigonometric tables. Each sparse layer
+        // still selects its own offset and validates its stored key positions.
+        let shareDecode = verificationPolicy == nil && hidden.dim(1) == 1
+            && Self.shareDecodeQSAPositions && hidden.dtype == .bfloat16
+            && Device.defaultDevice().deviceType == .gpu
+        let shareVerify = Self.shareVerificationQSAPositions
+            && verificationPolicy == .strictSingletonEquivalent && hidden.dim(1) > 1
             && hidden.dim(1) <= VerifyWidthLinear.maximumAcceleratedWidth
+        let qsaPositionTables = positionIDs == nil && hidden.dim(0) == 1 && (shareDecode || shareVerify)
             ? Qwen4ExpQSAPositionTables(rope: fusedQKRoPE) : nil
         profiler?.start(hidden)
         var pending: Qwen4ExpPendingHyperConnectionWrite?
