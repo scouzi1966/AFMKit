@@ -480,6 +480,27 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         }
     }
 
+    func testMuseDFlash2AssistantCannotLoadAsStandaloneQwen3() {
+        let config: [String: Any] = [
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+        ]
+        XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightConfiguration(
+            config, modelID: "meta-models/Muse-Glimmer-1.5-30B-assistant"
+        )) { error in
+            guard case AFMMLXModelArchitecturePreflightError.draftOnlyArchitecture(
+                let architecture, _
+            ) = error else {
+                return XCTFail("Expected a draft-only checkpoint error")
+            }
+            XCTAssertEqual(architecture, "DFlash2DraftModel")
+            XCTAssertTrue(error.localizedDescription.contains("--mtp-model"))
+        }
+        XCTAssertEqual(AFMMLXModelArchitecture.draftOnlyArchitecture(in: [
+            "auto_map": ["AutoModel": "dflash.DFlash2DraftModel"]
+        ]), "dflash.DFlash2DraftModel")
+    }
+
     func testPreflightRejectsDFlashDraftCheckpointFromAutoMap() {
         let config: [String: Any] = [
             "architectures": [],
