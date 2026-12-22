@@ -15,7 +15,7 @@ final class V41AttentionCache {
     fileprivate var selection: V41AttentionMath.Memory?
     fileprivate var candidates: MLXArray?
 
-    fileprivate let frequencies = 1 / DeepseekV4Math.yarnInvFreq(
+    let frequencies = 1 / DeepseekV4Math.yarnInvFreq(
         dim: 64, base: 160_000, maxPos: 0, origMaxPos: 65_536,
         factor: 16, betaFast: 32, betaSlow: 1)
 
@@ -96,22 +96,56 @@ enum V41AttentionMath {
         return (window + global).asType(q.dtype)
     }
 
-    /// V4.1 rotates adjacent pairs in the final 64 features. For compressed
-    /// rows, offset is a group index, scaled to the group's first token.
+    /// Rotate only the last 32 adjacent pairs. Where the next operation
+    /// consumes FP8, retain the intermediate BF16 rounding but avoid a
+    /// separate pass over the entire head and a concatenation.
+    private static let rotary = MLXFast.metalKernel(
+        name: "afm_v41_rotary",
+        inputNames: ["x", "freqs", "offset"], outputNames: ["y"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            uint channel = i % Width;
+            float v = float(x[i]);
+            if (channel >= Width - 64) {
+                uint pair = (channel - (Width - 64)) / 2;
+                float inv = Yarn ? 1.0f / float(freqs[pair])
+                                 : metal::exp2(-float(pair) * (13.28771237955f / 32.0f));
+                float position = float(int(i / TokenSize) + int(offset)) * (Inverse ? -float(Stride) : float(Stride));
+                float theta = position * inv;
+                float c = metal::fast::cos(theta);
+                float s = metal::fast::sin(theta);
+                float left = float(x[i & ~1u]);
+                float right = float(x[i | 1u]);
+                v = float(static_cast<Out>((i & 1u) ? left * s + right * c : left * c - right * s));
+            }
+            if (RoundFP8) {
+                \(V41Weights.roundFP8)
+            } else {
+                y[i] = static_cast<Out>(v);
+            }
+            """)
+
     static func rotate(
         _ x: MLXArray, offset: Int, frequencies: MLXArray?,
-        stride: Int = 1, inverse: Bool = false
+        stride: Int = 1, inverse: Bool = false, roundFP8: Bool = false
     ) -> MLXArray {
-        let split = x.dim(-1) - 64
-        let tail = x[.ellipsis, split...]
-        let heads = tail.reshaped(x.dim(0), -1, 64).transposed(1, 0, 2)
-        let rotated = MLXFast.RoPE(
-            heads, dimensions: 64, traditional: true,
-            base: frequencies == nil ? 10_000 : nil,
-            scale: Float(inverse ? -stride : stride), offset: offset, freqs: frequencies)
-        return concatenated([
-            x[.ellipsis, ..<split], rotated.transposed(1, 0, 2).reshaped(tail.shape)
-        ], axis: -1)
+        rotate(x, position: MLXArray(Int32(offset)), frequencies: frequencies,
+               stride: stride, inverse: inverse, roundFP8: roundFP8)
+    }
+
+    static func rotate(
+        _ x: MLXArray, position: MLXArray, frequencies: MLXArray?,
+        stride: Int = 1, inverse: Bool = false, roundFP8: Bool = false
+    ) -> MLXArray {
+        let width = x.dim(-1)
+        precondition(width >= 64 && width.isMultiple(of: 32))
+        return rotary(
+            [x, frequencies ?? x, position],
+            template: [("Out", x.dtype), ("Width", width), ("TokenSize", x.size / x.dim(0)),
+                       ("Yarn", frequencies != nil), ("Stride", stride), ("Inverse", inverse),
+                       ("RoundFP8", roundFP8)],
+            grid: (x.size, 1, 1), threadGroup: (min(x.size, 256), 1, 1),
+            outputShapes: [x.shape], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
     }
 
     // Unlike the V4 indexer, there is no Hadamard rotation here. Index
@@ -194,14 +228,16 @@ enum V41AttentionMath {
     }
 
     static func select(
-        _ compressed: MLXArray, scores: MLXArray, lengths: MLXArray, topK: Int = 512
+        _ compressed: MLXArray, scores: MLXArray, lengths: MLXArray?, topK: Int = 512
     ) -> Memory {
         let indices = argPartition(-scores, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
         let positions = sorted(indices.asType(.int32), axis: -1)
         // Convert once at the producer. Both matmuls at every consumer
         // can then reuse the same gathered rows with FP32 accumulation.
-        let keys = compressed.asType(.float32).take(positions, axis: 0)
-        return Memory(keys: keys, visible: positions .< lengths)
+        let keys = scores.dim(0) == 1
+            ? compressed.take(positions, axis: 0).asType(.float32)
+            : compressed.asType(.float32).take(positions, axis: 0)
+        return Memory(keys: keys, visible: lengths.map { positions .< $0 })
     }
 }
 
@@ -245,12 +281,15 @@ extension V41AttentionCache {
         }
         let width = bank.dim(0)
         let length = x.dim(0)
-        let lengths = floorDivide(
+        // For a single new token the bank ends at the current position.
+        // A partially formed group is still pending, outside this bank.
+        let allVisible = length == 1 && width == (offset + 1) / layout.compressionRatio
+        let lengths = allVisible ? nil : floorDivide(
             arange(offset + 1, offset + length + 1), layout.compressionRatio).reshaped(length, 1)
-        let visible = arange(width) .< lengths
+        let visible = lengths.map { arange(width) .< $0 }
         // Every completed group fits, so scoring cannot change the set.
         if width <= 512 {
-            selection = .init(keys: bank.asType(.float32), visible: length == 1 ? nil : visible)
+            selection = .init(keys: bank.asType(.float32), visible: visible)
             return
         }
         let prefix = "layers.\(layer).attn.indexer"
@@ -259,10 +298,10 @@ extension V41AttentionCache {
         let q = V41AttentionMath.fp4(rotated, e4m3: false)
         let gates = weights.linear(x, "\(prefix).weights_proj")
         let logits = V41AttentionMath.indexScores(q, keys: keys, gates: gates)
-        var scores = which(visible, logits, -Float.infinity)
+        var scores = visible.map { which($0, logits, -Float.infinity) } ?? logits
         if layer == 20 {
             candidates = width > 2048 * 8
-                ? V41AttentionMath.candidateBlocks(scores, lengths: lengths) : nil
+                ? V41AttentionMath.candidateBlocks(scores, lengths: lengths ?? MLXArray([Int32(width)], [1, 1])) : nil
         } else if layout.candidateSource != nil, let candidates {
             scores = which(candidates, scores, -Float.infinity)
         }
@@ -270,38 +309,56 @@ extension V41AttentionCache {
     }
 }
 
-/// One text-backbone attention block. Call in ascending layer order for
-/// each chunk. Inputs and outputs are [token count, 5120].
-func v41Attention(
-    _ x: MLXArray, layer: Int, offset: Int, weights: V41Weights, cache: V41AttentionCache
-) -> MLXArray {
-    let layout = weights.layout.layers[layer]
-    let prefix = "layers.\(layer).attn"
-    let length = x.dim(0)
-    let frequencies = layout.compressionRatio == 0 ? nil : cache.frequencies
-    func rotate(_ values: MLXArray, inverse: Bool = false) -> MLXArray {
-        V41AttentionMath.rotate(values, offset: offset, frequencies: frequencies, inverse: inverse)
+/// Only the middle of the attention block mutates the request cache.
+/// The fixed-shape projections on either side can be traced independently.
+struct V41Projections {
+    let latent: MLXArray
+    let query: MLXArray
+    let kv: MLXArray
+
+    static func project(
+        _ x: MLXArray, layer: Int, position: MLXArray, frequencies: MLXArray?, weights: V41Weights
+    ) -> V41Projections {
+        let prefix = "layers.\(layer).attn"
+        let pair = weights.linear(x, "\(prefix).qkv")
+        let qr = MLXFast.rmsNorm(
+            pair[.ellipsis, ..<1280], weight: weights["\(prefix).q_norm.weight"], eps: 1e-20)
+        let q = weights.linear(qr, "\(prefix).wq_b").reshaped(x.dim(0), 64, 512)
+        let kv = MLXFast.rmsNorm(
+            pair[.ellipsis, 1280...], weight: weights["\(prefix).kv_norm.weight"], eps: 1e-20)
+        return V41Projections(
+            latent: qr,
+            query: V41AttentionMath.rotate(q, position: position, frequencies: frequencies),
+            kv: V41AttentionMath.rotate(kv, position: position, frequencies: frequencies, roundFP8: true))
     }
 
-    let qr = MLXFast.rmsNorm(
-        weights.linear(x, "\(prefix).wq_a"), weight: weights["\(prefix).q_norm.weight"], eps: 1e-20)
-    let query = rotate(weights.linear(qr, "\(prefix).wq_b").reshaped(length, 64, 512))
-    let kv = MLXFast.rmsNorm(
-        weights.linear(x, "\(prefix).wkv"), weight: weights["\(prefix).kv_norm.weight"], eps: 1e-20)
-    let window = cache.appendWindow(V41Weights.fp8(rotate(kv)), layer: layer)
-    if let source = layout.compressedKVSource {
-        if layer == source {
-            cache.compress(x, layer: layer, ratio: layout.compressionRatio, offset: offset, weights: weights)
+    func attend(
+        _ x: MLXArray, layer: Int, offset: Int, weights: V41Weights, cache: V41AttentionCache
+    ) -> MLXArray {
+        let layout = weights.layout.layers[layer]
+        let window = cache.appendWindow(kv, layer: layer)
+        if let source = layout.compressedKVSource {
+            if layer == source {
+                cache.compress(x, layer: layer, ratio: layout.compressionRatio, offset: offset, weights: weights)
+            }
+            if layout.indexSource == layer {
+                cache.updateSelection(
+                    x, qr: latent, layer: layer, source: source, offset: offset, layout: layout, weights: weights)
+            }
         }
-        if layout.indexSource == layer {
-            cache.updateSelection(
-                x, qr: qr, layer: layer, source: source, offset: offset, layout: layout, weights: weights)
-        }
+        return V41AttentionMath.attend(
+            query, local: window, shared: layout.compressedKVSource == nil ? nil : cache.selection,
+            sinks: weights["layers.\(layer).attn.attn_sink"])
     }
-    let output = V41AttentionMath.attend(
-        query, local: window, shared: layout.compressedKVSource == nil ? nil : cache.selection,
-        sinks: weights["\(prefix).attn_sink"])
-    let groups = rotate(output, inverse: true).reshaped(length, 8, 4096)
-    let projected = weights.linear(groups, "\(prefix).wo_a").reshaped(length, 8192)
-    return weights.linear(projected, "\(prefix).wo_b")
+
+    static func output(
+        _ value: MLXArray, layer: Int, position: MLXArray, frequencies: MLXArray?, weights: V41Weights
+    ) -> MLXArray {
+        let prefix = "layers.\(layer).attn"
+        let groups = V41AttentionMath.rotate(
+            value, position: position, frequencies: frequencies, inverse: true, roundFP8: true
+        ).reshaped(value.dim(0), 8, 4096)
+        let projected = weights.linearRounded(groups, "\(prefix).wo_a").reshaped(value.dim(0), 8192)
+        return weights.linear(projected, "\(prefix).wo_b")
+    }
 }

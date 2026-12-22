@@ -7,6 +7,14 @@ The snapshot occupies about 475 GiB. The packed text backbone uses about
 280 GiB of Metal memory. The loader checks that the device's recommended
 working set is at least 290 GiB. Extra memory is needed for inference and macOS.
 
+The macOS file cache can already contain hundreds of GiB of expert data
+after a download, checksum pass or earlier launch. During loading, AFMKit
+requests uncached reads for the text weights. After copying each expert bank
+it asks macOS to release the complete file pages inside that bank's byte
+ranges. This is a best-effort operation on a read-only mapping. Boundary
+pages, gaps and the separately opened Engram tables retain their normal
+cache behavior. No system-wide cache or memory setting changes.
+
 ## Running with the AFM CLI
 
 Build AFM against this checkout by setting `MACLOCAL_AFMKIT_PATH` to this
@@ -44,6 +52,16 @@ Starting the decoder with empty local windows can change logits and answers.
   before allocating the expert banks. It expands the tiled E8M0 scales
   for MXFP8 operations and assembles the packed MXFP4 experts by numeric ID.
   The 384 routed experts per layer stay packed. Each token selects six.
+- The query and KV projections share an input, as do the shared expert's
+  gate and up projections. The loader stacks each pair of packed matrices
+  and their corresponding scales. The activation is rounded once per pair.
+- Single-token generation compiles the fixed-shape projections on either
+  side of attention per model layer. Position is a dynamic input. Cache
+  updates, Engram lookups and the variable-length attention banks remain
+  outside the compiled functions. Fused Metal kernels combine the six
+  routed outputs with the shared expert using FP32 accumulation.
+- Small differences in floating-point evaluation can change greedy
+  continuations. Compare fixed-answer tests in addition to throughput.
 - Each request owns sliding windows for all 40 layers. Layers 2, 8, 14 and
   20 produce compressed keys and values. The index refreshes independently
   at layers 24, 28, 32 and 36. For long contexts layer 20 selects candidate

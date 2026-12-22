@@ -27,6 +27,7 @@ struct V41ShardIndex {
         ).filter { $0.pathExtension == "safetensors" }.sorted { $0.path < $1.path }
         var entries = [String: Tensor]()
         for path in paths {
+            try Task.checkCancellation()
             let file = try FileHandle(forReadingFrom: path)
             defer { try? file.close() }
             let fileSize = try file.seekToEnd()
@@ -150,10 +151,15 @@ private final class V41TensorReader {
             file = existing
         } else {
             file = try FileHandle(forReadingFrom: tensor.url)
+            // The dense weights and expert banks are read once into Metal storage.
+            // Keeping hundreds of GiB in the file cache can compress the live banks
+            // during loading. Engram uses separate, cacheable descriptors.
+            _ = fcntl(file.fileDescriptor, F_NOCACHE, 1)
             files[tensor.url] = file
         }
         var done = 0
         while done < tensor.size {
+            try Task.checkCancellation()
             let count = Darwin.pread(
                 file.fileDescriptor, pointer.advanced(by: done), min(16 << 20, tensor.size - done),
                 off_t(tensor.offset) + off_t(done))
@@ -185,12 +191,15 @@ private final class V41TensorReader {
               shape.reduce(dtype.size, { $0 <= tensor.size / $1 ? $0 * $1 : 0 }) == tensor.size else {
             throw V41ShardIndex.Invalid("invalid dense dimensions \(shape) for \(tensor.size) bytes")
         }
+        try Task.checkCancellation()
         var data = Data(count: tensor.size)
         try data.withUnsafeMutableBytes { try read(tensor, into: $0.baseAddress!) }
+        try Task.checkCancellation()
         return MLXArray(data, shape, dtype: dtype)
     }
 
     func banks(index: V41ShardIndex, layer: Int, scales: Bool) throws -> [MLXArray] {
+        try Task.checkCancellation()
         let projections = V41Weights.projections
         let suffix = scales ? "scale" : "weight"
         let bytes = 5120 * 2304 / (scales ? 32 : 2)
@@ -210,13 +219,59 @@ private final class V41TensorReader {
             let dest = buffers[projection].baseAddress!.advanced(by: bytes * expert)
             try read(tensor, into: dest)
         }
-        return zip(buffers, projections).map { buffer, projection in
+        // On a warm cache F_NOCACHE alone can leave a second copy of
+        // hundreds of GiB resident. The packed buffers now own these bytes.
+        for (url, entries) in Dictionary(grouping: reads, by: { $0.tensor.url }) {
+            guard let file = files[url] else { continue }
+            V41ExpertCache.discard(entries.map { $0.tensor }, file: file)
+        }
+        return try zip(buffers, projections).map { buffer, projection in
+            try Task.checkCancellation()
             let (_, rows, cols) = projection
             let ptr = UnsafeRawBufferPointer(buffer)
             if scales {
                 return MLXArray(ptr, [384, rows, cols / 32], type: UInt8.self)
             }
             return MLXArray(ptr, [384, rows, cols / 8], type: UInt32.self)
+        }
+    }
+}
+
+/// Best-effort eviction of clean file pages after reading an expert bank.
+/// Only coalesce adjacent ranges from one shard. Never invalidate a partial
+/// page shared with other tensors or touch the sparse Engram tables.
+enum V41ExpertCache {
+    // The reader supplies a single shard in file order.
+    static func pageRanges(_ tensors: [V41ShardIndex.Tensor]) -> [Range<UInt64>] {
+        guard let first = tensors.first else { return [] }
+        let page = UInt64(getpagesize())
+        var ranges = [Range<UInt64>]()
+        func appendPages(_ start: UInt64, _ end: UInt64) {
+            let aligned = (start + page - 1) / page * page
+            let limit = end / page * page
+            if limit > aligned { ranges.append(aligned..<limit) }
+        }
+
+        var start = first.offset
+        var end = start + UInt64(first.size)
+        for tensor in tensors.dropFirst() {
+            if tensor.offset != end {
+                appendPages(start, end)
+                start = tensor.offset
+            }
+            end = tensor.offset + UInt64(tensor.size)
+        }
+        appendPages(start, end)
+        return ranges
+    }
+
+    static func discard(_ tensors: [V41ShardIndex.Tensor], file: FileHandle) {
+        for range in pageRanges(tensors) {
+            let size = range.count
+            guard let address = mmap(nil, size, PROT_READ, MAP_SHARED, file.fileDescriptor,
+                                     off_t(range.lowerBound)), address != MAP_FAILED else { continue }
+            defer { munmap(address, size) }
+            _ = msync(address, size, MS_INVALIDATE)
         }
     }
 }
@@ -261,6 +316,26 @@ final class V41Weights {
             value.eval()
             dense[name] = value
         }
+        // Each pair consumes exactly the same rounded activation. Stack
+        // their packed rows and matching scale rows once, without requantizing.
+        for layer in layout.layers.indices {
+            try Task.checkCancellation()
+            let root = "layers.\(layer)."
+            for (first, second, pair) in [
+                ("attn.wq_a", "attn.wkv", "attn.qkv"),
+                ("ffn.shared_experts.w1", "ffn.shared_experts.w3", "ffn.shared_experts.gate_up")
+            ] {
+                for suffix in [".weight", ".scale"] {
+                    guard let a = dense.removeValue(forKey: root + first + suffix),
+                          let b = dense.removeValue(forKey: root + second + suffix) else {
+                        throw V41ShardIndex.Invalid("missing paired projection at layer \(layer)")
+                    }
+                    let packed = concatenated([a, b], axis: 0)
+                    packed.eval()
+                    dense[root + pair + suffix] = packed
+                }
+            }
+        }
         self.dense = dense
         var experts = [[Projection]]()
         for layer in layout.layers.indices {
@@ -287,18 +362,22 @@ final class V41Weights {
     /// E4M3FN round-trip with one power-of-two scale per SIMD group. The
     /// smallest representable step is scale * 2^-9. For normal elements keep
     /// three explicit mantissa bits and round ties to even.
-    private static let activation = MLXFast.metalKernel(
-        name: "afm_v41_activation_fp8",
-        inputNames: ["x"], outputNames: ["y"],
-        source: """
-            uint i = thread_position_in_grid.x;
-            float v = float(x[i]);
+    static let roundFP8 = """
             float a = metal::max(simd_max(metal::abs(v)), 1.0e-4f);
             float block = as_type<float>(as_type<uint>(a) & 0x7f800000u);
             float scale = block * ((a > block * 1.75f) ? (1.0f / 128.0f) : (1.0f / 256.0f));
             float exponent = as_type<float>(as_type<uint>(v) & 0x7f800000u);
             float step = metal::max(exponent * 0.125f, scale * (1.0f / 512.0f));
             y[i] = static_cast<Out>(metal::rint(v / step) * step);
+            """
+
+    private static let activation = MLXFast.metalKernel(
+        name: "afm_v41_activation_fp8",
+        inputNames: ["x"], outputNames: ["y"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            float v = float(x[i]);
+            \(roundFP8)
             """
     )
 
@@ -308,6 +387,38 @@ final class V41Weights {
             [x], template: [("Out", x.dtype)], grid: (x.size, 1, 1),
             threadGroup: (min(256, x.size), 1, 1), outputShapes: [x.shape], outputDTypes: [x.dtype],
             cacheConfiguration: true)[0]
+    }
+
+    /// Round to BF16 before computing the per-block FP8 scale, just as
+    /// in the unfused model. Each selected route has its own multiplier.
+    private static let expertActivation = MLXFast.metalKernel(
+        name: "afm_v41_swiglu_fp8",
+        inputNames: ["gate", "up", "scores"], outputNames: ["y"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            uint j = Paired ? i + (i / Width) * Width : i;
+            float g = metal::min(float(gate[j]), 10.0f);
+            float u = metal::clamp(float(up[Paired ? j + Width : j]), -10.0f, 10.0f);
+            float s = 1.0f / (1.0f + metal::exp(metal::abs(g)));
+            float product = (g * (g < 0.0f ? s : 1.0f - s)) * u;
+            if (Routed) product *= float(scores[i / Width]);
+            float v = float(static_cast<Out>(product));
+            \(roundFP8)
+            """
+    )
+
+    static func expertHidden(_ gate: MLXArray, _ up: MLXArray? = nil, scores: MLXArray? = nil) -> MLXArray {
+        let width = up == nil ? gate.dim(-1) / 2 : gate.dim(-1)
+        let count = up == nil ? gate.size / 2 : gate.size
+        let shape = Array(gate.shape.dropLast()) + [width]
+        precondition(width.isMultiple(of: 32) && gate.dim(-1) == width * (up == nil ? 2 : 1))
+        if let up { precondition(up.shape == gate.shape) }
+        if let scores { precondition(scores.size == count / width) }
+        return expertActivation(
+            [gate, up ?? gate, scores ?? gate],
+            template: [("Out", DType.bfloat16), ("Width", width), ("Routed", scores != nil), ("Paired", up == nil)],
+            grid: (count, 1, 1), threadGroup: (min(256, count), 1, 1),
+            outputShapes: [shape], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
     /// One SIMD group per vocabulary entry. Read the original BF16 weights
@@ -345,6 +456,10 @@ final class V41Weights {
         return Self.projectFP8(x, weight: weight, scale: scale)
     }
 
+    func linearRounded(_ x: MLXArray, _ prefix: String) -> MLXArray {
+        Self.projectRounded(x, weight: self[prefix + ".weight"], scale: self[prefix + ".scale"])
+    }
+
     static func projectFP8(_ x: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
         projectRounded(fp8(x), weight: weight, scale: scale)
     }
@@ -360,8 +475,60 @@ final class V41Weights {
                            groupSize: 32, bits: 8, mode: .mxfp8)
     }
 
+    // A single SIMD group picks the six experts for each token. Preserve
+    // the stable sort's low-ID tie break. Bias never enters the output score.
+    private static let topSix = MLXFast.metalKernel(
+        name: "afm_v41_top_six",
+        inputNames: ["raw", "bias"], outputNames: ["ids", "scores"],
+        source: """
+            uint row = thread_position_in_grid.x / 32;
+            uint lane = thread_position_in_grid.x % 32;
+            float values[12];
+            uint ranked[12];
+            for (uint j = 0; j < 12; ++j) {
+                uint id = j * 32 + lane;
+                float value = raw[row * 384 + id];
+                bool valid = (as_type<uint>(value) & 0x7fffffffu) < 0x7f800000u;
+                values[j] = valid ? value : 0.0f;
+                // Sort IEEE floats by unsigned key so even a nonfinite row has
+                // a unique in-bounds winner. Key 1 ranks invalid data last and
+                // key 0 removes a winner. Treat both signed zeros as equal.
+                uint bits = as_type<uint>(value + bias[id]);
+                uint magnitude = bits & 0x7fffffffu;
+                uint key = (bits >> 31) ? ~bits : (bits ^ 0x80000000u);
+                if (magnitude == 0u) key = 0x80000000u;
+                ranked[j] = valid && magnitude < 0x7f800000u ? key : 1u;
+            }
+            float score = 0.0f;
+            for (uint k = 0; k < 6; ++k) {
+                uint best = 0;
+                for (uint j = 1; j < 12; ++j) {
+                    if (ranked[j] > ranked[best]) best = j;
+                }
+                uint peak = simd_max(ranked[best]);
+                uint id = simd_min(ranked[best] == peak ? best * 32 + lane : 384u);
+                float winner = simd_shuffle(values[best], ushort(id % 32));
+                if (lane == k) {
+                    ids[row * 6 + k] = id;
+                    score = winner;
+                }
+                if (lane == id % 32) ranked[best] = 0u;
+            }
+            float total = simd_sum(score);
+            if (lane < 6) scores[row * 6 + lane] = (score / (total + 1e-20f)) * 1.5f;
+            """
+    )
+
     static func route(_ logits: MLXArray, bias: MLXArray) -> (ids: MLXArray, scores: MLXArray) {
         let raw = sqrt(logAddExp(logits, 0))
+        if raw.ndim == 2, raw.dim(1) == 384, bias.shape == [384] {
+            let rows = raw.dim(0)
+            let result = topSix(
+                [raw, bias], grid: (rows * 32, 1, 1), threadGroup: (min(256, rows * 32), 1, 1),
+                outputShapes: [[rows, 6], [rows, 6]], outputDTypes: [.uint32, .float32],
+                cacheConfiguration: true)
+            return (result[0], result[1])
+        }
         let ids = argPartition(-(raw + bias), kth: 5, axis: -1)[.ellipsis, 0..<6]
         let scores = takeAlong(raw, ids, axis: -1)
         return (ids, (scores / (scores.sum(axis: -1, keepDims: true) + 1e-20)) * 1.5)
@@ -371,6 +538,27 @@ final class V41Weights {
         let g = minimum(gate.asType(.float32), 10)
         let u = clip(up.asType(.float32), min: -10, max: 10)
         return (g * sigmoid(g)) * u
+    }
+
+    /// Accumulate the six routed outputs in FP32 before adding the
+    /// shared expert. Avoid two full-size cast buffers and a reduction.
+    private static let combineExperts = MLXFast.metalKernel(
+        name: "afm_v41_combine_experts",
+        inputNames: ["routed", "shared"], outputNames: ["out"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            uint start = (i / Width) * (6 * Width) + i % Width;
+            float sum = 0;
+            for (uint j = 0; j < 6; ++j) sum += float(routed[start + j * Width]);
+            out[i] = bfloat(sum + float(shared[i]));
+            """)
+
+    static func combine(_ routed: MLXArray, shared: MLXArray) -> MLXArray {
+        precondition(routed.size == shared.size * 6)
+        return combineExperts(
+            [routed, shared], template: [("Width", shared.dim(-1))], grid: (shared.size, 1, 1),
+            threadGroup: (min(256, shared.size), 1, 1), outputShapes: [shared.shape],
+            outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
     func moe(_ x: MLXArray, layer: Int) -> MLXArray {
@@ -398,17 +586,13 @@ final class V41Weights {
         }
         let gate = projections[0](inputs, selected, sorted: sorted)
         let up = projections[2](inputs, selected, sorted: sorted)
-        let hidden = Self.fp8((Self.swiglu(gate, up) * factors).asType(.bfloat16))
+        let hidden = Self.expertHidden(gate, up, scores: factors)
         var routed = projections[1](hidden, selected, sorted: sorted)
         if let inverse { routed = routed[inverse] }
-        let sum = routed.reshaped(-1, 6, 5120).asType(.float32).sum(axis: 1)
         let shared = p + "shared_experts."
-        func sharedProjection(_ name: String) -> MLXArray {
-            Self.projectRounded(rounded, weight: self[shared + name + ".weight"],
-                                scale: self[shared + name + ".scale"])
-        }
-        let sharedHidden = Self.swiglu(sharedProjection("w1"), sharedProjection("w3"))
-        let sharedOutput = linear(sharedHidden.asType(.bfloat16), shared + "w2")
-        return (sum + sharedOutput.asType(.float32)).asType(.bfloat16)
+        let sharedHidden = Self.expertHidden(linearRounded(rounded, shared + "gate_up"))
+        let sharedOutput = Self.projectRounded(sharedHidden, weight: self[shared + "w2.weight"],
+                                               scale: self[shared + "w2.scale"])
+        return Self.combine(routed, shared: sharedOutput)
     }
 }
