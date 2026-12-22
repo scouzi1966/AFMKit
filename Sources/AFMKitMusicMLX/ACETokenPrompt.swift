@@ -9,9 +9,10 @@ struct ACETokenPrompt {
     let score: String?
     let chat: String
     private let given: [String: String]
+    private let timing: (target: Double, minimum: Double, ceiling: Double)?
     private static let order = ["bpm", "caption", "duration", "keyscale", "language", "timesignature"]
 
-    init(prompt: String, lyrics: String, score: String?, duration: Double) throws {
+    init(prompt: String, lyrics: String, score: String?, duration: Double, settings: ACEGenerationSettings = .init()) throws {
         let caption = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let abc = score?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (abc?.utf8.count ?? 0) <= 32_768 else { throw ACETokenError.input }
@@ -35,6 +36,18 @@ struct ACETokenPrompt {
         self.caption = caption
         self.lyrics = words
         var given = ["duration": String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), duration)]
+        let minimum = Double(settings.songMinimum ?? 0)
+        let ceiling = settings.songMaximum.map(Double.init) ?? duration
+        if settings.followSongForm == true, !settings.exactTiming, abc == nil,
+           minimum <= duration, duration <= ceiling {
+            timing = (duration, minimum, ceiling)
+            given.removeValue(forKey: "duration")
+        } else {
+            timing = nil
+        }
+        if let bpm = settings.bpm { given["bpm"] = String(bpm) }
+        if let meter = settings.meter { given["timesignature"] = String(meter) }
+        if let key = settings.key { given["keyscale"] = key }
         if let abc {
             self.score = try Self.parseScore(abc, fields: &given)
         } else {
@@ -48,7 +61,15 @@ struct ACETokenPrompt {
             $0.isEmpty || $0.range(of: #"^(?:\[[^\]]+\]\s*)+$"#, options: .regularExpression) != nil
         }
         let lyric = instrumental ? "[Instrumental]" : lines.joined(separator: "\n")
-        let user = "# Caption\n\(caption)\n\n# Lyric\n\(lyric)\n".unicodeScalars.prefix(4096)
+        var description = caption
+        if let timing {
+            let cue = ". About \(Int(timing.target.rounded())) seconds. Complete the last phrase, then let the ending resolve."
+            // Optional guidance must never displace even one lyric character.
+            if caption.unicodeScalars.count + cue.unicodeScalars.count + lyric.unicodeScalars.count + 24 <= 4096 {
+                description += cue
+            }
+        }
+        let user = "# Caption\n\(description)\n\n# Lyric\n\(lyric)\n".unicodeScalars.prefix(4096)
         self.chat = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
             + "<|im_start|>user\n\(String(user))\n\n# Reference\nnone\nuse_abc: \(abc != nil)<|im_end|>\n"
             + "<|im_start|>assistant\n"
@@ -84,6 +105,17 @@ struct ACETokenPrompt {
     /// Insert a supplied field at its training position and let subsequent fields follow it.
     func continuation(from text: String) -> String? {
         let lines = text.components(separatedBy: "\n")
+        var given = self.given
+        if let timing {
+            // Use ACE's own duration when musically plausible. Keep headroom
+            // for a late release. This check never suppresses the end token.
+            let prediction = lines.first { $0.hasPrefix("duration:") }
+                .flatMap { Double($0.dropFirst(9).trimmingCharacters(in: .whitespaces)) }
+            let latest = timing.target + (timing.ceiling - timing.target) / 2
+            if prediction.map({ (max(timing.minimum, timing.target * 0.8)...latest).contains($0) }) != true {
+                given["duration"] = String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), timing.target)
+            }
+        }
         for (index, key) in Self.order.enumerated() {
             guard let expected = given[key] else { continue }
             let prefix = key + ":"

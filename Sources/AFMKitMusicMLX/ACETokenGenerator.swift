@@ -6,7 +6,10 @@ import MLX
 import Tokenizers
 
 struct ACEMusicPlan: Sendable {
-    let codes: [Int]
+    var codes: [Int]
+    var musicPrefix = ""
+    var window = 0...0
+    var stop: NativeACEMusic.StopReason = .tokenLimit
     let caption: String
     let lyrics: String
     let bpm: Int?
@@ -40,7 +43,10 @@ final class ACETokenGenerator {
     private static let vocab = 32_768
     private static let context = 24_576
 
-    init(directory: URL) throws {
+    private let settings: ACEGenerationSettings
+
+    init(directory: URL, settings: ACEGenerationSettings = .init()) throws {
+        self.settings = settings
         try Task.checkCancellation()
         let (text, base) = try Self.loadVocabulary(directory)
         guard let end = text.convertTokenToId("<|im_end|>"),
@@ -105,43 +111,95 @@ final class ACETokenGenerator {
         return Int((duration * 25).rounded(.down)) & ~1
     }
 
-    func generate(prompt: String, lyrics: String, score: String?, duration: Double, seed: UInt32) throws -> ACEMusicPlan {
+    func generate(prompt: String, lyrics: String, score: String?, duration: Double, seed: UInt64,
+                  progress: NativeACEMusic.ProgressHandler? = nil, window: ClosedRange<Int>) throws -> ACEMusicPlan {
         try Task.checkCancellation()
-        let request = try ACETokenPrompt(prompt: prompt, lyrics: lyrics, score: score, duration: duration)
+        var planning = settings
+        if let ceiling = planning.songMaximum { planning.songMaximum = min(ceiling, window.upperBound / 25) }
+        let request = try ACETokenPrompt(prompt: prompt, lyrics: lyrics, score: score, duration: duration, settings: planning)
         defer { model.reset() }
-        return try Self.generate(request: request, plan: { try plan(request, seed: seed) }) { prefix in
-            try sample(prefix: prefix, duration: duration, scored: request.score != nil, seed: seed)
+        let fixed = (score != nil) || settings.exactTiming
+        var stop: NativeACEMusic.StopReason = fixed ? .fixedLength : .tokenLimit
+        var result = try Self.generate(request: request, plan: { try plan(request, seed: seed) }) { prefix in
+            try sample(prefix: prefix, window: window, seed: seed, progress: progress, stop: &stop)
         }
+        result.stop = stop
+        result.window = window
+        return result
+    }
+
+    /// Rebuild the recurrent cache from the identical plan and committed music
+    /// codes. Only the continuation gets a fresh random stream.
+    func retake(_ original: ACEMusicPlan, keeping count: Int, seed: UInt64,
+                progress: NativeACEMusic.ProgressHandler?) throws -> ACEMusicPlan {
+        guard original.stop != .fixedLength, count > 0, count.isMultiple(of: 2),
+              count < original.codes.count, count + 2 < original.window.upperBound else {
+            throw ACETokenError.input
+        }
+        defer { model.reset() }
+        let window = max(original.window.lowerBound, count + 2)...original.window.upperBound
+        var result = original
+        var stop = NativeACEMusic.StopReason.tokenLimit
+        result.codes = try sample(prefix: original.musicPrefix, window: window, seed: seed,
+                                  progress: progress, stop: &stop, keeping: Array(original.codes.prefix(count)))
+        result.stop = stop
+        return result
     }
 
     static func generate(request: ACETokenPrompt, plan: () throws -> (String, [String: String]),
                          sample: (String) throws -> [Int]) throws -> ACEMusicPlan {
         let (text, fields) = try request.scoredPlan ?? plan()
-        let codes = try sample(request.musicPrefix(plan: text))
-        return ACEMusicPlan(codes: codes, caption: fields["caption"] ?? request.caption,
+        let prefix = request.musicPrefix(plan: text)
+        let codes = try sample(prefix)
+        return ACEMusicPlan(codes: codes, musicPrefix: prefix, caption: fields["caption"] ?? request.caption,
                             lyrics: request.lyrics, bpm: fields["bpm"].flatMap(Int.init),
                             key: fields["keyscale"], meter: fields["timesignature"].flatMap(Int.init))
     }
 
-    private func sample(prefix: String, duration: Double, scored: Bool, seed: UInt32) throws -> [Int] {
-        let limit = Self.codeLimit(duration: duration, scored: scored)
+    static func codeWindow(duration: Double, fixed: Bool, settings: ACEGenerationSettings, maximum: Int = 600) throws -> ClosedRange<Int> {
+        guard (0.08...Double(maximum)).contains(duration) else { throw ACETokenError.input }
+        let exact = fixed || settings.exactTiming
+        let target = codeLimit(duration: duration, scored: exact)
+        guard let low = settings.songMinimum, let high = settings.songMaximum else {
+            return exact ? target...target : 0...target
+        }
+        guard (1...600).contains(low), (low...600).contains(high),
+              Double(low) <= duration, duration <= Double(high) else { throw ACETokenError.input }
+        if exact { return target...target }
+        let first = codeLimit(duration: Double(low), scored: true)
+        let last = codeLimit(duration: Double(min(high, maximum)), scored: false)
+        guard first <= last else { throw ACETokenError.input }
+        return first...last
+    }
+
+    private func sample(prefix: String, window: ClosedRange<Int>, seed: UInt64,
+                        progress: NativeACEMusic.ProgressHandler?, stop: inout NativeACEMusic.StopReason,
+                        keeping: [Int] = []) throws -> [Int] {
+        let limit = window.upperBound
         let input = try encode(prefix)
         guard input.count + limit <= Self.context else { throw ACETokenError.context }
         model.reset()
-        var sampler = ACETokenSampler(seed: UInt64(seed) + 1)
-        var codes = [Int]()
+        var sampler = ACETokenSampler(seed: seed &+ 1)
+        guard keeping.count < limit, keeping.allSatisfy((0..<Self.vocab).contains) else {
+            throw ACETokenError.input
+        }
+        var codes = keeping
         codes.reserveCapacity(limit)
-        var tokens = input
-        for _ in 0..<limit {
+        var tokens = input + keeping.map { rows[$0] }
+        progress?(.composing(codes.count, limit))
+        for _ in codes.count..<limit {
             try Task.checkCancellation()
             let scores = try model.logits(tokens, rows: rows).asType(.float32).asArray(Float.self)
             guard scores.count == rows.count else { throw ACETokenError.logits }
             // A supplied score belongs to a continuous set. Hold its time grid even
             // if the language model prefers a cadence before the shared last bars.
-            let count = scored ? Self.vocab : rows.count
+            let count = codes.count >= window.lowerBound ? rows.count : Self.vocab
             let index = try sampler.sample(scores, count: count, history: codes, music: true)
-            if index >= Self.vocab { break }
+            if index >= Self.vocab { stop = .endToken; break }
             codes.append(index)
+            if codes.count.isMultiple(of: 8) || codes.count == limit {
+                progress?(.composing(codes.count, limit))
+            }
             tokens = [rows[index]]
         }
         if !codes.count.isMultiple(of: 2) { codes.removeLast() }
@@ -155,7 +213,7 @@ final class ACETokenGenerator {
         return ids
     }
 
-    private func plan(_ request: ACETokenPrompt, seed: UInt32) throws -> (String, [String: String]) {
+    private func plan(_ request: ACETokenPrompt, seed: UInt64) throws -> (String, [String: String]) {
         for attempt in 0..<5 {
             var prefix = request.planPrefix
             // The supplied duration, key and metre may each change the continuation.
@@ -167,7 +225,7 @@ final class ACETokenGenerator {
                 guard budget > 0 else { break }
                 guard tokens.count + budget <= Self.context else { throw ACETokenError.context }
                 var generated = [Int]()
-                var sampler = ACETokenSampler(seed: UInt64(seed) + UInt64(attempt) * 1_000_003)
+                var sampler = ACETokenSampler(seed: seed &+ UInt64(attempt) * 1_000_003)
                 for _ in 0..<budget {
                     try Task.checkCancellation()
                     let logits = try model.logits(tokens).asType(.float32).asArray(Float.self)
@@ -193,7 +251,7 @@ final class ACETokenGenerator {
     }
 }
 
-/// The two stages use temperature 1. Top-p applies to the *renormalized* top-k.
+/// Both stages default to temperature 1. Top-p applies to the *renormalized* top-k.
 /// Stable ID ordering matters because many BF16 logits tie at the cutoff.
 struct ACETokenSampler {
     private var state: UInt64

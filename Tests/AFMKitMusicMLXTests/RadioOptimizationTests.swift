@@ -5,6 +5,224 @@ import XCTest
 @testable import AFMKitMusicMLX
 
 final class RadioOptimizationTests: XCTestCase {
+    func testMemoryPolicyPreservesTheSelectedPrecision() throws {
+        for gib: UInt64 in [8, 16, 18, 24] {
+            XCTAssertEqual(NativeACEMusic.MemoryPolicy.recommended(physicalMemory: gib << 30), .staged)
+        }
+        for gib: UInt64 in [32, 48, 64] {
+            XCTAssertEqual(NativeACEMusic.MemoryPolicy.recommended(physicalMemory: gib << 30), .resident)
+        }
+        XCTAssertEqual(try NativeACEMusic.languageFolder(bits: "8"), "lm-mlx-8bit")
+        XCTAssertEqual(ACEWaveDecoder.chunkSize(total: 800, chunk: 128, overlap: 32,
+            memory: 64 << 30, available: 16 << 30, staged: true), 128)
+    }
+
+    func testStagedCachePreservesHostPolicy() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let original = Memory.cacheLimit
+        defer { Memory.cacheLimit = original }
+        Memory.cacheLimit = 512 << 20
+        ACEBufferPool.begin()
+        XCTAssertEqual(Memory.cacheLimit, 512 << 20)
+        Memory.cacheLimit = 256 << 20
+        ACEBufferPool.end()
+        XCTAssertEqual(Memory.cacheLimit, 256 << 20)
+    }
+
+    func testTiledAttentionKeepsAllKeysIncludingUnevenFinalTile() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let q = MLXArray((0..<(2 * 65 * 256)).map { Float($0 % 17) / 16 }).reshaped(1, 2, 65, 256)
+        let whole = MLXFast.scaledDotProductAttention(queries: q, keys: q, values: q, scale: 0.0625, mask: .none)
+        let tiled = try ACEDiTTower.fullAttention(q, q, q, scale: 0.0625, tile: 32)
+        XCTAssertEqual(tiled.shape, whole.shape)
+        XCTAssertLessThan(abs(whole - tiled).max().item(Float.self), 0.0001)
+    }
+
+    /// Opt-in only. Supply the verified checkpoint locally. No network or user projects.
+    @MainActor
+    func testStagedRenderMatchesResidentAndRetakesSurviveWeightRelease() async throws {
+        guard let path = ProcessInfo.processInfo.environment["AFMKIT_TEST_ACE_ROOT"] else {
+            throw XCTSkip("Set AFMKIT_TEST_ACE_ROOT for the local 8-bit parity check.")
+        }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        var settings = ACEGenerationSettings()
+        settings.songMinimum = 5
+        settings.songMaximum = 6
+        let root = URL(fileURLWithPath: path)
+        let prompt = "Jazz quartet, piano, tenor saxophone, upright bass and brushes."
+        let initialLimit = Memory.cacheLimit
+        let resident = try NativeACEMusic(modelDirectory: root, bits: 8, settings: settings, memoryPolicy: .resident)
+        let reference = try await resident.performance(prompt: prompt, duration: 6, seed: 881)
+        let referenceTail = try await resident.retakeEnding(of: reference, keeping: 2, seed: 452)
+        await resident.unload()
+        Memory.clearCache()
+        let staged = try NativeACEMusic(modelDirectory: root, bits: 8, settings: settings, memoryPolicy: .staged)
+        let cancelled = Task {
+            try await staged.performance(prompt: prompt, duration: 6, seed: 881) { phase in
+                if phase == .planning { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Expected a cancelled render")
+        } catch is CancellationError {}
+        XCTAssertEqual(Memory.cacheLimit, initialLimit)
+        let take = try await staged.performance(prompt: prompt, duration: 6, seed: 881)
+        XCTAssertEqual(take.tokenCount, reference.tokenCount)
+        XCTAssertTrue(take.samples.elementsEqual(reference.samples))
+        let again = try await staged.performance(prompt: prompt, duration: 6, seed: 881)
+        XCTAssertTrue(take.samples.elementsEqual(again.samples))
+        let tail = try await staged.retakeEnding(of: take, keeping: 2, seed: 452)
+        XCTAssertTrue(tail.samples.elementsEqual(referenceTail.samples))
+        XCTAssertFalse(tail.samples.elementsEqual(take.samples))
+        for invalid in [1e-12, 5.5] {
+            do {
+                _ = try await staged.retakeEnding(of: take, keeping: invalid, seed: 90)
+                XCTFail("Expected invalid retake boundary")
+            } catch NativeACEMusic.Failure.invalid {}
+        }
+        XCTAssertTrue(tail.samples.prefix(192_000).elementsEqual(take.samples.prefix(192_000)))
+        XCTAssertEqual(Memory.cacheLimit, initialLimit)
+        await staged.unload()
+        do {
+            _ = try await staged.retakeEnding(of: take, keeping: 2, seed: 452)
+            XCTFail("Unloading must invalidate prior performances")
+        } catch NativeACEMusic.Failure.invalid {}
+    }
+
+    @MainActor
+    func testLongVocalRetakeUsesOverlappingWindows() async throws {
+        guard let path = ProcessInfo.processInfo.environment["AFMKIT_TEST_ACE_ROOT"] else {
+            throw XCTSkip("Set AFMKIT_TEST_ACE_ROOT for the live multi-window test.")
+        }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        var settings = ACEGenerationSettings()
+        settings.songMinimum = 46
+        settings.songMaximum = 50
+        settings.followSongForm = true
+        let renderer = try NativeACEMusic(modelDirectory: URL(fileURLWithPath: path), bits: 8,
+                                         settings: settings, memoryPolicy: .staged)
+        let take = try await renderer.performance(prompt: "Soft piano ballad, solo alto singing in English.",
+            lyrics: "[Verse]\nThe train pulls in at dawn\nOur bags are on the floor\n[Chorus]\nThe journey is over\nWe are home once more\n[Outro]",
+            duration: 48, seed: 451)
+        let alternate = try await renderer.retakeEnding(of: take, keeping: 16, seed: 513)
+        await renderer.unload()
+        let join = 16 * 96_000
+        XCTAssertTrue(take.samples.prefix(join).elementsEqual(alternate.samples.prefix(join)))
+        XCTAssertFalse(take.samples.dropFirst(join).elementsEqual(alternate.samples.dropFirst(join)))
+        XCTAssertEqual(alternate.samples.count, alternate.tokenCount * 3840)
+        XCTAssertTrue(alternate.samples.allSatisfy { $0.isFinite && abs($0) <= 1 })
+        XCTAssertGreaterThan(alternate.synthesisFrames, 768)
+        XCTAssertTrue((46 * 96_000...50 * 96_000).contains(alternate.samples.count))
+        XCTAssertLessThan(abs(alternate.samples[join] - take.samples[join]), 1e-6)
+    }
+
+    func testRetakeJoinPreservesStereoPrefixAndValidatesBounds() throws {
+        let original = (0..<24_000).map { Float($0 % 17) / 18 }
+        var new = [Float](repeating: -0.5, count: 20_000)
+        try NativeACEMusic.joinEnding(original: original, replacement: &new, at: 4_800)
+        XCTAssertEqual(original.prefix(9_602), new.prefix(9_602))
+        XCTAssertTrue(new.suffix(802).allSatisfy { $0 == -0.5 })
+        XCTAssertLessThan(new[14_400], original[14_400])
+        XCTAssertGreaterThan(new[14_400], -0.5)
+        for frame in [0, -1, 5_201, Int.max] {
+            XCTAssertThrowsError(try NativeACEMusic.joinEnding(original: original, replacement: &new, at: frame))
+        }
+    }
+
+    func testLocalizedDiffusionNeverProcessesCommittedBody() throws {
+        let windows = try ACETail.windows(locked: 5730, end: 6094)
+        XCTAssertEqual(windows.count, 1)
+        XCTAssertEqual(windows[0].context, 256)
+        XCTAssertEqual(windows[0].range, 5474..<6094)
+        var cursor = 50
+        for w in try ACETail.windows(locked: cursor, end: 15000) {
+            XCTAssertEqual(w.range.lowerBound + w.context, cursor)
+            XCTAssertLessThanOrEqual(w.range.count, 768)
+            XCTAssertLessThanOrEqual(w.context, 256)
+            cursor = w.range.upperBound
+        }
+        XCTAssertEqual(cursor, 15000)
+        for (left, right) in [(0,4), (7,12), (4,4), (6,2), (2,15002), (2,3)] {
+            XCTAssertThrowsError(try ACETail.windows(locked: left, end: right))
+        }
+    }
+
+    func testPartialDecodeMatchesFullJoinWithOriginalLoudness() throws {
+        let original = (0..<48_000).map { Float($0 % 11) / 20 }
+        var full = [Float](repeating: -0.2, count: 60_000)
+        var tail = [Float](repeating: -0.1, count: 40_000)
+        XCTAssertEqual(try ACETail.applyGain(&tail, scale: 2), 2)
+        try NativeACEMusic.joinEnding(original: original, replacement: &tail, at: 12001, offset: 10000)
+        try NativeACEMusic.joinEnding(original: original, replacement: &full, at: 12001)
+        XCTAssertEqual(tail, full)
+        XCTAssertEqual(tail.prefix(24002), original.prefix(24002))
+        XCTAssertThrowsError(try NativeACEMusic.joinEnding(original: original, replacement: &tail, at: 1000, offset: 1001))
+        var hot: [Float] = [0, 1.9]
+        XCTAssertEqual(try ACETail.applyGain(&hot, scale: 2), 0.5, accuracy: 0.0001)
+        var hotContext: [Float] = [1.9, -1.9, 0.2, -0.2]
+        XCTAssertEqual(try ACETail.applyGain(&hotContext, scale: 1, from: 2), 1)
+        XCTAssertEqual(hotContext[2], 0.2)
+        for values: [Float] in [[0,0], [.nan,0], [1,.infinity]] {
+            var invalid = values
+            XCTAssertThrowsError(try ACETail.applyGain(&invalid, scale: 1))
+        }
+    }
+
+    func testNaturalTimingControlsOnlyOptedInUnscoredSongs() throws {
+        var settings = ACEGenerationSettings()
+        settings.songMinimum = 1
+        settings.songMaximum = 212
+        settings.followSongForm = true
+        let text = "<think>\ncaption: Choir\nduration: 151\n"
+        let words = "[Chorus]\nHome we go\n[Outro]"
+        func request() throws -> ACETokenPrompt {
+            try ACETokenPrompt(prompt: "Choir", lyrics: words, score: nil, duration: 180, settings: settings)
+        }
+        XCTAssertNil(try request().continuation(from: text))
+        XCTAssertTrue(try request().chat.contains("About 180 seconds"))
+        XCTAssertEqual(try request().lyrics, words)
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 180, fixed: false, settings: settings), 26...5300)
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 180, fixed: false, settings: settings, maximum: 180), 26...4500)
+        func fallback(_ prediction: String) throws -> String? {
+            let prompt = try request()
+            let result = try XCTUnwrap(prompt.continuation(from: text.replacingOccurrences(of: "151", with: prediction)))
+            return try XCTUnwrap(prompt.metadata(from: result))["duration"]
+        }
+        settings.songMinimum = 170
+        XCTAssertEqual(try fallback("151"), "180")
+        settings.songMinimum = 121
+        settings.songMaximum = 121
+        try settings.validate()
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 121, fixed: false, settings: settings), 3026...3026)
+        XCTAssertThrowsError(try ACETokenGenerator.codeWindow(duration: 140, fixed: true, settings: settings))
+        settings.songMinimum = nil
+        settings.songMaximum = nil
+        XCTAssertNil(try request().continuation(from: text))
+        XCTAssertTrue(try request().chat.contains("About 180 seconds"))
+        for invalid in ["nan", "-5", "4000", "8", "181"] {
+            XCTAssertEqual(try fallback(invalid), "180")
+        }
+        settings.fixedDuration = true
+        XCTAssertEqual(try fallback("151"), "180")
+        settings.fixedDuration = false
+        settings.followSongForm = nil
+        XCTAssertEqual(try fallback("151"), "180")
+        XCTAssertFalse(try request().chat.contains("About 180 seconds"))
+    }
+
+    func testSongWindowKeepsThePlanAndRespectsTokenPairs() throws {
+        var settings = ACEGenerationSettings()
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 140, fixed: false, settings: settings), 0...3500)
+        settings.songMinimum = 121
+        settings.songMaximum = 157
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 140, fixed: false, settings: settings), 3026...3924)
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 140, fixed: true, settings: settings), 3500...3500)
+        XCTAssertThrowsError(try ACETokenGenerator.codeWindow(duration: 160, fixed: false, settings: settings))
+        settings.songMaximum = 60
+        XCTAssertThrowsError(try settings.validate())
+    }
+
     func testInstrumentalScoreKeepsItsCaptionAndGrid() throws {
         let caption = "Tenor replies: \"swing\"\nbpm: 55\nkeyscale: F major"
         let score = "X:1\nM:4/4\nQ:1/4=120\nK:C\nC D E F |"
@@ -104,4 +322,7 @@ final class RadioOptimizationTests: XCTestCase {
         }
         XCTAssertNil(ACEWaveDecoder.phaseKernel(values([channels, 3, 3, channels]), stride: 2))
     }
+}
+
+extension RadioOptimizationTests {
 }

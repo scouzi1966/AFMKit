@@ -103,6 +103,37 @@ The player can repeat the last four bars when rendering falls behind. The progre
 callback reports repeats and underruns. A renderer handles one request at a time.
 Use `await renderer.unload()` to release its references to the models between sessions.
 
+For a song with room for a natural ending, give the planner a target and
+the sampler a separate window. The original song and radio entry points keep
+their 180-second ceiling. The opt-in performance API accepts up to 600 seconds.
+
+```swift
+var timing = ACEGenerationSettings()
+timing.songMinimum = 1
+timing.songMaximum = 210
+timing.followSongForm = true
+let renderer = try NativeACEMusic(modelDirectory: models, bits: 8, settings: timing,
+                                  memoryPolicy: .staged)
+let take = try await renderer.performance(prompt: "Acoustic jazz with a final piano chord",
+                                          duration: 180, seed: 42)
+if take.stopReason == .tokenLimit, take.samples.count >= 166 * 96_000 {
+    let alternate = try await renderer.retakeEnding(of: take, keeping: 164, seed: 43)
+    // Audition alternate.samples against take.samples before choosing an ending.
+}
+```
+
+Samples are interleaved 48 kHz stereo floats. A token limit indicates that
+sampling ran out of space. Listen to judge whether the lyric or chord resolved.
+Choose a musical join with room for the transition. A retake preserves the
+prefix up to the chosen stereo frame and synthesizes the ending with overlapping
+context on the 25 Hz music grid. Use the same renderer before unloading.
+Scored, fixed-duration and equal-bound performances always keep their exact
+length and do not support retakes. With song form enabled and no bounds, the
+target is the sampling ceiling. Pass `retainForRetake: false`
+to omit the acoustic reference when no alternate will be needed. Staged
+loading trades reload time for lower memory use between model stages.
+Set `AFMKIT_TEST_ACE_ROOT` to the local model directory for the live retake test.
+
 Choose the root of a trusted local Flash installation on a mounted external disk.
 The default language model is `lm-mlx-4bit/`. Set `AFMKIT_MUSIC_BITS=8` before
 launch to use `lm-mlx-8bit/` instead. Set it to `4` or unset it to switch back.
