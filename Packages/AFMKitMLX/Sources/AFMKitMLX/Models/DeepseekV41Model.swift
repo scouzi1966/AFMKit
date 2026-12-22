@@ -57,6 +57,13 @@ final class DeepseekV41Model: Module, LanguageModel {
         self.weights = weights
         self.engram = engram
         super.init()
+        decodeFFN = weights.layout.layers.indices.map { layer in
+            MLX.compile { [unowned self] (v: [MLXArray]) -> [MLXArray] in
+                let (output, pre) = self.feedForward(
+                    layer: layer, streams: v[0], attention: v[1], mix: (v[2], v[3], v[4]))
+                return [output, pre]
+            }
+        }
     }
 
     func newCache(parameters: GenerateParameters?) -> [KVCache] { [V41Sequence()] }
@@ -137,8 +144,49 @@ final class DeepseekV41Model: Module, LanguageModel {
                                               base: weights[prefix + "_base"], hcMult: 4)
     }
 
-    private func collapse(_ streams: MLXArray, _ pre: MLXArray) -> MLXArray {
-        (streams.asType(.float32) * pre.expandedDimensions(axis: -1)).sum(axis: 1).asType(.bfloat16)
+    /// Collapse the four residual streams without materializing a Float32
+    /// copy and a second full-size tensor of weighted values.
+    private static let collapseKernel = MLXFast.metalKernel(
+        name: "afm_v41_collapse",
+        inputNames: ["streams", "pre"], outputNames: ["out"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            uint row = i / Width;
+            auto x = streams + row * (4 * Width) + (i % Width);
+            auto p = pre + row * 4;
+            float sum = float(x[0]) * p[0];
+            sum += float(x[Width]) * p[1];
+            sum += float(x[2 * Width]) * p[2];
+            sum += float(x[3 * Width]) * p[3];
+            out[i] = static_cast<bfloat>(sum);
+            """
+    )
+
+    static func collapse(_ streams: MLXArray, _ pre: MLXArray) -> MLXArray {
+        let rows = streams.dim(0)
+        return collapseKernel(
+            [streams, pre], template: [("Width", width)],
+            grid: (rows * width, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[rows, width]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+
+    /// The feed-forward graph has a fixed shape for a single token. Compile
+    /// it once per layer, keeping all sequence-dependent inputs explicit.
+    private var decodeFFN = [@Sendable ([MLXArray]) -> [MLXArray]]()
+
+    private func feedForward(
+        layer: Int, streams: MLXArray, attention: MLXArray,
+        mix attnMix: (pre: MLXArray, post: MLXArray, comb: MLXArray)
+    ) -> (MLXArray, MLXArray) {
+        let key = "layers.\(layer)."
+        let residual = DeepseekV4Math.hcExpand4(blockOut: attention, residual: streams,
+            post: attnMix.post, comb: attnMix.comb, hiddenSize: Self.width)
+        let ffnMix = mix(residual, prefix: key + "hc_ffn")
+        let hidden = MLXFast.rmsNorm(Self.collapse(residual, attnMix.pre),
+            weight: weights[key + "ffn_norm.weight"], eps: Self.epsilon)
+        let output = DeepseekV4Math.hcExpand4(blockOut: weights.moe(hidden, layer: layer), residual: residual,
+            post: ffnMix.post, comb: ffnMix.comb, hiddenSize: Self.width)
+        return (output, ffnMix.pre)
     }
 
     private func forward(_ ids: [Int], sequence: V41Sequence, logits: Bool,
@@ -156,7 +204,7 @@ final class DeepseekV41Model: Module, LanguageModel {
             if layer.engram != nil {
                 streams = try engram.apply(streams, layer: i, tokens: ids, history: sequence.history)
             }
-            let input = MLXFast.rmsNorm(collapse(streams, pre), weight: weights[key + "attn_norm.weight"],
+            let input = MLXFast.rmsNorm(Self.collapse(streams, pre), weight: weights[key + "attn_norm.weight"],
                                         eps: Self.epsilon)
             if encoderOnly && i == 20 {
                 // Every prefix token contributes to the decoder's shared KV
@@ -171,14 +219,12 @@ final class DeepseekV41Model: Module, LanguageModel {
                                          weights: weights, cache: sequence.attention)
             // Intermediate prefill chunks only need the final attention state.
             if !logits && i == weights.layout.layers.count - 1 { break }
-            streams = DeepseekV4Math.hcExpand4(blockOut: attention, residual: streams,
-                post: attnMix.post, comb: attnMix.comb, hiddenSize: Self.width)
-            let ffnMix = mix(streams, prefix: key + "hc_ffn")
-            let hidden = MLXFast.rmsNorm(collapse(streams, attnMix.pre),
-                weight: weights[key + "ffn_norm.weight"], eps: Self.epsilon)
-            streams = DeepseekV4Math.hcExpand4(blockOut: weights.moe(hidden, layer: i), residual: streams,
-                post: ffnMix.post, comb: ffnMix.comb, hiddenSize: Self.width)
-            pre = ffnMix.pre
+            if ids.count == 1 {
+                let output = decodeFFN[i]([streams, attention, attnMix.pre, attnMix.post, attnMix.comb])
+                (streams, pre) = (output[0], output[1])
+            } else {
+                (streams, pre) = feedForward(layer: i, streams: streams, attention: attention, mix: attnMix)
+            }
             if ids.count >= 256 {
                 // Keep only two submitted layers in flight on large prompts.
                 asyncEval(streams, pre)
@@ -192,7 +238,7 @@ final class DeepseekV41Model: Module, LanguageModel {
         sequence.history = Array((sequence.history + ids).suffix(3))
         sequence.offset += ids.count
         guard logits else { return streams }
-        let last = collapse(streams[(-1)...], pre[(-1)...])
+        let last = Self.collapse(streams[(-1)...], pre[(-1)...])
         let norm = MLXFast.rmsNorm(last, weight: weights["norm.weight"], eps: Self.epsilon)
         return V41Weights.projectHead(norm, weight: weights["head.weight"])
     }

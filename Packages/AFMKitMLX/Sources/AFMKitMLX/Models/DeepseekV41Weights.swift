@@ -330,18 +330,22 @@ final class V41Weights {
     /// E4M3FN round-trip with one power-of-two scale per SIMD group. The
     /// smallest representable step is scale * 2^-9. For normal elements keep
     /// three explicit mantissa bits and round ties to even.
-    private static let activation = MLXFast.metalKernel(
-        name: "afm_v41_activation_fp8",
-        inputNames: ["x"], outputNames: ["y"],
-        source: """
-            uint i = thread_position_in_grid.x;
-            float v = float(x[i]);
+    private static let roundFP8 = """
             float a = metal::max(simd_max(metal::abs(v)), 1.0e-4f);
             float block = as_type<float>(as_type<uint>(a) & 0x7f800000u);
             float scale = block * ((a > block * 1.75f) ? (1.0f / 128.0f) : (1.0f / 256.0f));
             float exponent = as_type<float>(as_type<uint>(v) & 0x7f800000u);
             float step = metal::max(exponent * 0.125f, scale * (1.0f / 512.0f));
             y[i] = static_cast<Out>(metal::rint(v / step) * step);
+            """
+
+    private static let activation = MLXFast.metalKernel(
+        name: "afm_v41_activation_fp8",
+        inputNames: ["x"], outputNames: ["y"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            float v = float(x[i]);
+            \(roundFP8)
             """
     )
 
@@ -351,6 +355,34 @@ final class V41Weights {
             [x], template: [("Out", x.dtype)], grid: (x.size, 1, 1),
             threadGroup: (min(256, x.size), 1, 1), outputShapes: [x.shape], outputDTypes: [x.dtype],
             cacheConfiguration: true)[0]
+    }
+
+    /// Round to BF16 before computing the per-block FP8 scale, just as
+    /// in the unfused model. Each selected route has its own multiplier.
+    private static let expertActivation = MLXFast.metalKernel(
+        name: "afm_v41_swiglu_fp8",
+        inputNames: ["gate", "up", "scores"], outputNames: ["y"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            float g = metal::min(float(gate[i]), 10.0f);
+            float u = metal::clamp(float(up[i]), -10.0f, 10.0f);
+            float s = 1.0f / (1.0f + metal::exp(metal::abs(g)));
+            float product = (g * (g < 0.0f ? s : 1.0f - s)) * u;
+            if (Routed) product *= float(scores[i / Width]);
+            float v = float(static_cast<Out>(product));
+            \(roundFP8)
+            """
+    )
+
+    static func expertHidden(_ gate: MLXArray, _ up: MLXArray, scores: MLXArray? = nil) -> MLXArray {
+        let width = gate.dim(-1)
+        precondition(width.isMultiple(of: 32) && gate.shape == up.shape)
+        if let scores { precondition(scores.size == gate.size / width) }
+        return expertActivation(
+            [gate, up, scores ?? gate],
+            template: [("Out", DType.bfloat16), ("Width", width), ("Routed", scores != nil)],
+            grid: (gate.size, 1, 1), threadGroup: (min(256, gate.size), 1, 1),
+            outputShapes: [gate.shape], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
     /// One SIMD group per vocabulary entry. Read the original BF16 weights
@@ -403,8 +435,50 @@ final class V41Weights {
                            groupSize: 32, bits: 8, mode: .mxfp8)
     }
 
+    // A single SIMD group picks the six experts for each token. Preserve
+    // the stable sort's low-ID tie break. Bias never enters the output score.
+    private static let topSix = MLXFast.metalKernel(
+        name: "afm_v41_top_six",
+        inputNames: ["raw", "bias"], outputNames: ["ids", "scores"],
+        source: """
+            uint row = thread_position_in_grid.x / 32;
+            uint lane = thread_position_in_grid.x % 32;
+            float values[12], ranked[12];
+            for (uint j = 0; j < 12; ++j) {
+                uint id = j * 32 + lane;
+                values[j] = raw[row * 384 + id];
+                ranked[j] = values[j] + bias[id];
+            }
+            float score = 0.0f;
+            for (uint k = 0; k < 6; ++k) {
+                uint best = 0;
+                for (uint j = 1; j < 12; ++j) {
+                    if (ranked[j] > ranked[best]) best = j;
+                }
+                float peak = simd_max(ranked[best]);
+                uint id = simd_min(ranked[best] == peak ? best * 32 + lane : 384u);
+                float winner = simd_shuffle(values[best], ushort(id % 32));
+                if (lane == k) {
+                    ids[row * 6 + k] = id;
+                    score = winner;
+                }
+                if (lane == id % 32) ranked[best] = -INFINITY;
+            }
+            float total = simd_sum(score);
+            if (lane < 6) scores[row * 6 + lane] = (score / (total + 1e-20f)) * 1.5f;
+            """
+    )
+
     static func route(_ logits: MLXArray, bias: MLXArray) -> (ids: MLXArray, scores: MLXArray) {
         let raw = sqrt(logAddExp(logits, 0))
+        if raw.ndim == 2, raw.dim(1) == 384, bias.shape == [384] {
+            let rows = raw.dim(0)
+            let result = topSix(
+                [raw, bias], grid: (rows * 32, 1, 1), threadGroup: (min(256, rows * 32), 1, 1),
+                outputShapes: [[rows, 6], [rows, 6]], outputDTypes: [.uint32, .float32],
+                cacheConfiguration: true)
+            return (result[0], result[1])
+        }
         let ids = argPartition(-(raw + bias), kth: 5, axis: -1)[.ellipsis, 0..<6]
         let scores = takeAlong(raw, ids, axis: -1)
         return (ids, (scores / (scores.sum(axis: -1, keepDims: true) + 1e-20)) * 1.5)
@@ -441,7 +515,7 @@ final class V41Weights {
         }
         let gate = projections[0](inputs, selected, sorted: sorted)
         let up = projections[2](inputs, selected, sorted: sorted)
-        let hidden = Self.fp8((Self.swiglu(gate, up) * factors).asType(.bfloat16))
+        let hidden = Self.expertHidden(gate, up, scores: factors)
         var routed = projections[1](hidden, selected, sorted: sorted)
         if let inverse { routed = routed[inverse] }
         let sum = routed.reshaped(-1, 6, 5120).asType(.float32).sum(axis: 1)
@@ -450,8 +524,9 @@ final class V41Weights {
             Self.projectRounded(rounded, weight: self[shared + name + ".weight"],
                                 scale: self[shared + name + ".scale"])
         }
-        let sharedHidden = Self.swiglu(sharedProjection("w1"), sharedProjection("w3"))
-        let sharedOutput = linear(sharedHidden.asType(.bfloat16), shared + "w2")
+        let sharedHidden = Self.expertHidden(sharedProjection("w1"), sharedProjection("w3"))
+        let sharedOutput = Self.projectRounded(sharedHidden, weight: self[shared + "w2.weight"],
+                                               scale: self[shared + "w2.scale"])
         return (sum + sharedOutput.asType(.float32)).asType(.bfloat16)
     }
 }

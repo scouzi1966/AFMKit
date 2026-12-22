@@ -28,6 +28,59 @@ final class DeepseekV41WeightsTests: XCTestCase {
         }
     }
 
+    func testExpertActivationMatchesSeparateClippingScoringAndRounding() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for shape in [[1, 6, 1, 2304], [18, 1, 2304], [3, 2304]] {
+            let n = shape.reduce(1, *)
+            let values = arange(n).asType(.float32)
+            let gate = (((values % 113) - 63) / 4).asType(.bfloat16).reshaped(shape)
+            let up = ((((values * 7) % 131) - 57) / 5).asType(.bfloat16).reshaped(shape)
+            var expected = V41Weights.swiglu(gate, up)
+            var scores: MLXArray?
+            if shape.count > 2 {
+                let factors = (arange(n / 2304).asType(.float32) + 1) / 24
+                scores = factors.reshaped(Array(shape.dropLast()) + [1])
+                expected = expected * scores!
+            }
+            let actual = V41Weights.expertHidden(gate, up, scores: scores)
+            XCTAssertEqual(actual.dtype, .bfloat16)
+            XCTAssertEqual(actual.shape, shape)
+            let rounded = V41Weights.fp8(expected.asType(.bfloat16))
+            XCTAssertTrue((actual .== rounded).all().item(Bool.self))
+        }
+    }
+
+    func testRouteMatchesUnbiasedScoresAndStableTiesAcrossSIMDGroups() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for rows in [1, 13] {
+            let index = arange(rows * 384).asType(.float32)
+            let logits = (((index * 127) % 653 - 337) / 32).reshaped(rows, 384)
+            let bias = (arange(384).asType(.float32) % 13 - 6) / 5
+            let (ids, weights) = V41Weights.route(logits, bias: bias)
+            let raw = sqrt(logAddExp(logits, 0))
+            let order = argPartition(-(raw + bias), kth: 5, axis: -1)[.ellipsis, 0..<6]
+            let scores = takeAlong(raw, order, axis: -1)
+            let expected = (scores / (scores.sum(axis: -1, keepDims: true) + 1e-20)) * 1.5
+            XCTAssertEqual(ids.asArray(Int.self), order.asArray(Int.self))
+            XCTAssertTrue(allClose(weights, expected, rtol: 1e-6, atol: 1e-7).item(Bool.self))
+        }
+        let tied = V41Weights.route(.zeros([1, 384]), bias: .zeros([384]))
+        XCTAssertEqual(tied.ids.asArray(Int.self), [0, 1, 2, 3, 4, 5])
+    }
+
+    func testCollapsePreservesEachTokensResidualMix() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let streams = ((arange(3 * 4 * 5120).asType(.float32) % 37 - 17) / 16)
+            .reshaped(3, 4, 5120).asType(.bfloat16)
+        let pre = MLXArray([Float(1), 0, 0, 0, 0.5, 0.25, 0.125, 0, 0, 0, 0, 1], [3, 4])
+        let expected = (streams.asType(.float32) * pre.expandedDimensions(axis: -1))
+            .sum(axis: 1).asType(.bfloat16)
+        let actual = DeepseekV41Model.collapse(streams, pre)
+        XCTAssertEqual(actual.shape, [3, 5120])
+        XCTAssertEqual(actual.dtype, .bfloat16)
+        XCTAssertTrue((actual .== expected).all().item(Bool.self))
+    }
+
     func testHeadMatchesFP32AccumulationWithBF16Weights() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let width = 5120
