@@ -115,9 +115,12 @@ public actor NativeACEMusic: MusicGenerating {
     /// Passing false for retainForRetake avoids retaining the acoustic reference.
     public func performance(prompt: String, lyrics: String = "", score: String? = nil, duration: Double,
                             seed: UInt64, retainForRetake: Bool = true, progress: ProgressHandler? = nil) async throws -> Performance {
-        try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake)
+        try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: 600)
     }
 
+    /// Only flexible performances with retained acoustic context can be retaken.
+    /// Fixed or scored takes, expired references and joins without enough room
+    /// for continuation throw Failure.invalid.
     /// Keep the first seconds of the original waveform exactly. Continue from
     /// its musical context with a different seed, without another planning pass.
     public func retakeEnding(of original: Performance, keeping seconds: Double, seed: UInt64,
@@ -125,7 +128,11 @@ public actor NativeACEMusic: MusicGenerating {
         guard !busy else { throw Failure.busy }
         busy = true
         defer { busy = false }
-        return try await engine.retake(original, keeping: seconds, seed: seed, progress: progress)
+        do {
+            return try await engine.retake(original, keeping: seconds, seed: seed, progress: progress)
+        } catch ACETokenError.context, ACETokenError.input {
+            throw Failure.invalid
+        }
     }
 
     static func joinEnding(original: [Float], replacement: inout [Float], at frame: Int, offset: Int = 0) throws {
@@ -146,14 +153,15 @@ public actor NativeACEMusic: MusicGenerating {
     }
 
     private func render(_ prompt: String, _ lyrics: String, _ score: String?, _ duration: Double,
-                        _ seed: UInt64, _ progress: ProgressHandler? = nil, _ retainForRetake: Bool = false) async throws -> Performance {
-        guard (0.08...600).contains(duration), !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        _ seed: UInt64, _ progress: ProgressHandler? = nil, _ retainForRetake: Bool = false,
+                        maximum: Int = 180) async throws -> Performance {
+        guard (0.08...Double(maximum)).contains(duration), !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               prompt.utf8.count + lyrics.utf8.count + (score?.utf8.count ?? 0) <= 63_000 else { throw Failure.invalid }
         guard !busy else { throw Failure.busy }
         busy = true
         defer { busy = false }
         do {
-            return try await engine.run(prompt, lyrics, score, duration, seed, progress, retainForRetake)
+            return try await engine.run(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: maximum)
         } catch ACETokenError.context, ACETokenError.input {
             throw Failure.invalid
         }
@@ -221,7 +229,10 @@ private actor Engine {
     }
 
     func run(_ prompt: String, _ lyrics: String, _ score: String?, _ duration: Double,
-             _ seed: UInt64, _ progress: NativeACEMusic.ProgressHandler?, _ retainForRetake: Bool) throws -> NativeACEMusic.Performance {
+             _ seed: UInt64, _ progress: NativeACEMusic.ProgressHandler?, _ retainForRetake: Bool,
+             maximum: Int) throws -> NativeACEMusic.Performance {
+        let window = try ACETokenGenerator.codeWindow(duration: duration, fixed: score != nil || settings.exactTiming,
+                                                      settings: settings, maximum: maximum)
         try beginRequest()
         defer { endRequest() }
         if models == nil {
@@ -233,10 +244,10 @@ private actor Engine {
         progress?(.planning)
         let plan = try stage("composition") {
             try languageModel().generate(prompt: prompt, lyrics: lyrics, score: score, duration: duration,
-                                         seed: seed, progress: progress)
+                                         seed: seed, progress: progress, window: window)
         }
         return try synthesize(plan, seed: seed, retain: retainForRetake,
-                              exactDuration: score != nil || settings.fixedDuration
+                              exactDuration: score != nil || settings.exactTiming
                                 ? duration : nil, progress: progress)
     }
 
@@ -247,13 +258,16 @@ private actor Engine {
               seconds < Double(original.samples.count / 2) / 48_000 else {
             throw NativeACEMusic.Failure.invalid
         }
-        try beginRequest()
-        defer { endRequest() }
         // Commit a little past the PCM blend. Keep another 400 ms of the old
         // musical codes to guide the transition into the new performance.
         let frame = ACETokenGenerator.codeLimit(duration: seconds, scored: true)
         let count = frame + 16
-        guard original.latents.count == original.tokenCount * 128 else { throw NativeACEMusic.Failure.invalid }
+        let join = Int((seconds * 48_000).rounded())
+        guard join > 0, join <= original.samples.count / 2 - 4_800,
+              original.stopReason != .fixedLength, count < original.tokenCount, count + 2 < original.tokenLimit,
+              original.latents.count == original.tokenCount * 128 else { throw NativeACEMusic.Failure.invalid }
+        try beginRequest()
+        defer { endRequest() }
         let plan = try stage("retake") {
             try languageModel().retake(original.plan, keeping: count, seed: seed, progress: progress)
         }
@@ -283,9 +297,9 @@ private actor Engine {
         }
         guard samples.count == length * 3840 else { throw NativeACEMusic.Failure.badAudio }
         try Task.checkCancellation()
-        let scale = try ACETail.applyGain(&samples, scale: original.scale)
+        let scale = try ACETail.applyGain(&samples, scale: original.scale, from: (join - start * 1920) * 2)
         try NativeACEMusic.joinEnding(original: original.samples, replacement: &samples,
-                                     at: Int((seconds * 48_000).rounded()), offset: start * 1920)
+                                     at: join, offset: start * 1920)
         try Task.checkCancellation()
         return .init(samples: samples, plan: plan, owner: identity,
                      synthesisFrames: windows.reduce(0) { $0 + $1.range.count }, latents: latents, scale: scale)
@@ -335,15 +349,17 @@ enum ACETail {
         }
     }
 
-    static func applyGain(_ samples: inout [Float], scale: Float) throws -> Float {
+    static func applyGain(_ samples: inout [Float], scale: Float, from start: Int = 0) throws -> Float {
+        // Decoder context before the seam is discarded. Its peak must never duck the audible tail.
+        guard samples.indices.contains(start) else { throw NativeACEMusic.Failure.invalid }
         var peak: Float = 0
-        for x in samples {
+        for x in samples[start...] {
             guard x.isFinite else { throw NativeACEMusic.Failure.badAudio }
             peak = max(peak, abs(x))
         }
         guard peak > 0, scale.isFinite, scale > 0 else { throw NativeACEMusic.Failure.badAudio }
         let gain = min(scale, 0.95 / peak)
-        for i in samples.indices { samples[i] *= gain }
+        for i in start..<samples.count { samples[i] *= gain }
         return gain
     }
 }

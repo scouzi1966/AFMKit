@@ -1,6 +1,5 @@
 import Foundation
 import MLX
-import os
 
 extension NativeACEMusic {
     /// Change weight residency only. Precision, musical context and solver settings are unchanged.
@@ -13,16 +12,9 @@ extension NativeACEMusic {
     }
 }
 
-/// MLX's buffer pool is process-wide. Overlapping staged engines share one cap.
-/// Never increase a tighter setting or restore over an outside change.
+/// Release unused buffers at stage boundaries. The host owns the process-wide
+/// MLX cache policy and may change it at any time, including during a render.
 enum ACEBufferPool {
-    private struct State {
-        var users = 0
-        var previous: Int?
-    }
-
-    static let limit = 256 << 20
-    private static let state = OSAllocatedUnfairLock(initialState: State())
     private static let tracing = ProcessInfo.processInfo.environment["AFMKIT_MUSIC_TRACE"] == "1"
 
     static func trace(_ stage: @autoclosure () -> String) {
@@ -32,30 +24,6 @@ enum ACEBufferPool {
         FileHandle.standardError.write(Data(line.utf8))
     }
 
-    static func begin() {
-        state.withLock { state in
-            if state.users == 0 {
-                let previous = Memory.cacheLimit
-                if previous > limit {
-                    state.previous = previous
-                    Memory.cacheLimit = limit
-                }
-                Memory.clearCache()
-            }
-            state.users += 1
-        }
-    }
-
-    static func end() {
-        state.withLock { state in
-            state.users -= 1
-            if state.users == 0 {
-                Memory.clearCache()
-                if let previous = state.previous, Memory.cacheLimit == limit {
-                    Memory.cacheLimit = previous
-                }
-                state.previous = nil
-            }
-        }
-    }
+    static func begin() { Memory.clearCache() }
+    static func end() { Memory.clearCache() }
 }

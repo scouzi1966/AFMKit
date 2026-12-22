@@ -16,6 +16,10 @@ public struct ACEGenerationSettings: Codable, Equatable, Sendable {
 
     public init() {}
 
+    // A single permitted duration needs the exact PCM path, including odd
+    // seconds that would otherwise fall between paired music tokens.
+    var exactTiming: Bool { fixedDuration || (songMinimum != nil && songMinimum == songMaximum) }
+
     public func validate() throws {
         if songMinimum != nil || songMaximum != nil {
             guard let songMinimum, let songMaximum, (1...600).contains(songMinimum),

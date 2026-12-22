@@ -2611,6 +2611,15 @@
       "docComment": {
         "lines": [
           {
+            "text": "Only flexible performances with retained acoustic context can be retaken."
+          },
+          {
+            "text": "Fixed or scored takes, expired references and joins without enough room"
+          },
+          {
+            "text": "for continuation throw Failure.invalid."
+          },
+          {
             "text": "Keep the first seconds of the original waveform exactly. Continue from"
           },
           {

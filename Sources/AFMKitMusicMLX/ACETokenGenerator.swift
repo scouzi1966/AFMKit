@@ -112,12 +112,13 @@ final class ACETokenGenerator {
     }
 
     func generate(prompt: String, lyrics: String, score: String?, duration: Double, seed: UInt64,
-                  progress: NativeACEMusic.ProgressHandler? = nil) throws -> ACEMusicPlan {
+                  progress: NativeACEMusic.ProgressHandler? = nil, window: ClosedRange<Int>) throws -> ACEMusicPlan {
         try Task.checkCancellation()
-        let request = try ACETokenPrompt(prompt: prompt, lyrics: lyrics, score: score, duration: duration, settings: settings)
+        var planning = settings
+        if let ceiling = planning.songMaximum { planning.songMaximum = min(ceiling, window.upperBound / 25) }
+        let request = try ACETokenPrompt(prompt: prompt, lyrics: lyrics, score: score, duration: duration, settings: planning)
         defer { model.reset() }
-        let fixed = (score != nil) || settings.fixedDuration
-        let window = try Self.codeWindow(duration: duration, fixed: fixed, settings: settings)
+        let fixed = (score != nil) || settings.exactTiming
         var stop: NativeACEMusic.StopReason = fixed ? .fixedLength : .tokenLimit
         var result = try Self.generate(request: request, plan: { try plan(request, seed: seed) }) { prefix in
             try sample(prefix: prefix, window: window, seed: seed, progress: progress, stop: &stop)
@@ -155,14 +156,18 @@ final class ACETokenGenerator {
                             key: fields["keyscale"], meter: fields["timesignature"].flatMap(Int.init))
     }
 
-    static func codeWindow(duration: Double, fixed: Bool, settings: ACEGenerationSettings) throws -> ClosedRange<Int> {
-        let target = codeLimit(duration: duration, scored: fixed)
-        if fixed { return target...target }
-        guard let low = settings.songMinimum, let high = settings.songMaximum else { return 0...target }
+    static func codeWindow(duration: Double, fixed: Bool, settings: ACEGenerationSettings, maximum: Int = 600) throws -> ClosedRange<Int> {
+        guard (0.08...Double(maximum)).contains(duration) else { throw ACETokenError.input }
+        let exact = fixed || settings.exactTiming
+        let target = codeLimit(duration: duration, scored: exact)
+        guard let low = settings.songMinimum, let high = settings.songMaximum else {
+            return exact ? target...target : 0...target
+        }
         guard (1...600).contains(low), (low...600).contains(high),
               Double(low) <= duration, duration <= Double(high) else { throw ACETokenError.input }
+        if exact { return target...target }
         let first = codeLimit(duration: Double(low), scored: true)
-        let last = codeLimit(duration: Double(high), scored: false)
+        let last = codeLimit(duration: Double(min(high, maximum)), scored: false)
         guard first <= last else { throw ACETokenError.input }
         return first...last
     }

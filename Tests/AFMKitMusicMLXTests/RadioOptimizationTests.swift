@@ -17,28 +17,25 @@ final class RadioOptimizationTests: XCTestCase {
             memory: 64 << 30, available: 16 << 30, staged: true), 128)
     }
 
-    func testStagedCacheIsSharedAndRespectsStricterLimits() throws {
+    func testStagedCachePreservesHostPolicy() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let original = Memory.cacheLimit
         defer { Memory.cacheLimit = original }
-        let high = ACEBufferPool.limit * 2
-        Memory.cacheLimit = high
+        Memory.cacheLimit = 512 << 20
         ACEBufferPool.begin()
-        ACEBufferPool.begin()
-        XCTAssertEqual(Memory.cacheLimit, ACEBufferPool.limit)
+        XCTAssertEqual(Memory.cacheLimit, 512 << 20)
+        Memory.cacheLimit = 256 << 20
         ACEBufferPool.end()
-        XCTAssertEqual(Memory.cacheLimit, ACEBufferPool.limit)
-        ACEBufferPool.end()
-        XCTAssertEqual(Memory.cacheLimit, high)
+        XCTAssertEqual(Memory.cacheLimit, 256 << 20)
+    }
 
-        ACEBufferPool.begin()
-        Memory.cacheLimit = 1 << 20
-        ACEBufferPool.end()
-        XCTAssertEqual(Memory.cacheLimit, 1 << 20)
-        ACEBufferPool.begin()
-        XCTAssertEqual(Memory.cacheLimit, 1 << 20)
-        ACEBufferPool.end()
-        XCTAssertEqual(Memory.cacheLimit, 1 << 20)
+    func testTiledAttentionKeepsAllKeysIncludingUnevenFinalTile() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let q = MLXArray((0..<(2 * 65 * 256)).map { Float($0 % 17) / 16 }).reshaped(1, 2, 65, 256)
+        let whole = MLXFast.scaledDotProductAttention(queries: q, keys: q, values: q, scale: 0.0625, mask: .none)
+        let tiled = try ACEDiTTower.fullAttention(q, q, q, scale: 0.0625, tile: 32)
+        XCTAssertEqual(tiled.shape, whole.shape)
+        XCTAssertLessThan(abs(whole - tiled).max().item(Float.self), 0.0001)
     }
 
     /// Opt-in only. Supply the verified checkpoint locally. No network or user projects.
@@ -77,6 +74,13 @@ final class RadioOptimizationTests: XCTestCase {
         XCTAssertTrue(take.samples.elementsEqual(again.samples))
         let tail = try await staged.retakeEnding(of: take, keeping: 2, seed: 452)
         XCTAssertTrue(tail.samples.elementsEqual(referenceTail.samples))
+        XCTAssertFalse(tail.samples.elementsEqual(take.samples))
+        for invalid in [1e-12, 5.5] {
+            do {
+                _ = try await staged.retakeEnding(of: take, keeping: invalid, seed: 90)
+                XCTFail("Expected invalid retake boundary")
+            } catch NativeACEMusic.Failure.invalid {}
+        }
         XCTAssertTrue(tail.samples.prefix(192_000).elementsEqual(take.samples.prefix(192_000)))
         XCTAssertEqual(Memory.cacheLimit, initialLimit)
         await staged.unload()
@@ -84,6 +88,33 @@ final class RadioOptimizationTests: XCTestCase {
             _ = try await staged.retakeEnding(of: take, keeping: 2, seed: 452)
             XCTFail("Unloading must invalidate prior performances")
         } catch NativeACEMusic.Failure.invalid {}
+    }
+
+    @MainActor
+    func testLongVocalRetakeUsesOverlappingWindows() async throws {
+        guard let path = ProcessInfo.processInfo.environment["AFMKIT_TEST_ACE_ROOT"] else {
+            throw XCTSkip("Set AFMKIT_TEST_ACE_ROOT for the live multi-window test.")
+        }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        var settings = ACEGenerationSettings()
+        settings.songMinimum = 46
+        settings.songMaximum = 50
+        settings.followSongForm = true
+        let renderer = try NativeACEMusic(modelDirectory: URL(fileURLWithPath: path), bits: 8,
+                                         settings: settings, memoryPolicy: .staged)
+        let take = try await renderer.performance(prompt: "Soft piano ballad, solo alto singing in English.",
+            lyrics: "[Verse]\nThe train pulls in at dawn\nOur bags are on the floor\n[Chorus]\nThe journey is over\nWe are home once more\n[Outro]",
+            duration: 48, seed: 451)
+        let alternate = try await renderer.retakeEnding(of: take, keeping: 16, seed: 513)
+        await renderer.unload()
+        let join = 16 * 96_000
+        XCTAssertTrue(take.samples.prefix(join).elementsEqual(alternate.samples.prefix(join)))
+        XCTAssertFalse(take.samples.dropFirst(join).elementsEqual(alternate.samples.dropFirst(join)))
+        XCTAssertEqual(alternate.samples.count, alternate.tokenCount * 3840)
+        XCTAssertTrue(alternate.samples.allSatisfy { $0.isFinite && abs($0) <= 1 })
+        XCTAssertGreaterThan(alternate.synthesisFrames, 768)
+        XCTAssertTrue((46 * 96_000...50 * 96_000).contains(alternate.samples.count))
+        XCTAssertLessThan(abs(alternate.samples[join] - take.samples[join]), 1e-6)
     }
 
     func testRetakeJoinPreservesStereoPrefixAndValidatesBounds() throws {
@@ -129,6 +160,9 @@ final class RadioOptimizationTests: XCTestCase {
         XCTAssertThrowsError(try NativeACEMusic.joinEnding(original: original, replacement: &tail, at: 1000, offset: 1001))
         var hot: [Float] = [0, 1.9]
         XCTAssertEqual(try ACETail.applyGain(&hot, scale: 2), 0.5, accuracy: 0.0001)
+        var hotContext: [Float] = [1.9, -1.9, 0.2, -0.2]
+        XCTAssertEqual(try ACETail.applyGain(&hotContext, scale: 1, from: 2), 1)
+        XCTAssertEqual(hotContext[2], 0.2)
         for values: [Float] in [[0,0], [.nan,0], [1,.infinity]] {
             var invalid = values
             XCTAssertThrowsError(try ACETail.applyGain(&invalid, scale: 1))
@@ -149,15 +183,31 @@ final class RadioOptimizationTests: XCTestCase {
         XCTAssertTrue(try request().chat.contains("About 180 seconds"))
         XCTAssertEqual(try request().lyrics, words)
         XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 180, fixed: false, settings: settings), 26...5300)
-        for invalid in ["nan", "-5", "4000", "8"] {
-            XCTAssertTrue(try XCTUnwrap(request().continuation(from: text.replacingOccurrences(of: "151", with: invalid)))
-                .contains("duration: 180"))
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 180, fixed: false, settings: settings, maximum: 180), 26...4500)
+        func fallback(_ prediction: String) throws -> String? {
+            let prompt = try request()
+            let result = try XCTUnwrap(prompt.continuation(from: text.replacingOccurrences(of: "151", with: prediction)))
+            return try XCTUnwrap(prompt.metadata(from: result))["duration"]
+        }
+        settings.songMinimum = 170
+        XCTAssertEqual(try fallback("151"), "180")
+        settings.songMinimum = 121
+        settings.songMaximum = 121
+        try settings.validate()
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 121, fixed: false, settings: settings), 3026...3026)
+        XCTAssertThrowsError(try ACETokenGenerator.codeWindow(duration: 140, fixed: true, settings: settings))
+        settings.songMinimum = nil
+        settings.songMaximum = nil
+        XCTAssertNil(try request().continuation(from: text))
+        XCTAssertTrue(try request().chat.contains("About 180 seconds"))
+        for invalid in ["nan", "-5", "4000", "8", "181"] {
+            XCTAssertEqual(try fallback(invalid), "180")
         }
         settings.fixedDuration = true
-        XCTAssertNotNil(try request().continuation(from: text))
+        XCTAssertEqual(try fallback("151"), "180")
         settings.fixedDuration = false
         settings.followSongForm = nil
-        XCTAssertNotNil(try request().continuation(from: text))
+        XCTAssertEqual(try fallback("151"), "180")
         XCTAssertFalse(try request().chat.contains("About 180 seconds"))
     }
 

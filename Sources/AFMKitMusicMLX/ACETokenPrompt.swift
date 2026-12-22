@@ -9,7 +9,7 @@ struct ACETokenPrompt {
     let score: String?
     let chat: String
     private let given: [String: String]
-    private let timing: (target: Double, ceiling: Double)?
+    private let timing: (target: Double, minimum: Double, ceiling: Double)?
     private static let order = ["bpm", "caption", "duration", "keyscale", "language", "timesignature"]
 
     init(prompt: String, lyrics: String, score: String?, duration: Double, settings: ACEGenerationSettings = .init()) throws {
@@ -36,9 +36,11 @@ struct ACETokenPrompt {
         self.caption = caption
         self.lyrics = words
         var given = ["duration": String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), duration)]
-        if settings.followSongForm == true, !settings.fixedDuration, abc == nil,
-           let cap = settings.songMaximum, duration <= Double(cap) {
-            timing = (duration, Double(cap))
+        let minimum = Double(settings.songMinimum ?? 0)
+        let ceiling = settings.songMaximum.map(Double.init) ?? duration
+        if settings.followSongForm == true, !settings.exactTiming, abc == nil,
+           minimum <= duration, duration <= ceiling {
+            timing = (duration, minimum, ceiling)
             given.removeValue(forKey: "duration")
         } else {
             timing = nil
@@ -110,7 +112,7 @@ struct ACETokenPrompt {
             let prediction = lines.first { $0.hasPrefix("duration:") }
                 .flatMap { Double($0.dropFirst(9).trimmingCharacters(in: .whitespaces)) }
             let latest = timing.target + (timing.ceiling - timing.target) / 2
-            if prediction.map({ (timing.target * 0.8...latest).contains($0) }) != true {
+            if prediction.map({ (max(timing.minimum, timing.target * 0.8)...latest).contains($0) }) != true {
                 given["duration"] = String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), timing.target)
             }
         }

@@ -125,8 +125,11 @@ if take.stopReason == .tokenLimit, take.samples.count >= 166 * 96_000 {
 Samples are interleaved 48 kHz stereo floats. A token limit indicates that
 sampling ran out of space. Listen to judge whether the lyric or chord resolved.
 Choose a musical join with room for the transition. A retake preserves the
-prefix on the 25 Hz music grid and synthesizes the ending with overlapping
-context. Use the same renderer before unloading. Pass `retainForRetake: false`
+prefix up to the chosen stereo frame and synthesizes the ending with overlapping
+context on the 25 Hz music grid. Use the same renderer before unloading.
+Scored, fixed-duration and equal-bound performances always keep their exact
+length and do not support retakes. With song form enabled and no bounds, the
+target is the sampling ceiling. Pass `retainForRetake: false`
 to omit the acoustic reference when no alternate will be needed. Staged
 loading trades reload time for lower memory use between model stages.
 Set `AFMKIT_TEST_ACE_ROOT` to the local model directory for the live retake test.
