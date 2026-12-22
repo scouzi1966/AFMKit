@@ -1,17 +1,38 @@
 import Foundation
 
 enum MLXHistoryTemplatePolicy {
-    /// Match the tokenizer loader's string-template precedence. Read once at model
-    /// load, not on the decode or request path. Overrides are selected by the caller.
-    static func nativeTemplate(directory: URL) -> String? {
-        let config = directory.appendingPathComponent("tokenizer_config.json")
-        if let data = try? Data(contentsOf: config),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let template = json["chat_template"] as? String {
-            return template
+    /// Resolve model-owned templates at model load. Standard swift-transformers
+    /// checkpoints prefer the external Jinja or JSON template. Qwen4's ranks-only
+    /// loader instead gives an explicit tokenizer_config template priority.
+    struct NativeTemplates {
+        let standard: String?
+        let toolUse: String?
+
+        func selected(override: String?, hasTools: Bool) -> String? {
+            override ?? (hasTools ? toolUse : nil) ?? standard
         }
-        return try? String(contentsOf: directory.appendingPathComponent("chat_template.jinja"),
-            encoding: .utf8)
+    }
+
+    static func nativeTemplates(directory: URL) -> NativeTemplates {
+        func read(_ name: String) -> Any? {
+            guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return json["chat_template"]
+        }
+        let config = read("tokenizer_config.json")
+        let jinja = try? String(contentsOf: directory.appendingPathComponent("chat_template.jinja"), encoding: .utf8)
+        let template: Any?
+        if FileManager.default.fileExists(atPath: directory.appendingPathComponent("tokenizer.json").path) {
+            template = jinja ?? read("chat_template.json") ?? config
+        } else {
+            template = config ?? jinja ?? read("chat_template.json")
+        }
+        let named = template as? [[String: Any]]
+        func namedTemplate(_ name: String) -> String? {
+            named?.first { $0["name"] as? String == name }?["template"] as? String
+        }
+        return NativeTemplates(standard: template as? String ?? namedTemplate("default"),
+                               toolUse: namedTemplate("tool_use"))
     }
 
     static func applyingDefaults(_ kwargs: [String: any Sendable], template: String?) -> [String: any Sendable] {

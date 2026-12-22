@@ -1,6 +1,7 @@
 @testable import AFMKitMLX
 import AFMOpenAICompat
 import Foundation
+import Jinja
 import XCTest
 
 final class Qwen4APICompatibilityTests: XCTestCase {
@@ -25,6 +26,75 @@ final class Qwen4APICompatibilityTests: XCTestCase {
         XCTAssertEqual(MLXModelService.normalizeReasoningKwargs(
             ["reasoning_effort": "medium"], canonicalModelType: "qwen3_5",
             forceDisableThinking: false).kwargs["reasoning_effort"] as? String, "medium")
+    }
+
+    func testReasoningEffortUsesTheActiveQwenTemplateVocabulary() throws {
+        let qwenNextTemplate = QwenNextToolTemplateFixture.template
+        let reformatted = #"{% if resolved_reasoning_effort not in ["low", "medium", "xhigh"] %}"#
+        let qwen4Template = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}"
+        let renderer = try Template(qwenNextTemplate)
+        for (template, expected) in [(qwenNextTemplate, "medium"), (reformatted, "medium"), (qwen4Template, "high")] {
+            for effort in ["medium", "high"] {
+                let normalized = MLXModelService.normalizeReasoningKwargs(
+                    ["reasoning_effort": effort, "enable_thinking": true],
+                    canonicalModelType: "qwen4_exp", forceDisableThinking: false,
+                    template: template).kwargs
+                XCTAssertEqual(normalized["reasoning_effort"] as? String, expected)
+                XCTAssertEqual(normalized["enable_thinking"] as? Bool, true)
+                if template == qwenNextTemplate {
+                    var context: [String: Value] = [
+                        "messages": try Value(any: [["role": "user", "content": "Hello"]]),
+                        "add_generation_prompt": try Value(any: true),
+                    ]
+                    for (key, value) in normalized { context[key] = try Value(any: value) }
+                    XCTAssertTrue(try renderer.render(context).contains("Hello"))
+                }
+            }
+            let disabled = MLXModelService.normalizeReasoningKwargs(
+                ["reasoning_effort": "medium", "enable_thinking": true],
+                canonicalModelType: "qwen4_exp", forceDisableThinking: true,
+                template: template).kwargs
+            XCTAssertEqual(disabled["reasoning_effort"] as? String, "off")
+            XCTAssertEqual(disabled["enable_thinking"] as? Bool, false)
+        }
+    }
+
+    func testModelOwnedQwenTemplateWithoutOverrideAndBothSupportedEfforts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let next = QwenNextToolTemplateFixture.template
+        let both = "{% if reasoning_effort not in ('low', 'medium', 'high', 'xhigh') %}"
+        let config = ["chat_template": [
+            ["name": "default", "template": next],
+            ["name": "tool_use", "template": both],
+        ]]
+        try JSONSerialization.data(withJSONObject: config)
+            .write(to: directory.appendingPathComponent("tokenizer_config.json"))
+        try Data("{}".utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
+
+        func normalized(_ effort: String, _ template: String?) -> String? {
+            MLXModelService.normalizeReasoningKwargs(
+                ["reasoning_effort": effort], canonicalModelType: "qwen4_exp",
+                forceDisableThinking: false, template: template
+            ).kwargs["reasoning_effort"] as? String
+        }
+
+        let native = MLXHistoryTemplatePolicy.nativeTemplates(directory: directory)
+        for effort in ["medium", "high"] {
+            XCTAssertEqual(normalized(effort, native.selected(override: nil, hasTools: false)), "medium")
+            XCTAssertEqual(normalized(effort, native.selected(override: nil, hasTools: true)), effort)
+            XCTAssertEqual(normalized(effort, native.selected(override: both, hasTools: false)), effort)
+        }
+
+        // The normal tokenizer loader merges standalone templates over the config.
+        try JSONSerialization.data(withJSONObject: ["chat_template": both])
+            .write(to: directory.appendingPathComponent("chat_template.json"))
+        XCTAssertEqual(MLXHistoryTemplatePolicy.nativeTemplates(directory: directory).standard, both)
+        try next.write(to: directory.appendingPathComponent("chat_template.jinja"), atomically: true, encoding: .utf8)
+        let jinja = MLXHistoryTemplatePolicy.nativeTemplates(directory: directory)
+        XCTAssertEqual(normalized("high", jinja.selected(override: nil, hasTools: true)), "medium")
     }
 
     func testMissingObjectArrayBrackets() throws {

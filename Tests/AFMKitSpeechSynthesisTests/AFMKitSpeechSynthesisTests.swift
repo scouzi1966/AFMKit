@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import XCTest
 @testable import AFMKitSpeechSynthesis
 import os
@@ -24,6 +25,40 @@ final class AFMKitSpeechSynthesisTests: XCTestCase {
         let voice = VoiceInfo(id: "id", name: "Name", locale: "en-US", gender: "unspecified", quality: "compact")
         XCTAssertEqual(voice.id, "id")
         XCTAssertEqual(voice.quality, "compact")
+    }
+
+    func testDelegateFinishesWithoutTerminalBufferAndIgnoresLateCallbacks() async throws {
+        let utterance = AVSpeechUtterance(string: "Hello.")
+        let timeoutNanoseconds: UInt64 = 2_000_000_000
+        let buffers = try await SpeechSynthesisService.collectBuffers(
+            for: utterance, timeoutNanoseconds: timeoutNanoseconds
+        ) { synthesizer, utterance, receive in
+            guard let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1),
+                  let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8) else {
+                XCTFail("Failed to create speech test buffer")
+                return
+            }
+            pcm.frameLength = pcm.frameCapacity
+            receive(pcm)
+            // No zero-length buffer. Only didFinish may resume this continuation.
+            synthesizer.delegate?.speechSynthesizer?(synthesizer, didFinish: utterance)
+            receive(pcm)
+            synthesizer.delegate?.speechSynthesizer?(synthesizer, didFinish: utterance)
+        }
+        XCTAssertEqual(buffers.count, 1)
+        XCTAssertEqual(buffers.first?.frameLength, 8)
+    }
+
+    func testInstalledVoiceCompletesAndProducesWAV() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AFMKIT_TEST_SPEECH_SYNTHESIS"] == "1")
+        let options = TTSRequestOptions(
+            appleVoice: "com.apple.voice.compact.en-US.Samantha",
+            format: .wav
+        )
+        let audio = try await SpeechSynthesisService().synthesize(text: "Hello.", options: options)
+        XCTAssertGreaterThan(audio.count, 44)
+        XCTAssertEqual(Array(audio.prefix(4)), Array("RIFF".utf8))
+        XCTAssertEqual(Array(audio.dropFirst(8).prefix(4)), Array("WAVE".utf8))
     }
 
     func testAACEncodingCancellationResumesWhenProcessNeverTerminates() async throws {

@@ -58,7 +58,7 @@ public enum AFMMLXModelArchitecturePreflightError: Error, LocalizedError, Sendab
         case .invalidConfiguration(let modelID):
             return "Could not read model_type from \(modelID)'s config.json."
         case .draftOnlyArchitecture(let architecture, let modelID):
-            return "Model '\(modelID)' (architecture: \(architecture)) is a speculative draft checkpoint, not a standalone language model. Pair it with its full target model using a compatible speculative runtime; AFM does not currently support DFlash pairing."
+            return "Model '\(modelID)' (architecture: \(architecture)) is a speculative draft checkpoint, not a standalone language model. Select the full target as the model. For supported DFlash2 assistants, use --mtp --mtp-model /path/to/assistant."
         case .unsupportedArchitecture(let modelType, let modelID):
             return "Unsupported model architecture '\(modelType)' for \(modelID)."
         case .metalCrashArchitecture(let modelType, let modelID):
@@ -98,17 +98,18 @@ public enum AFMMLXRemoteModelLoadPolicy {
 
 public enum AFMMLXModelArchitecture {
     public static func draftOnlyArchitecture(in config: [String: Any]) -> String? {
+        func isDraft(_ name: String) -> Bool {
+            let normalized = name.lowercased()
+            return normalized.contains("dflashdraftmodel") || normalized.contains("dflash2draftmodel")
+        }
+
         let architectures = (config["architectures"] as? [String]) ?? []
-        if let architecture = architectures.first(where: {
-            $0.lowercased().contains("dflashdraftmodel")
-        }) {
+        if let architecture = architectures.first(where: isDraft) {
             return architecture
         }
 
         if let autoMap = config["auto_map"] as? [String: Any],
-           let mappedType = autoMap.values.compactMap({ $0 as? String }).first(where: {
-               $0.lowercased().contains("dflashdraftmodel")
-           }) {
+           let mappedType = autoMap.values.compactMap({ $0 as? String }).first(where: isDraft) {
             return mappedType
         }
 

@@ -1,4 +1,5 @@
 import Foundation
+import MLXLMCommon
 @testable import MLXVLM
 @testable import AFMKitMLX
 import XCTest
@@ -26,6 +27,26 @@ final class QwenVisionProcessingPolicyTests: XCTestCase {
             XCTAssertEqual(roundTrip.minPixels, config.minPixels)
             XCTAssertEqual(roundTrip.maxPixels, config.maxPixels)
         }
+    }
+
+    func testPlainTextWithoutMediaBypassesTheChatTemplate() async throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let tokenizer = RecordingTokenizer()
+        let processor = Qwen3VLProcessor(try configuration([:]), tokenizer: tokenizer)
+        let prompt = "The capital of France is"
+
+        let input = try await processor.prepare(input: UserInput(prompt: .text(prompt)))
+
+        XCTAssertEqual(tokenizer.encodedTexts, [prompt])
+        XCTAssertEqual(tokenizer.chatTemplateCallCount, 0)
+        XCTAssertEqual(input.text.tokens.shape, [1, prompt.utf8.count])
+        XCTAssertNil(input.image)
+        XCTAssertNil(input.video)
+
+        // A normal user message still needs the assistant generation prefix.
+        _ = try await processor.prepare(input: UserInput(prompt: prompt))
+        XCTAssertEqual(tokenizer.chatTemplateCallCount, 1)
+        XCTAssertEqual(tokenizer.addGenerationPrompt, true)
     }
 
     func testTopLevelOverridesAndLegacyDefaultsRemainSupported() throws {

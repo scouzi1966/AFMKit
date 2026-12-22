@@ -63,26 +63,30 @@ enum MuseGlimmerKernels {
               w.dim(1) == k / 8, scales.shape == [n, k / 64], biases.shape == scales.shape
         else { return nil }
         if m == 1 {
+            let rows = k == 6656 || k == 4096 ? 2 : 4
             return decode(
-                [x, w, scales, biases], template: [("K", k)],
-                grid: (64, n / 8, 1), threadGroup: (64, 1, 1),
+                [x, w, scales, biases], template: [("K", k), ("Rows", rows)],
+                grid: (64, n / (2 * rows), 1), threadGroup: (64, 1, 1),
                 outputShapes: [[1, m, n]], outputDTypes: [x.dtype])[0]
         }
         guard (4...16).contains(m), n >= 4096, n.isMultiple(of: 16) else { return nil }
+        // For a single 8-row tile, reuse each loaded input across four
+        // groups of eight output columns. Keep the reduction order intact.
+        let columns = m <= 8 && n.isMultiple(of: 32) ? 32 : 16
         return smallBatch(
-            [x, w, scales, biases], template: [("T", x.dtype), ("TM", m > 8 ? 2 : 1)],
-            grid: (32 * (n / 16), 4, 1), threadGroup: (32, 4, 1),
+            [x, w, scales, biases], template: [("T", x.dtype), ("TM", m > 8 ? 2 : 1), ("BN", columns)],
+            grid: (32 * (n / columns), 4, 1), threadGroup: (32, 4, 1),
             outputShapes: [[1, m, n]], outputDTypes: [x.dtype])[0]
     }
 
-    // Four output rows per simdgroup. Convert each input *before* the
+    // Two or four output rows per simdgroup. Convert each input *before* the
     // four-way addition. Adding in BF16 loses bits in the bias term.
     private static let decode = MLXFast.metalKernel(
         name: "muse_qmv", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
             uint lane = thread_index_in_simdgroup;
-            uint row = 8 * threadgroup_position_in_grid.y + 4 * simdgroup_index_in_threadgroup;
-            float result[4] = {};
+            uint row = Rows * (2 * threadgroup_position_in_grid.y + simdgroup_index_in_threadgroup);
+            float result[Rows] = {};
             for (int block = 0; block < K; block += 512) {
                 int j = block + 16 * lane;
                 float v[16], sum = 0;
@@ -93,7 +97,7 @@ enum MuseGlimmerKernels {
                     v[i+2] = x[j+i+2] / 256.0f;
                     v[i+3] = x[j+i+3] / 4096.0f;
                 }
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < Rows; ++r) {
                     auto p = (const device ushort*)(w + (row+r) * (K/8) + j/8);
                     int g = (row+r) * (K/64) + j/64;
                     float dot = 0;
@@ -104,18 +108,18 @@ enum MuseGlimmerKernels {
                     result[r] += float(scales[g]) * dot + sum * float(biases[g]);
                 }
             }
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < Rows; ++r) {
                 float total = simd_sum(result[r]);
                 if (!lane) y[row+r] = bfloat16_t(total);
             }
             """)
 
-    // Four simdgroups reduce the K dimension of a 16-column output tile.
+    // Four simdgroups reduce the K dimension of a 16- or 32-column output tile.
     private static let steel = "#include <mlx/steel_attention.h>\n"
     private static let smallBatch = MLXFast.metalKernel(
         name: "muse_affine_mma", inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"], source: """
-            constexpr int bits = 4, group_size = 64, BN = 16, WK = 4;
+            constexpr int bits = 4, group_size = 64, WK = 4;
             const int M = x_shape[1], K = x_shape[2], N = w_shape[0];
             using Frag = mlx::steel::BaseMMAFrag<float, 8, 8>;
             using frag_t = typename Frag::frag_type;
@@ -281,12 +285,13 @@ enum MuseGlimmerKernels {
     // With 16 query heads per KV head, 3...8 query tokens exceed MLX 0.32's
     // vector limit. Split the cached keys as in MLX 0.33 and reduce in FP32.
     static func attention(
-        _ q: MLXArray, _ k: MLXArray, _ v: MLXArray, scale: Float
+        _ q: MLXArray, _ k: MLXArray, _ v: MLXArray, scale: Float, sliding: Bool = false
     ) -> MLXArray? {
         guard supported, Device.defaultDevice().deviceType == .gpu, q.dtype == .bfloat16,
               k.dtype == q.dtype, v.dtype == q.dtype, q.ndim == 4, k.ndim == 4,
               q.shape == [1, 32, q.dim(2), 128], (3...8).contains(q.dim(2)),
-              k.shape == [1, 2, k.dim(2), 128], k.dim(2) >= 128, k.shape == v.shape
+              k.shape == [1, 2, k.dim(2), 128], k.dim(2) >= 128, k.shape == v.shape,
+              !sliding || k.dim(2) <= 2047 + q.dim(2)
         else { return nil }
         let m = q.dim(2), rows = (m * 16 + 31) / 32
         let tiles = (k.dim(2) + 31) / 32
@@ -295,7 +300,7 @@ enum MuseGlimmerKernels {
         let blocks = (tiles + span - 1) / span
         let shape = [1, 32, m, blocks]
         let parts = split(
-            [q, k, v, MLXArray(scale), MLXArray(Int32(span))], template: [("T", q.dtype)],
+            [q, k, v, MLXArray(scale), MLXArray(Int32(span))], template: [("T", q.dtype), ("Sliding", sliding)],
             grid: (32 * blocks * rows, 16, 1), threadGroup: (32, 8, 1),
             outputShapes: [shape + [128], shape, shape],
             outputDTypes: [.float32, .float32, .float32])
@@ -502,13 +507,15 @@ enum MuseGlimmerKernels {
                 }
               }
 
-              if ((kb + 1) * BK > (kL - qL) + 1) {
+              // A rotating cache keeps at most 2047 previous tokens.
+              // Only the first tile can have expired keys in an 8-row block.
+              if ((kb + 1) * BK > (kL - qL) + 1 || (Sliding && kb == 0 && kL > 2048)) {
                 STEEL_PRAGMA_UNROLL
                 for (short j = 0; j < stile_t::kTileCols; j++) {
                   const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
                   STEEL_PRAGMA_UNROLL
                   for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
-                    if (q_pos < (col_pos + jj)) {
+                    if (q_pos < (col_pos + jj) || (Sliding && q_pos >= col_pos + jj + 2048)) {
                       Stile.frag_at(0, j)[jj] = neg_inf;
                     }
                   }

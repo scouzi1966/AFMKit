@@ -382,8 +382,9 @@ private class MuseGlimmerTextMLP: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray, inference: Bool) -> MLXArray {
-        if inference, x.dim(1) == 1, let pair = projections.project(x, using: MuseGlimmerKernels.project) {
+    func callAsFunction(_ x: MLXArray, inference: Bool, verifying: Bool) -> MLXArray {
+        if inference, x.dim(1) == 1 || (verifying && (4...8).contains(x.dim(1))),
+           let pair = projections.project(x, using: MuseGlimmerKernels.project) {
             let h = MuseGlimmerKernels.gate(pair[0], pair[1], swish: true, inference: true)
             return MuseGlimmerKernels.linear(downProj, h, inference: true)
         }
@@ -419,6 +420,7 @@ private class MuseGlimmerTextAttention: Module {
 
     /// False on full-attention layers, whose `layer_rope_theta` is 0 (NoPE).
     let useRope: Bool
+    let windowSize: Int
     let isSliding: Bool
 
     init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
@@ -427,6 +429,7 @@ private class MuseGlimmerTextAttention: Module {
         self.headDimensions = config.headDimensions
         self.scale = pow(Float(config.headDimensions), -0.5)
         self.qkScaleFactor = config.qkScaleFactor
+        self.windowSize = config.slidingWindow
 
         let theta = config.layerRopeTheta[layerIndex]
         self.useRope = theta != 0
@@ -461,7 +464,8 @@ private class MuseGlimmerTextAttention: Module {
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?,
-        tailOnly: Bool
+        tailOnly: Bool,
+        verifying: Bool
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
         // In the final full-attention block, all K/V positions are still
@@ -490,10 +494,20 @@ private class MuseGlimmerTextAttention: Module {
         }
 
         var output: MLXArray
-        if (3...8).contains(length), !isSliding, case .causal = mask, let cache,
-           type(of: cache) == StandardKVCache.self, MuseGlimmerKernels.supported {
+        // Masks are constructed by MuseGlimmerTextModel for the two cache
+        // layouts below. Sliding windows need a lower and an upper bound.
+        let split: Bool = {
+            guard (3...8).contains(length), let cache, MuseGlimmerKernels.supported else { return false }
+            if verifying, isSliding, windowSize == 2048, type(of: cache) == RotatingKVCache.self,
+               let ring = cache as? RotatingKVCache {
+                return ring.cacheSize == windowSize && ring.keepCount == 0
+            }
+            guard !isSliding, case .causal = mask else { return false }
+            return type(of: cache) == StandardKVCache.self
+        }()
+        if split, let cache {
             let (k, v) = cache.update(keys: keys, values: values)
-            output = MuseGlimmerKernels.attention(queries, k, v, scale: scale)
+            output = MuseGlimmerKernels.attention(queries, k, v, scale: scale, sliding: isSliding)
                 ?? MLXFast.scaledDotProductAttention(
                     queries: queries, keys: k, values: v, scale: scale, mask: mask)
         } else {
@@ -546,15 +560,16 @@ private class MuseGlimmerDecoderLayer: Module {
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?,
-        tailOnly: Bool
+        tailOnly: Bool,
+        verifying: Bool
     ) -> MLXArray {
         let inference = cache != nil
         let input = inputLayerNorm.normalized(x, inference: inference)
-        let attn = selfAttention(input, mask: mask, cache: cache, tailOnly: tailOnly)
+        let attn = selfAttention(input, mask: mask, cache: cache, tailOnly: tailOnly, verifying: verifying)
         let residual = tailOnly ? x[0..., (-32)..., 0...] : x
         let h = postAttentionLayerNorm.normalized(attn, residual: residual, inference: inference)
         let normalized = preFeedforwardLayerNorm.normalized(h, inference: inference)
-        let up = mlp(normalized, inference: inference)
+        let up = mlp(normalized, inference: inference, verifying: verifying)
         return postFeedforwardLayerNorm.normalized(up, residual: h, inference: inference)
     }
 }
@@ -594,7 +609,9 @@ private class MuseGlimmerTextModel: Module {
         _ inputs: MLXArray?,
         cache: [KVCache?]? = nil,
         inputEmbedding: MLXArray? = nil,
-        lastTokenOnly: Bool = false
+        lastTokenOnly: Bool = false,
+        draft: MuseDraftContext? = nil,
+        verifying: Bool = false
     ) -> MLXArray {
         var h: MLXArray
         if let inputEmbedding {
@@ -622,7 +639,8 @@ private class MuseGlimmerTextModel: Module {
                 && !layer.isSliding && !layer.selfAttention.useRope
                 && layerCache[i].map { type(of: $0) == StandardKVCache.self } == true
             h = layer(h, mask: layer.isSliding ? slidingMask : fullMask,
-                      cache: layerCache[i], tailOnly: tailOnly)
+                      cache: layerCache[i], tailOnly: tailOnly, verifying: verifying)
+            draft?.record(h, at: i)
         }
         return norm(h)
     }
@@ -1273,6 +1291,25 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
         languageModel(inputs, cache: cache).logits
+    }
+
+    func draftEmbedding(_ ids: MLXArray) -> MLXArray {
+        languageModel.model.embedTokens(ids)
+    }
+
+    func draftLogits(_ hidden: MLXArray) -> MLXArray {
+        MuseGlimmerKernels.linear(languageModel.lmHead, hidden, inference: true)
+    }
+
+    func draftForward(
+        _ tokens: MLXArray, cache: [KVCache], capture: MuseDraftContext?, prefill: Bool
+    ) -> MLXArray {
+        let hidden = languageModel.model(tokens, cache: cache, draft: capture, verifying: !prefill)
+        if prefill { return hidden }
+        let c = config.textConfiguration
+        let logits = draftLogits(hidden) * c.outputMultiplier
+        let cap = c.finalLogitSoftcapping
+        return cap > 0 ? tanh(logits / cap) * cap : logits
     }
 
     /// Key renaming only — a byte-for-byte port of `muse_glimmer.Model.sanitize`.

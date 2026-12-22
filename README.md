@@ -61,7 +61,13 @@ also enable Hugging Face’s Xet trait, so check the final app’s linked code
 when packaging matters. Run `Scripts/check-xet-trait.sh` to compare both
 configurations in an isolated consumer.
 
-Consumers select runtime products from that same package dependency:
+DwarfStar reuses completed model downloads in the existing Hub cache. New
+downloads use `afm-dwarfstar-v2` under the configured cache directory so that
+older app versions can continue downloading safely. An unfinished download
+from an older version restarts in the new directory and can temporarily
+require space for both copies.
+
+Consumers select runtime products from that same package dependency.
 
 ```swift
 .product(name: "AFMKitDwarfStar", package: "AFMKit")
@@ -99,6 +105,37 @@ the original caption. Songs and incomplete scores still use the language model t
 The player can repeat the last four bars when rendering falls behind. The progress
 callback reports repeats and underruns. A renderer handles one request at a time.
 Use `await renderer.unload()` to release its references to the models between sessions.
+
+For a song with room for a natural ending, give the planner a target and
+the sampler a separate window. The original song and radio entry points keep
+their 180-second ceiling. The opt-in performance API accepts up to 600 seconds.
+
+```swift
+var timing = ACEGenerationSettings()
+timing.songMinimum = 1
+timing.songMaximum = 210
+timing.followSongForm = true
+let renderer = try NativeACEMusic(modelDirectory: models, bits: 8, settings: timing,
+                                  memoryPolicy: .staged)
+let take = try await renderer.performance(prompt: "Acoustic jazz with a final piano chord",
+                                          duration: 180, seed: 42)
+if take.stopReason == .tokenLimit, take.samples.count >= 166 * 96_000 {
+    let alternate = try await renderer.retakeEnding(of: take, keeping: 164, seed: 43)
+    // Audition alternate.samples against take.samples before choosing an ending.
+}
+```
+
+Samples are interleaved 48 kHz stereo floats. A token limit indicates that
+sampling ran out of space. Listen to judge whether the lyric or chord resolved.
+Choose a musical join with room for the transition. A retake preserves the
+prefix up to the chosen stereo frame and synthesizes the ending with overlapping
+context on the 25 Hz music grid. Use the same renderer before unloading.
+Scored, fixed-duration and equal-bound performances always keep their exact
+length and do not support retakes. With song form enabled and no bounds, the
+target is the sampling ceiling. Pass `retainForRetake: false`
+to omit the acoustic reference when no alternate will be needed. Staged
+loading trades reload time for lower memory use between model stages.
+Set `AFMKIT_TEST_ACE_ROOT` to the local model directory for the live retake test.
 
 Choose the root of a trusted local Flash installation on a mounted external disk.
 The default language model is `lm-mlx-4bit/`. Set `AFMKIT_MUSIC_BITS=8` before
@@ -171,7 +208,20 @@ The 1.5 template accepts `reasoning_effort` values `low`, `medium`, `high` and
 `xhigh`. Omitting effort preserves its default. Disabling thinking selects
 `low`, since this checkpoint always reasons. The provider separates reasoning
 from user-visible text and retains structured ATEM calls and named tool results.
-Video input and speculative decoding are outside this integration.
+Video input is unsupported.
+
+Ordinary decoding uses the main checkpoint alone. To enable speculative
+decoding for greedy text, download the
+[official Muse 1.5 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
+separately (5.54 GB of weights). Set `mtpEnabled` to `true`, `mtpModelID` to
+the local folder containing `config.json` and `model.safetensors`, and
+`mtpDepth` to `7` for the M3 Ultra configuration. The loader packs the
+assistant projections to 4-bit in memory. It leaves the files on disk intact.
+
+The target model verifies the draft and supplies every emitted token. Batched
+verification can round differently from single-token generation, so greedy
+answers can differ. Sampling, tools, media, stop sequences and constrained
+output use the ordinary generation path.
 
 ### GLM-5.3-Flash checkpoint note
 

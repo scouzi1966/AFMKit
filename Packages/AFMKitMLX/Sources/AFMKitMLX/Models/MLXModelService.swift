@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import Darwin
 import AFMKitCore
+import AFMKitHubDownloads
 import AFMOpenAICompat
 import CoreImage
 import os
@@ -16,6 +17,30 @@ import MLXVLM
 import Tokenizers
 import Hub
 import HuggingFace
+
+/// Muse uses byte-level BPE. A token can end mid-scalar, so keep those
+/// bytes until the next token or flush them with the tokenizer's normal
+/// replacement at end of stream. Never diff by Swift grapheme count.
+struct MuseStreamDecoder {
+    let decode: ([Int]) -> String
+    private var pending: [Int] = []
+
+    init(decode: @escaping ([Int]) -> String) { self.decode = decode }
+
+    mutating func append(_ token: Int) -> String {
+        pending.append(token)
+        let text = decode(pending)
+        if text.utf8.isEmpty || text.unicodeScalars.last == "\u{FFFD}" { return "" }
+        pending.removeAll(keepingCapacity: true)
+        return text
+    }
+
+    mutating func finish() -> String {
+        guard !pending.isEmpty else { return "" }
+        defer { pending.removeAll() }
+        return decode(pending)
+    }
+}
 
 private enum AFMMLXPreflightedMediaContext {
     @TaskLocal static var request: AFMMLXResolvedMediaRequest?
@@ -41,6 +66,7 @@ private enum MTPGeneratorRuntime: @unchecked Sendable {
     case llm(Qwen3_5MoEMTPGenerator)
     case vlm(MTPGenerator)
     case qwenNext(Qwen4ExpMTPGenerator)
+    case muse(MuseGlimmerDraftGenerator)
     case glm(GLM5NextMTPGenerator)
     case deepseek(DeepseekV4DSparkGenerator)
 
@@ -54,6 +80,7 @@ private enum MTPGeneratorRuntime: @unchecked Sendable {
         maxTokens: Int,
         eosIds: Set<Int>,
         parameters: GenerateParameters? = nil,
+        onPrepared: (() -> Void)? = nil,
         onToken: ((Int) -> Bool)? = nil
     ) -> [Int] {
         switch self {
@@ -71,6 +98,9 @@ private enum MTPGeneratorRuntime: @unchecked Sendable {
                 eosIds: eosIds,
                 onToken: onToken
             )
+        case .muse(let generator):
+            generator.generate(promptIds: promptIds, maxTokens: maxTokens, eosIds: eosIds,
+                               prefillStepSize: parameters?.prefillStepSize, onPrepared: onPrepared, onToken: onToken)
         case .qwenNext(let generator):
             generator.generate(
                 promptIds: promptIds,
@@ -634,8 +664,21 @@ public final class MLXModelService:
         Self.isToolCallParserDisabled(toolCallParser)
     }
 
+    // Affected Qwen2.5 tokenizers literally teach the model to output
+    // {{"name": ..., "arguments": ...}}. The extra braces are not valid JSON.
+    static func needsHermesTemplate(modelType: String?, template: String?) -> Bool {
+        guard modelType == "qwen2", let template else { return false }
+        let example = template.replacingOccurrences(of: "\\\"", with: "\"")
+        return example.contains(#"{{"name": <function-name>, "arguments": <args-json-object>}}"#)
+    }
+
     func resolvedChatTemplateToolCallParser(logBypass: Bool = false) -> String? {
-        let format = withStateLock({ currentToolCallFormat })
+        let (format, modelType) = withStateLock { (currentToolCallFormat, currentModelArchitecture?.canonicalModelType) }
+        if toolCallParser == nil, Self.needsHermesTemplate(
+            modelType: modelType, template: nativeTemplates?.selected(override: nil, hasTools: true)
+        ) {
+            return "hermes"
+        }
         let parser = Self.effectiveChatTemplateToolCallParser(
             configuredParser: toolCallParser,
             detectedFormat: format
@@ -733,7 +776,7 @@ public final class MLXModelService:
     private(set) var nativeToolJSONChatTemplate: String? = nil
     /// Effective native history template, refreshed on every model load. Cached
     /// here so template-aware defaults require no per-request filesystem access.
-    private var nativeHistoryChatTemplate: String? = nil
+    private var nativeTemplates: MLXHistoryTemplatePolicy.NativeTemplates?
     /// Extra stop strings implied by the model's format that aren't its EOS — e.g. Cohere
     /// cohere2_moe ends each answer with the special token `<|END_TEXT|>` (then EOS), which
     /// otherwise leaks into the decoded output. Merged into the request stop list. Set at load.
@@ -2289,12 +2332,16 @@ public final class MLXModelService:
         // A local DFlash2 directory explicitly overrides an embedded head.
         // Never infer this from a target name or download a drafter implicitly.
         let draftDirectory: URL? = {
-            guard mtpEnabled, modelArchitecture.canonicalModelType == "qwen4_moe",
+            guard mtpEnabled, ["qwen4_moe", "muse_glimmer"].contains(modelArchitecture.canonicalModelType),
                   let id = mtpModelID,
                   let url = resolver.localFilesystemURLIfExists(NSString(string: id).expandingTildeInPath),
                   Qwen4ExpMTPGenerator.isDFlashDirectory(url) else { return nil }
             return url
         }()
+        if mtpEnabled, modelArchitecture.canonicalModelType == "muse_glimmer", draftDirectory == nil {
+            throw MLXServiceError.loadFailed(
+                "Muse requires --mtp-model pointing to a local Muse Glimmer 1.5 DFlash2 assistant directory")
+        }
         let usesEmbeddedMTP = draftDirectory == nil && AFMMLXMTPRuntimePolicy.usesEmbeddedHead(
             canonicalModelType: modelArchitecture.canonicalModelType,
             embeddedAssetsPresent: AFMMLXSpeculativeModelCompatibility.hasEmbeddedAssets(
@@ -2464,6 +2511,12 @@ public final class MLXModelService:
                     let policy = AFMMLXMTPRuntimePolicy.qwenNextVerificationPolicy()
                     loadedMTPBinding = try await loaded.perform {
                         (context: ModelContext) async throws -> MTPGeneratorBinding in
+                        if let muse = context.model as? MuseGlimmer {
+                            let generator = try MuseGlimmerDraftGenerator(
+                                model: muse, directory: draftDirectory, depth: mtpDepth)
+                            print("[MTP] Muse Glimmer DFlash2 loaded for greedy text, depth \(generator.depth)")
+                            return MTPGeneratorBinding(modelID: modelID, generator: .muse(generator))
+                        }
                         let generator: Qwen4ExpMTPGenerator
                         if let qwen = context.model as? Qwen4ExpModel {
                             generator = try Qwen4ExpMTPGenerator(model: qwen,
@@ -2855,7 +2908,7 @@ public final class MLXModelService:
             self.responseChannelFormat = .none
             self.builtinChatTemplate = nil
             self.nativeToolJSONChatTemplate = Self.nativeToolJSONChatTemplate(directory: directory)
-            self.nativeHistoryChatTemplate = MLXHistoryTemplatePolicy.nativeTemplate(directory: directory)
+            self.nativeTemplates = MLXHistoryTemplatePolicy.nativeTemplates(directory: directory)
             self.forceSerialGeneration = false
             // Reset implicit stops here (not only in the model_type else-branch) so a
             // subsequent load whose config.json is missing/unparsable can't inherit the
@@ -3548,7 +3601,7 @@ public final class MLXModelService:
                 hasStopSequences: !(stop?.isEmpty ?? true),
                 hasMedia: !resolvedMedia.mediaKinds.isEmpty)
         if mtpEligible {
-            if let mtpResult = try await container.perform({ context -> (String, Int, Int)? in
+            if let mtpResult = try await container.perform({ context -> (String, Int, Int, Double, Double)? in
                 guard let gen = mtpBinding?.generator else { return nil }
                 let lmInput = try await context.processor.prepare(input: scratch.userInput)
                 guard AFMMLXMTPRuntimePolicy.shouldUseSpeculativeBinding(
@@ -3562,9 +3615,11 @@ public final class MLXModelService:
                 guard !promptIds.isEmpty else { return nil }
                 let eos = context.resolvedEOSTokenIds
                 let t0 = Date.timeIntervalSinceReferenceDate
+                var promptTime = 0.0
                 let outIds = gen.generate(
                     promptIds: promptIds, maxTokens: effectiveMaxTokens,
-                    eosIds: eos, parameters: baseParameters)
+                    eosIds: eos, parameters: baseParameters,
+                    onPrepared: { promptTime = Date.timeIntervalSinceReferenceDate - t0 })
                 let gt = Date.timeIntervalSinceReferenceDate - t0
                 // strip a trailing EOS for the returned text
                 let textIds = (outIds.last.map { eos.contains($0) } ?? false) ? Array(outIds.dropLast()) : outIds
@@ -3573,12 +3628,15 @@ public final class MLXModelService:
                     let tps = gt > 0 ? Double(outIds.count) / gt : 0
                     print("[\(ts())] [MTP] generated \(outIds.count) tok in \(String(format: "%.2f", gt))s (\(String(format: "%.1f", tps)) tok/s)")
                 }
-                return (text, promptIds.count, outIds.count)
+                if case .muse = gen {
+                    return (text, promptIds.count, textIds.count, promptTime, max(0, gt - promptTime))
+                }
+                return (text, promptIds.count, outIds.count, 0, 0)
             }) {
                 serialRequestRecorded = true
                 StatsAggregator.shared.requestSucceeded(reason: "stop")
                 StatsAggregator.shared.requestCompleted()
-                return (modelID, mtpResult.0, mtpResult.1, mtpResult.2, nil, nil, 0, 0, 0, false)
+                return (modelID, mtpResult.0, mtpResult.1, mtpResult.2, nil, nil, 0, mtpResult.3, mtpResult.4, false)
             }
         }
 
@@ -4875,6 +4933,29 @@ public final class MLXModelService:
                                                               maxTokens: maxTok, eosIds: eos,
                                                               blockSize: block, onToken: emit)
                                 } else if let gen = mtpBinding?.generator {
+                                    if case .muse = gen {
+                                        var decoder = MuseStreamDecoder { context.tokenizer.decode(tokens: $0) }
+                                        var prefillTime = 0.0
+                                        var count = 0
+                                        _ = gen.generate(
+                                            promptIds: promptIds, maxTokens: maxTok, eosIds: eos,
+                                            parameters: baseParameters,
+                                            onPrepared: { prefillTime = Date.timeIntervalSinceReferenceDate - t0 },
+                                            onToken: { id in
+                                                guard !Task.isCancelled else { return false }
+                                                count += 1
+                                                let delta = decoder.append(id)
+                                                if !delta.isEmpty {
+                                                    continuation.yield(StreamChunk(text: delta))
+                                                }
+                                                return true
+                                            })
+                                        let tail = decoder.finish()
+                                        if !Task.isCancelled, !tail.isEmpty {
+                                            continuation.yield(StreamChunk(text: tail))
+                                        }
+                                        return (count, 0, prefillTime)
+                                    }
                                     if case .glm(let generator) = gen,
                                        let replayState = self.glmMTPPromptReplayCache?
                                            .findExactMatch(modelID: modelID, promptIds: promptIds)
@@ -7449,11 +7530,22 @@ public final class MLXModelService:
                 repo: repoID,
                 kind: .model,
                 etag: blobKey)
+            let tracked = weight >= 16 * 1024 * 1024
+                ? destination.appendingPathExtension("incomplete") : destination
+            let progress = Progress(totalUnitCount: weight)
+            if tracked != destination {
+                // Older clients left both completed shards and interrupted prefixes
+                // at the final blob path. Count them before taking the first rate sample.
+                let existing = AFMHubResumableDownload.fileSize(destination)
+                if existing == weight || (existing < weight && !FileManager.default.fileExists(atPath: tracked.path)) {
+                    progress.completedUnitCount = existing
+                }
+            }
             return AFMDownloadProgressUserInfo.File(
                 path: entry.path,
                 expectedBytes: weight,
-                destination: destination,
-                progress: Progress(totalUnitCount: weight))
+                destination: tracked,
+                progress: progress)
         }
 
         let monitor = Task {
@@ -7466,12 +7558,8 @@ public final class MLXModelService:
         defer { monitor.cancel() }
 
         let indexed = Array(zip(entries.indices, entries))
-        #if Xet
         let lfsEntries = indexed.filter { ($0.1.size ?? 0) < 16 * 1024 * 1024 }
-        let xetEntries = indexed.filter { ($0.1.size ?? 0) >= 16 * 1024 * 1024 }
-        #else
-        let lfsEntries = indexed
-        #endif
+        let weightEntries = indexed.filter { ($0.1.size ?? 0) >= 16 * 1024 * 1024 }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             var active = 0
@@ -7514,63 +7602,112 @@ public final class MLXModelService:
             for try await _ in group {}
         }
 
-        #if Xet
-        // Large files are processed sequentially while each Xet transfer uses
-        // its own parallel CAS fetches. Try Xet explicitly so logs/progress can
-        // report the transport that actually succeeded; fall back to LFS only
-        // when Xet is unavailable for that file/environment.
-        for (index, entry) in xetEntries {
+        // Keep one writer per large file. An incomplete file is never a snapshot entry.
+        for (index, entry) in weightEntries {
+            let file = files[index]
+            guard let partial = file.destination else { throw MLXServiceError.invalidModel(entry.path) }
+            let blob = partial.deletingPathExtension()
             do {
                 try FileManager.default.createDirectory(
-                    at: files[index].destination!.deletingLastPathComponent(),
-                    withIntermediateDirectories: true)
-                do {
-                    files[index].setTransport("xet")
-                    print("Hugging Face transport selected: xet file=\(entry.path)")
-                    _ = try await client.downloadFile(
-                        entry,
-                        from: repoID,
-                        to: files[index].destination,
-                        revision: revision,
-                        progress: files[index].progress,
-                        transport: .xet)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    guard !Task.isCancelled else { throw CancellationError() }
-                    files[index].setTransport("xet-fallback-lfs")
-                    print("Hugging Face transport fallback: xet failed for \(entry.path): \(error.localizedDescription); retrying with lfs")
-                    try? FileManager.default.removeItem(at: files[index].destination!)
-                    _ = try await client.downloadFile(
-                        entry,
-                        from: repoID,
-                        to: files[index].destination,
-                        revision: revision,
-                        progress: files[index].progress,
-                        transport: .lfs)
+                    at: blob.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let lease = try await AFMHubResumableDownload.acquireWriter(
+                    partial: partial, cachedArtifact: blob, expectedBytes: file.expectedBytes, reuseBySize: false)
+                defer { try? lease?.close() }
+                if lease != nil {
+                    try await Self.transferWeight(entry, repoID: repoID, revision: revision,
+                        client: client, file: file, partial: partial, blob: blob)
                 }
-                try await cache.storeFile(
-                    at: files[index].destination!,
-                    repo: repoID,
-                    kind: .model,
-                    revision: revision,
-                    filename: entry.path,
-                    etag: Self.hubBlobKey(
-                        repoID: repoID,
-                        revision: revision,
-                        entry: entry),
-                    ref: "main")
-                files[index].progress.totalUnitCount = files[index].expectedBytes
-                files[index].progress.completedUnitCount = files[index].progress.totalUnitCount
+                try await cache.storeFile(at: blob, repo: repoID, kind: .model,
+                    revision: revision, filename: entry.path, etag: blob.lastPathComponent, ref: "main")
+                file.progress.totalUnitCount = file.expectedBytes
+                file.progress.completedUnitCount = file.expectedBytes
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 throw MLXServiceError.downloadFailed("\(entry.path): \(error.localizedDescription)")
             }
         }
-        #endif
+        monitor.cancel()
+        await monitor.value
         AFMDownloadProgressUserInfo.enrich(aggregate, files: files)
         progressHandler?(aggregate)
+    }
+
+    private static func transferWeight(
+        _ entry: Git.TreeEntry, repoID: HuggingFace.Repo.ID, revision: String,
+        client: HuggingFace.HubClient, file: AFMDownloadProgressUserInfo.File,
+        partial: URL, blob: URL
+    ) async throws {
+        typealias Transfer = AFMHubResumableDownload
+        let fm = FileManager.default
+        let expected = file.expectedBytes
+        // Older versions wrote the Xet prefix directly into the revision-specific blob.
+        for url in [partial, blob] {
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               attrs[.type] as? FileAttributeType != .typeRegular {
+                throw AFMHubDownloadError.invalidResponse("Unexpected cache file type.")
+            }
+        }
+        let token = await client.bearerToken
+        let metadata: AFMHubXetMetadata?
+        let logger = Logger(subsystem: "com.maclocal.afm", category: "HubDownloads")
+        do {
+            metadata = try await Transfer.fetchXetMetadata(repositoryID: repoID.description,
+                revision: revision, path: entry.path, expectedBytes: expected, token: token, host: client.host)
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            // Do not log signed URLs or authorization headers.
+            logger.warning("Hub metadata unavailable, using manifest (code \(String(describing: type(of: error)), privacy: .public) \((error as NSError).code))")
+            metadata = nil
+        }
+        try Task.checkCancellation()
+        guard (metadata?.expectedBytes ?? expected) == expected else {
+            throw AFMHubDownloadError.invalidResponse("The weight size differs from the pinned manifest.")
+        }
+        let digest = metadata?.expectedSHA256 ?? Transfer.normalizeSHA256(entry.oid)
+        if try Transfer.prepareWeight(blob: blob, partial: partial, expectedBytes: expected, expectedSHA256: digest) {
+            return
+        }
+        var offset = Transfer.fileSize(partial)
+        file.progress.completedUnitCount = offset
+        #if Xet
+        if offset == 0 {
+            file.setTransport("xet")
+            do {
+                // Preserve HubClient's auth, endpoint and Xet policy on cold downloads.
+                // Its Xet progress is a 0...100 fraction, so track physical file bytes.
+                _ = try await client.downloadFile(entry, from: repoID, to: partial,
+                    revision: revision, progress: nil, transport: .xet)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                logger.warning("Xet transfer interrupted, checking HTTPS fallback (code \(String(describing: type(of: error)), privacy: .public) \((error as NSError).code))")
+                // Xet writes a contiguous prefix. Keep it when falling back to HTTPS.
+            }
+            offset = Transfer.fileSize(partial)
+        }
+        #endif
+        try Task.checkCancellation()
+        if offset < expected {
+            file.setTransport(offset == 0 ? "lfs" : "lfs-range")
+            try await Transfer.downloadLFSRange(repositoryID: repoID.description, revision: revision,
+                path: entry.path, destination: partial, offset: offset, expectedBytes: expected,
+                token: token, host: client.host) { count in
+                    file.progress.completedUnitCount = count
+                }
+        }
+        try Task.checkCancellation()
+        file.setTransport("verifying")
+        do {
+            try Transfer.publish(partial: partial, blob: blob, expectedBytes: expected,
+                expectedSHA256: digest)
+        } catch AFMHubDownloadError.checksumMismatch(let expectedHash, let actualHash) {
+            // Do not retry an invalid full-length prefix forever or publish it to consumers.
+            // Leave a zero-byte marker so a bad legacy prefix is not adopted again.
+            try Data().write(to: partial, options: .atomic)
+            throw AFMHubDownloadError.checksumMismatch(expected: expectedHash, actual: actualHash)
+        }
     }
 
     private static func hubBlobKey(
@@ -8336,6 +8473,19 @@ public final class MLXModelService:
         messages.map { "\($0.role): \($0.textContent)" }.joined(separator: "\n")
     }
 
+    // Qwen Next and native Qwen4 can both advertise qwen4_exp. Read the
+    // active template's allowed values, including overrides and reformatting.
+    private static func qwenMiddleEffort(_ requested: String, template: String?) -> String {
+        guard let template,
+              let validation = template.range(
+                  of: #"\b(?:resolved_)?reasoning_effort\s+not\s+in\s*[\[(][^\])}]*[\])]"#,
+                  options: .regularExpression)
+        else { return "high" }
+        let words = template[validation].split { !$0.isLetter }
+        if words.contains(Substring(requested)) { return requested }
+        return words.contains("medium") ? "medium" : "high"
+    }
+
     static func normalizeReasoningKwargs(
         _ kwargs: [String: any Sendable],
         canonicalModelType: String?,
@@ -8367,7 +8517,7 @@ public final class MLXModelService:
             } else if let effort {
                 switch effort {
                 case "minimal", "low": normalized["reasoning_effort"] = "low"
-                case "medium", "high": normalized["reasoning_effort"] = "high"
+                case "medium", "high": normalized["reasoning_effort"] = qwenMiddleEffort(effort, template: template)
                 case "max", "xhigh": normalized["reasoning_effort"] = "xhigh"
                 default: normalized.removeValue(forKey: "reasoning_effort")
                 }
@@ -8717,8 +8867,8 @@ public final class MLXModelService:
                 resolvedKwargs[key] = value.value.toAny()
             }
         }
-        let activeTemplate = (input.additionalContext?["chatTemplateOverride"] as? String)
-            ?? nativeHistoryChatTemplate
+        let override = input.additionalContext?["chatTemplateOverride"] as? String
+        let activeTemplate = nativeTemplates?.selected(override: override, hasTools: hasTools) ?? override
         resolvedKwargs = MLXHistoryTemplatePolicy.applyingDefaults(resolvedKwargs, template: activeTemplate)
         if forceDisableThinking {
             resolvedKwargs["enable_thinking"] = false

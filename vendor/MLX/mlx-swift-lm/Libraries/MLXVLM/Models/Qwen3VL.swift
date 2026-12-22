@@ -73,6 +73,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
+        if case .text(let prompt) = input.prompt, input.images.isEmpty, input.videos.isEmpty {
+            let tokens = MLXArray(tokenizer.encode(text: prompt)).expandedDimensions(axis: 0)
+            return LMInput(text: .init(tokens: tokens, mask: ones(like: tokens).asType(.int8)))
+        }
+
         let messages = Qwen3VLMessageGenerator().generate(from: input)
         // Check for chat template override in additionalContext
         let chatTemplateArg: ChatTemplateArgument?

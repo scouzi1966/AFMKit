@@ -127,8 +127,25 @@ struct ACEDiTTower {
         return MLXFast.rmsNorm(x.asType(.float32), weight: offset, eps: config.rms_norm_eps).asType(x.dtype)
     }
 
+    // Some Metal backends materialize the full attention score matrix for
+    // wide heads. Split only queries, keeping the entire song visible to each
+    // row. Force each tile before constructing the next one to bound live work.
+    static func fullAttention(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray,
+                              scale: Float, tile: Int = 512) throws -> MLXArray {
+        var pieces = [MLXArray]()
+        for start in stride(from: 0, to: q.dim(2), by: tile) {
+            try Task.checkCancellation()
+            let stop = min(q.dim(2), start + tile)
+            let rows = q[0..., 0..., start..<stop, 0...]
+            let part = MLXFast.scaledDotProductAttention(queries: rows, keys: k, values: v, scale: scale, mask: .none)
+            try checkedEval(part)
+            pieces.append(part)
+        }
+        return concatenated(pieces, axis: 2)
+    }
+
     // Internal batches always contain a single, unpadded sequence.
-    private func attention(_ x: MLXArray, _ weights: [String: MLXArray]) -> (MLXArray, MLXArray) {
+    private func attention(_ x: MLXArray, _ weights: [String: MLXArray]) throws -> (MLXArray, MLXArray) {
         let length = x.dim(1)
         let d = config.head_dim
         func project(_ name: String) -> MLXArray {
@@ -144,8 +161,14 @@ struct ACEDiTTower {
         let keys = rotate(project("k").reshaped(1, length, -1, d), "k")
         let values = project("v").reshaped(1, length, -1, d).transposed(0, 2, 1, 3)
         let mask: MLXFast.ScaledDotProductAttentionMaskMode = bidirectional ? .none : .causal
-        let result = MLXFast.scaledDotProductAttention(
-            queries: queries, keys: keys, values: values, scale: 1 / Float(d).squareRoot(), mask: mask)
+        let scale = 1 / Float(d).squareRoot()
+        let result: MLXArray
+        if bidirectional && length > 4096 {
+            result = try Self.fullAttention(queries, keys, values, scale: scale)
+        } else {
+            result = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+        }
         let gated = result.transposed(0, 2, 1, 3) * sigmoid(gate)
         let output = matmul(gated.reshaped(1, length, -1), weights["self_attn.o_proj.weight"]!.T)
         return (output, queries)
@@ -186,7 +209,7 @@ struct ACEDiTTower {
                 q.transposed(0, 2, 1, 3))
     }
 
-    func callAsFunction(_ sequence: MLXArray, audioStart: Int = 0) throws -> MLXArray {
+    func callAsFunction(_ sequence: MLXArray, audioStart: Int = 0, staged: Bool = false) throws -> MLXArray {
         var x = sequence.expandedDimensions(axis: 0)
         let length = sequence.dim(0)
         let reverse = MLXArray((0..<length).reversed().map(Int32.init))
@@ -196,7 +219,7 @@ struct ACEDiTTower {
             var update: MLXArray
             let query: MLXArray
             if weights["self_attn.q_proj.weight"] != nil {
-                (update, query) = attention(input, weights)
+                (update, query) = try attention(input, weights)
             } else if bidirectional && !index.isMultiple(of: 2) {
                 let (value, reversedQuery) = recurrent(input.take(reverse, axis: 1), weights)
                 update = value.take(reverse, axis: 1)
@@ -218,6 +241,9 @@ struct ACEDiTTower {
             let gates = silu(matmul(hidden, weights["mlp.gate_proj.weight"]!.T))
             let up = matmul(hidden, weights["mlp.up_proj.weight"]!.T)
             x = x + matmul(gates * up, weights["mlp.down_proj.weight"]!.T)
+            // Keep the full context and math intact while bounding the lazy
+            // graph for long songs. Do not keep multiple layers in flight.
+            if staged && length > 1024 { try checkedEval(x) }
         }
         return rms(x, norm)[0]
     }

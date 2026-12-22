@@ -843,6 +843,20 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         }
     }
 
+    /// Roll back the tail of a multi-token update. updateConcat stores
+    /// the window in temporal order and retains the previous maxSize - 1
+    /// entries. Moving only the cursor would recycle rejected keys on wrap.
+    public func discardSpeculativeSuffix(_ n: Int) {
+        guard n > 0, let keys, let values, idx == keys.dim(2),
+              n < idx, keep == 0 else { return }
+        let end = idx - n
+        let start = max(0, end - maxCacheSize)
+        self.keys = keys[.ellipsis, start..<end, 0...]
+        self.values = values[.ellipsis, start..<end, 0...]
+        offset -= n
+        idx = end - start
+    }
+
     public override var isTrimmable: Bool {
         return offset < maxCacheSize
     }
