@@ -150,6 +150,10 @@ private final class V41TensorReader {
             file = existing
         } else {
             file = try FileHandle(forReadingFrom: tensor.url)
+            // The dense weights and expert banks are read once into Metal storage.
+            // Keeping hundreds of GiB in the file cache can compress the live banks
+            // during loading. Engram uses separate, cacheable descriptors.
+            _ = fcntl(file.fileDescriptor, F_NOCACHE, 1)
             files[tensor.url] = file
         }
         var done = 0
@@ -206,9 +210,17 @@ private final class V41TensorReader {
             }
         }
         reads.sort { $0.tensor.offset < $1.tensor.offset }
-        for (tensor, projection, expert) in reads {
+        for (i, entry) in reads.enumerated() {
+            if i.isMultiple(of: 48) { try Task.checkCancellation() }
+            let (tensor, projection, expert) = entry
             let dest = buffers[projection].baseAddress!.advanced(by: bytes * expert)
             try read(tensor, into: dest)
+        }
+        // On a warm cache F_NOCACHE alone can leave a second copy of
+        // hundreds of GiB resident. The packed buffers now own these bytes.
+        for (url, entries) in Dictionary(grouping: reads, by: { $0.tensor.url }) {
+            guard let file = files[url] else { continue }
+            V41ExpertCache.discard(entries.map { $0.tensor }, file: file)
         }
         return zip(buffers, projections).map { buffer, projection in
             let (_, rows, cols) = projection
@@ -218,6 +230,37 @@ private final class V41TensorReader {
             }
             return MLXArray(ptr, [384, rows, cols / 8], type: UInt32.self)
         }
+    }
+}
+
+/// Best-effort eviction of clean file pages after reading an expert bank.
+/// Only coalesce adjacent ranges from one shard. Never invalidate a partial
+/// page shared with other tensors or touch the sparse Engram tables.
+enum V41ExpertCache {
+    static func discard(_ tensors: [V41ShardIndex.Tensor], file: FileHandle) {
+        guard let first = tensors.first else { return }
+        let page = UInt64(getpagesize())
+        func release(_ start: UInt64, _ end: UInt64) {
+            let aligned = (start + page - 1) / page * page
+            let limit = end / page * page
+            guard limit > aligned else { return }
+            let size = Int(limit - aligned)
+            guard let address = mmap(nil, size, PROT_READ, MAP_SHARED, file.fileDescriptor,
+                                     off_t(aligned)), address != MAP_FAILED else { return }
+            defer { munmap(address, size) }
+            _ = msync(address, size, MS_INVALIDATE)
+        }
+
+        var start = first.offset
+        var end = start + UInt64(first.size)
+        for tensor in tensors.dropFirst() {
+            if tensor.offset != end {
+                release(start, end)
+                start = tensor.offset
+            }
+            end = tensor.offset + UInt64(tensor.size)
+        }
+        release(start, end)
     }
 }
 

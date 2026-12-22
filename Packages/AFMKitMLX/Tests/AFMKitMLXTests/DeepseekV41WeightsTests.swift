@@ -1,9 +1,33 @@
+import Darwin
 import Foundation
 import MLX
 import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41WeightsTests: XCTestCase {
+    func testExpertCacheDiscardPreservesShardAndHandlesPartialPagesAndGaps() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let page = Int(getpagesize())
+        let original = Data((0..<(page * 8)).map { UInt8(truncatingIfNeeded: $0) })
+        try original.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        func tensor(_ start: Int, _ end: Int) -> V41ShardIndex.Tensor {
+            V41ShardIndex.Tensor(url: url, offset: UInt64(start), size: end - start,
+                                 shape: [end - start], dtype: "I8")
+        }
+        V41ExpertCache.discard([], file: handle)
+        for _ in 0..<2 {
+            V41ExpertCache.discard([
+                tensor(11, page + 40), tensor(page + 40, 3 * page + 1),
+                tensor(4 * page + 1, 4 * page + 2), tensor(6 * page, 8 * page)
+            ], file: handle)
+            XCTAssertEqual(try handle.offset(), 0)
+            XCTAssertEqual(try Data(contentsOf: url), original)
+        }
+    }
+
     func testHeadMatchesFP32AccumulationWithBF16Weights() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let width = 5120
