@@ -304,6 +304,25 @@ final class V41Weights {
             value.eval()
             dense[name] = value
         }
+        // Each pair consumes exactly the same rounded activation. Stack
+        // their packed rows and matching scale rows once, without requantizing.
+        for layer in layout.layers.indices {
+            let root = "layers.\(layer)."
+            for (first, second, pair) in [
+                ("attn.wq_a", "attn.wkv", "attn.qkv"),
+                ("ffn.shared_experts.w1", "ffn.shared_experts.w3", "ffn.shared_experts.gate_up")
+            ] {
+                for suffix in [".weight", ".scale"] {
+                    guard let a = dense.removeValue(forKey: root + first + suffix),
+                          let b = dense.removeValue(forKey: root + second + suffix) else {
+                        throw V41ShardIndex.Invalid("missing paired projection at layer \(layer)")
+                    }
+                    let packed = concatenated([a, b], axis: 0)
+                    packed.eval()
+                    dense[root + pair + suffix] = packed
+                }
+            }
+        }
         self.dense = dense
         var experts = [[Projection]]()
         for layer in layout.layers.indices {
@@ -364,8 +383,9 @@ final class V41Weights {
         inputNames: ["gate", "up", "scores"], outputNames: ["y"],
         source: """
             uint i = thread_position_in_grid.x;
-            float g = metal::min(float(gate[i]), 10.0f);
-            float u = metal::clamp(float(up[i]), -10.0f, 10.0f);
+            uint j = Paired ? i + (i / Width) * Width : i;
+            float g = metal::min(float(gate[j]), 10.0f);
+            float u = metal::clamp(float(up[Paired ? j + Width : j]), -10.0f, 10.0f);
             float s = 1.0f / (1.0f + metal::exp(metal::abs(g)));
             float product = (g * (g < 0.0f ? s : 1.0f - s)) * u;
             if (Routed) product *= float(scores[i / Width]);
@@ -374,15 +394,18 @@ final class V41Weights {
             """
     )
 
-    static func expertHidden(_ gate: MLXArray, _ up: MLXArray, scores: MLXArray? = nil) -> MLXArray {
-        let width = gate.dim(-1)
-        precondition(width.isMultiple(of: 32) && gate.shape == up.shape)
-        if let scores { precondition(scores.size == gate.size / width) }
+    static func expertHidden(_ gate: MLXArray, _ up: MLXArray? = nil, scores: MLXArray? = nil) -> MLXArray {
+        let width = up == nil ? gate.dim(-1) / 2 : gate.dim(-1)
+        let count = up == nil ? gate.size / 2 : gate.size
+        let shape = Array(gate.shape.dropLast()) + [width]
+        precondition(width.isMultiple(of: 32) && gate.dim(-1) == width * (up == nil ? 2 : 1))
+        if let up { precondition(up.shape == gate.shape) }
+        if let scores { precondition(scores.size == count / width) }
         return expertActivation(
-            [gate, up, scores ?? gate],
-            template: [("Out", DType.bfloat16), ("Width", width), ("Routed", scores != nil)],
-            grid: (gate.size, 1, 1), threadGroup: (min(256, gate.size), 1, 1),
-            outputShapes: [gate.shape], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+            [gate, up ?? gate, scores ?? gate],
+            template: [("Out", DType.bfloat16), ("Width", width), ("Routed", scores != nil), ("Paired", up == nil)],
+            grid: (count, 1, 1), threadGroup: (min(256, count), 1, 1),
+            outputShapes: [shape], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
     /// One SIMD group per vocabulary entry. Read the original BF16 weights
@@ -494,6 +517,27 @@ final class V41Weights {
         return (g * sigmoid(g)) * u
     }
 
+    /// Accumulate the six routed outputs in FP32 before adding the
+    /// shared expert. Avoid two full-size cast buffers and a reduction.
+    private static let combineExperts = MLXFast.metalKernel(
+        name: "afm_v41_combine_experts",
+        inputNames: ["routed", "shared"], outputNames: ["out"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            uint start = (i / Width) * (6 * Width) + i % Width;
+            float sum = 0;
+            for (uint j = 0; j < 6; ++j) sum += float(routed[start + j * Width]);
+            out[i] = bfloat(sum + float(shared[i]));
+            """)
+
+    static func combine(_ routed: MLXArray, shared: MLXArray) -> MLXArray {
+        precondition(routed.size == shared.size * 6)
+        return combineExperts(
+            [routed, shared], template: [("Width", shared.dim(-1))], grid: (shared.size, 1, 1),
+            threadGroup: (min(256, shared.size), 1, 1), outputShapes: [shared.shape],
+            outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+
     func moe(_ x: MLXArray, layer: Int) -> MLXArray {
         let p = "layers.\(layer).ffn."
         let logits = linear(x.asType(.float32), p + "gate")
@@ -522,15 +566,10 @@ final class V41Weights {
         let hidden = Self.expertHidden(gate, up, scores: factors)
         var routed = projections[1](hidden, selected, sorted: sorted)
         if let inverse { routed = routed[inverse] }
-        let sum = routed.reshaped(-1, 6, 5120).asType(.float32).sum(axis: 1)
         let shared = p + "shared_experts."
-        func sharedProjection(_ name: String) -> MLXArray {
-            Self.projectRounded(rounded, weight: self[shared + name + ".weight"],
-                                scale: self[shared + name + ".scale"])
-        }
-        let sharedHidden = Self.expertHidden(sharedProjection("w1"), sharedProjection("w3"))
+        let sharedHidden = Self.expertHidden(linearRounded(rounded, shared + "gate_up"))
         let sharedOutput = Self.projectRounded(sharedHidden, weight: self[shared + "w2.weight"],
                                                scale: self[shared + "w2.scale"])
-        return (sum + sharedOutput.asType(.float32)).asType(.bfloat16)
+        return Self.combine(routed, shared: sharedOutput)
     }
 }

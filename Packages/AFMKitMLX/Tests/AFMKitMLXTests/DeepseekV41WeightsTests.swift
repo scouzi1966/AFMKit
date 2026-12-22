@@ -47,6 +47,8 @@ final class DeepseekV41WeightsTests: XCTestCase {
             XCTAssertEqual(actual.shape, shape)
             let rounded = V41Weights.fp8(expected.asType(.bfloat16))
             XCTAssertTrue((actual .== rounded).all().item(Bool.self))
+            let paired = V41Weights.expertHidden(concatenated([gate, up], axis: -1), scores: scores)
+            XCTAssertTrue((paired .== rounded).all().item(Bool.self))
         }
     }
 
@@ -66,6 +68,18 @@ final class DeepseekV41WeightsTests: XCTestCase {
         }
         let tied = V41Weights.route(.zeros([1, 384]), bias: .zeros([384]))
         XCTAssertEqual(tied.ids.asArray(Int.self), [0, 1, 2, 3, 4, 5])
+    }
+
+    func testCombineExpertsKeepsFP32SumUntilAfterSharedExpert() {
+        let rows = 3
+        let values = arange(rows * 6 * 5120).asType(.float32) % 1021 - 509
+        let routed = values.asType(.bfloat16).reshaped(rows, 6, 1, 5120)
+        let shared = MLXArray.ones([rows, 5120], dtype: .bfloat16) * 7
+        let sum = routed.reshaped(rows, 6, 5120).asType(.float32).sum(axis: 1)
+        let expected = (sum + shared.asType(.float32)).asType(.bfloat16)
+        let result = V41Weights.combine(routed, shared: shared)
+        XCTAssertEqual(result.shape, [rows, 5120])
+        XCTAssertTrue((result .== expected).all().item(Bool.self))
     }
 
     func testCollapsePreservesEachTokensResidualMix() throws {

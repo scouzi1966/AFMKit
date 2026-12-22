@@ -57,12 +57,22 @@ final class DeepseekV41Model: Module, LanguageModel {
         self.weights = weights
         self.engram = engram
         super.init()
-        decodeFFN = weights.layout.layers.indices.map { layer in
-            MLX.compile { [unowned self] (v: [MLXArray]) -> [MLXArray] in
+        for (layer, config) in weights.layout.layers.enumerated() {
+            let yarn = config.compressionRatio != 0
+            decodeInput.append(MLX.compile { [unowned self] (v: [MLXArray]) -> [MLXArray] in
+                let input = self.attentionInput(v[0], pre: v[1], layer: layer)
+                let mix = self.mix(v[0], prefix: "layers.\(layer).hc_attn")
+                let qkv = V41Projections.project(input, layer: layer, position: v[2],
+                    frequencies: yarn ? v[3] : nil, weights: self.weights)
+                return [input, mix.pre, mix.post, mix.comb, qkv.latent, qkv.query, qkv.kv]
+            })
+            decodeFFN.append(MLX.compile { [unowned self] (v: [MLXArray]) -> [MLXArray] in
+                let attention = V41Projections.output(v[1], layer: layer, position: v[5],
+                    frequencies: yarn ? v[6] : nil, weights: self.weights)
                 let (output, pre) = self.feedForward(
-                    layer: layer, streams: v[0], attention: v[1], mix: (v[2], v[3], v[4]))
+                    layer: layer, streams: v[0], attention: attention, mix: (v[2], v[3], v[4]))
                 return [output, pre]
-            }
+            })
         }
     }
 
@@ -170,9 +180,15 @@ final class DeepseekV41Model: Module, LanguageModel {
             outputShapes: [[rows, width]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
-    /// The feed-forward graph has a fixed shape for a single token. Compile
-    /// it once per layer, keeping all sequence-dependent inputs explicit.
+    /// Trace the two fixed-shape parts of each layer once per model. The
+    /// position is an input, and the variable-size KV caches stay outside.
+    private var decodeInput = [@Sendable ([MLXArray]) -> [MLXArray]]()
     private var decodeFFN = [@Sendable ([MLXArray]) -> [MLXArray]]()
+
+    private func attentionInput(_ streams: MLXArray, pre: MLXArray, layer: Int) -> MLXArray {
+        MLXFast.rmsNorm(Self.collapse(streams, pre),
+            weight: weights["layers.\(layer).attn_norm.weight"], eps: Self.epsilon)
+    }
 
     private func feedForward(
         layer: Int, streams: MLXArray, attention: MLXArray,
@@ -198,31 +214,40 @@ final class DeepseekV41Model: Module, LanguageModel {
         let embedding = weights["embed.weight"].take(MLXArray(ids), axis: 0)
         var streams = broadcast(embedding.expandedDimensions(axis: 1), to: [ids.count, 4, Self.width])
         var pre = broadcast(identity, to: [ids.count, 4])
+        let position = MLXArray(Int32(sequence.offset))
+        let frequencies = sequence.attention.frequencies
         var previous: MLXArray?
         for (i, layer) in weights.layout.layers.enumerated() {
             let key = "layers.\(i)."
             if layer.engram != nil {
                 streams = try engram.apply(streams, layer: i, tokens: ids, history: sequence.history)
             }
-            let input = MLXFast.rmsNorm(Self.collapse(streams, pre), weight: weights[key + "attn_norm.weight"],
-                                        eps: Self.epsilon)
-            if encoderOnly && i == 20 {
-                // Every prefix token contributes to the decoder's shared KV
-                // and index. Queries and local windows start in the tail.
-                sequence.attention.compress(input, layer: i, ratio: layer.compressionRatio,
-                                            offset: sequence.offset, weights: weights)
-                break
-            }
-            // Unlike V4, each sublayer computes the *next* sublayer's pre-mix.
-            let attnMix = mix(streams, prefix: key + "hc_attn")
-            let attention = v41Attention(input, layer: i, offset: sequence.offset,
-                                         weights: weights, cache: sequence.attention)
-            // Intermediate prefill chunks only need the final attention state.
-            if !logits && i == weights.layout.layers.count - 1 { break }
-            if ids.count == 1 {
-                let output = decodeFFN[i]([streams, attention, attnMix.pre, attnMix.post, attnMix.comb])
+            if ids.count == 1 && logits {
+                let v = decodeInput[i]([streams, pre, position, frequencies])
+                let qkv = V41Projections(latent: v[4], query: v[5], kv: v[6])
+                let values = qkv.attend(v[0], layer: i, offset: sequence.offset,
+                                        weights: weights, cache: sequence.attention)
+                let output = decodeFFN[i]([streams, values, v[1], v[2], v[3], position, frequencies])
                 (streams, pre) = (output[0], output[1])
             } else {
+                let input = attentionInput(streams, pre: pre, layer: i)
+                if encoderOnly && i == 20 {
+                    // Every prefix token contributes to the decoder's shared KV
+                    // and index. Queries and local windows start in the tail.
+                    sequence.attention.compress(input, layer: i, ratio: layer.compressionRatio,
+                                                offset: sequence.offset, weights: weights)
+                    break
+                }
+                let freqs = layer.compressionRatio == 0 ? nil : frequencies
+                // Unlike V4, each sublayer computes the *next* sublayer's pre-mix.
+                let attnMix = mix(streams, prefix: key + "hc_attn")
+                let qkv = V41Projections.project(input, layer: i, position: position,
+                                                frequencies: freqs, weights: weights)
+                let values = qkv.attend(input, layer: i, offset: sequence.offset,
+                                        weights: weights, cache: sequence.attention)
+                if !logits && i == weights.layout.layers.count - 1 { break }
+                let attention = V41Projections.output(values, layer: i, position: position,
+                                                      frequencies: freqs, weights: weights)
                 (streams, pre) = feedForward(layer: i, streams: streams, attention: attention, mix: attnMix)
             }
             if ids.count >= 256 {

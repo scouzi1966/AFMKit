@@ -15,7 +15,7 @@ final class V41AttentionCache {
     fileprivate var selection: V41AttentionMath.Memory?
     fileprivate var candidates: MLXArray?
 
-    fileprivate let frequencies = 1 / DeepseekV4Math.yarnInvFreq(
+    let frequencies = 1 / DeepseekV4Math.yarnInvFreq(
         dim: 64, base: 160_000, maxPos: 0, origMaxPos: 65_536,
         factor: 16, betaFast: 32, betaSlow: 1)
 
@@ -129,10 +129,18 @@ enum V41AttentionMath {
         _ x: MLXArray, offset: Int, frequencies: MLXArray?,
         stride: Int = 1, inverse: Bool = false, roundFP8: Bool = false
     ) -> MLXArray {
+        rotate(x, position: MLXArray(Int32(offset)), frequencies: frequencies,
+               stride: stride, inverse: inverse, roundFP8: roundFP8)
+    }
+
+    static func rotate(
+        _ x: MLXArray, position: MLXArray, frequencies: MLXArray?,
+        stride: Int = 1, inverse: Bool = false, roundFP8: Bool = false
+    ) -> MLXArray {
         let width = x.dim(-1)
         precondition(width >= 64 && width.isMultiple(of: 32))
         return rotary(
-            [x, frequencies ?? x, MLXArray(Int32(offset))],
+            [x, frequencies ?? x, position],
             template: [("Out", x.dtype), ("Width", width), ("TokenSize", x.size / x.dim(0)),
                        ("Yarn", frequencies != nil), ("Stride", stride), ("Inverse", inverse),
                        ("RoundFP8", roundFP8)],
@@ -301,40 +309,56 @@ extension V41AttentionCache {
     }
 }
 
-/// One text-backbone attention block. Call in ascending layer order for
-/// each chunk. Inputs and outputs are [token count, 5120].
-func v41Attention(
-    _ x: MLXArray, layer: Int, offset: Int, weights: V41Weights, cache: V41AttentionCache
-) -> MLXArray {
-    let layout = weights.layout.layers[layer]
-    let prefix = "layers.\(layer).attn"
-    let length = x.dim(0)
-    let frequencies = layout.compressionRatio == 0 ? nil : cache.frequencies
-    func rotate(_ values: MLXArray, inverse: Bool = false, rounded: Bool = false) -> MLXArray {
-        V41AttentionMath.rotate(values, offset: offset, frequencies: frequencies,
-                                inverse: inverse, roundFP8: rounded)
+/// Only the middle of the attention block mutates the request cache.
+/// The fixed-shape projections on either side can be traced independently.
+struct V41Projections {
+    let latent: MLXArray
+    let query: MLXArray
+    let kv: MLXArray
+
+    static func project(
+        _ x: MLXArray, layer: Int, position: MLXArray, frequencies: MLXArray?, weights: V41Weights
+    ) -> V41Projections {
+        let prefix = "layers.\(layer).attn"
+        let pair = weights.linear(x, "\(prefix).qkv")
+        let qr = MLXFast.rmsNorm(
+            pair[.ellipsis, ..<1280], weight: weights["\(prefix).q_norm.weight"], eps: 1e-20)
+        let q = weights.linear(qr, "\(prefix).wq_b").reshaped(x.dim(0), 64, 512)
+        let kv = MLXFast.rmsNorm(
+            pair[.ellipsis, 1280...], weight: weights["\(prefix).kv_norm.weight"], eps: 1e-20)
+        return V41Projections(
+            latent: qr,
+            query: V41AttentionMath.rotate(q, position: position, frequencies: frequencies),
+            kv: V41AttentionMath.rotate(kv, position: position, frequencies: frequencies, roundFP8: true))
     }
 
-    let rounded = V41Weights.fp8(x)
-    let qr = MLXFast.rmsNorm(
-        weights.linearRounded(rounded, "\(prefix).wq_a"), weight: weights["\(prefix).q_norm.weight"], eps: 1e-20)
-    let query = rotate(weights.linear(qr, "\(prefix).wq_b").reshaped(length, 64, 512))
-    let kv = MLXFast.rmsNorm(
-        weights.linearRounded(rounded, "\(prefix).wkv"), weight: weights["\(prefix).kv_norm.weight"], eps: 1e-20)
-    let window = cache.appendWindow(rotate(kv, rounded: true), layer: layer)
-    if let source = layout.compressedKVSource {
-        if layer == source {
-            cache.compress(x, layer: layer, ratio: layout.compressionRatio, offset: offset, weights: weights)
+    func attend(
+        _ x: MLXArray, layer: Int, offset: Int, weights: V41Weights, cache: V41AttentionCache
+    ) -> MLXArray {
+        let layout = weights.layout.layers[layer]
+        let window = cache.appendWindow(kv, layer: layer)
+        if let source = layout.compressedKVSource {
+            if layer == source {
+                cache.compress(x, layer: layer, ratio: layout.compressionRatio, offset: offset, weights: weights)
+            }
+            if layout.indexSource == layer {
+                cache.updateSelection(
+                    x, qr: latent, layer: layer, source: source, offset: offset, layout: layout, weights: weights)
+            }
         }
-        if layout.indexSource == layer {
-            cache.updateSelection(
-                x, qr: qr, layer: layer, source: source, offset: offset, layout: layout, weights: weights)
-        }
+        return V41AttentionMath.attend(
+            query, local: window, shared: layout.compressedKVSource == nil ? nil : cache.selection,
+            sinks: weights["layers.\(layer).attn.attn_sink"])
     }
-    let output = V41AttentionMath.attend(
-        query, local: window, shared: layout.compressedKVSource == nil ? nil : cache.selection,
-        sinks: weights["\(prefix).attn_sink"])
-    let groups = rotate(output, inverse: true, rounded: true).reshaped(length, 8, 4096)
-    let projected = weights.linearRounded(groups, "\(prefix).wo_a").reshaped(length, 8192)
-    return weights.linear(projected, "\(prefix).wo_b")
+
+    static func output(
+        _ value: MLXArray, layer: Int, position: MLXArray, frequencies: MLXArray?, weights: V41Weights
+    ) -> MLXArray {
+        let prefix = "layers.\(layer).attn"
+        let groups = V41AttentionMath.rotate(
+            value, position: position, frequencies: frequencies, inverse: true, roundFP8: true
+        ).reshaped(value.dim(0), 8, 4096)
+        let projected = weights.linearRounded(groups, "\(prefix).wo_a").reshaped(value.dim(0), 8192)
+        return weights.linear(projected, "\(prefix).wo_b")
+    }
 }
