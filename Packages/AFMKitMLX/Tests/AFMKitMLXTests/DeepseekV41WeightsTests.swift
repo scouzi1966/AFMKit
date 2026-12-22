@@ -1,0 +1,134 @@
+import Foundation
+import MLX
+import XCTest
+@testable import AFMKitMLX
+
+final class DeepseekV41WeightsTests: XCTestCase {
+    func testHeadMatchesFP32AccumulationWithBF16Weights() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let width = 5120
+        let x = (arange(width).asType(.float32) % 19 - 9) / 16
+        let weight = ((arange(17 * width).asType(.float32) % 31 - 15) / 32)
+            .asType(.bfloat16).reshaped(17, width)
+        let actual = V41Weights.projectHead(x, weight: weight)
+        let expected = matmul(weight.asType(.float32), x)
+        XCTAssertEqual(actual.dtype, .float32)
+        XCTAssertEqual(actual.shape, [1, 1, 17])
+        XCTAssertEqual(actual.asArray(Float.self), expected.asArray(Float.self))
+        XCTAssertFalse(allClose(actual, actual.asType(.bfloat16).asType(.float32)).item(Bool.self))
+    }
+
+    private func fixture(end: Int = 4) throws -> Data {
+        let metadata: [String: Any] = [
+            "layers.1.engram.embed.weight": [
+                "dtype": "F8_E4M3", "shape": [1, 4], "data_offsets": [0, end]
+            ]
+        ]
+        let json = try JSONSerialization.data(withJSONObject: metadata)
+        var length = UInt64(json.count).littleEndian
+        var data = withUnsafeBytes(of: &length) { Data($0) }
+        data.append(json)
+        data.append(contentsOf: [1, 2, 3, 4])
+        return data
+    }
+
+    func testIndexUsesAbsoluteFileOffsetsAndRejectsDuplicateAndTruncatedTensors() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = directory.appendingPathComponent("part1.safetensors")
+        let second = directory.appendingPathComponent("part2.safetensors")
+        let data = try fixture()
+        try data.write(to: first)
+        let index = try V41ShardIndex(directory: directory)
+        let tensor = try index.tensor("layers.1.engram.embed.weight")
+        XCTAssertEqual(tensor.offset, UInt64(data.count - 4))
+        XCTAssertEqual(tensor.size, 4)
+        XCTAssertEqual(tensor.shape, [1, 4])
+        XCTAssertEqual(tensor.dtype, "F8_E4M3")
+        XCTAssertThrowsError(try index.tensor("layers.1.engram.embed.scale"))
+        try data.write(to: second)
+        XCTAssertThrowsError(try V41ShardIndex(directory: directory))
+        try FileManager.default.removeItem(at: second)
+        try fixture(end: 5).write(to: first)
+        XCTAssertThrowsError(try V41ShardIndex(directory: directory))
+        try Data([0, 0, 0]).write(to: first)
+        XCTAssertThrowsError(try V41ShardIndex(directory: directory))
+    }
+
+    func testFP8UsesIndependentBlocksAndRoundsHalfwayCasesToEven() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // 448 makes the first block's scale 1. 449 in the second block
+        // doubles it, so the subnormal spacing doubles from 2^-9 to 2^-8.
+        var x = [Float](repeating: 0, count: 64)
+        x[0] = 448
+        x[1] = 1.0625
+        x[2] = -1.1875
+        x[3] = 1.0 / 512
+        x[32] = 449
+        x[33] = 1.0 / 512
+        x[34] = 3.0 / 512
+        let y = V41Weights.fp8(MLXArray(x, [2, 32])).asArray(Float.self)
+        XCTAssertEqual(y[0], 448)
+        XCTAssertEqual(y[1], 1)
+        XCTAssertEqual(y[2], -1.25)
+        XCTAssertEqual(y[3], 1.0 / 512)
+        XCTAssertEqual(y[32], 448)
+        XCTAssertEqual(y[33], 0)
+        XCTAssertEqual(y[34], 4.0 / 512)
+    }
+
+    func testFP8GroupedProjectionKeepsRowsAndGroupsSeparate() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // E4M3 0x38 encodes +1. The second group's scale is twice the first.
+        let weight = MLXArray([UInt32](repeating: 0x38383838, count: 2 * 128 * 32), [2, 128, 32])
+        let scales = MLXArray([UInt8](repeating: 127, count: 512) +
+                              [UInt8](repeating: 128, count: 512), [2, 128, 4])
+        let input = MLXArray([Float](repeating: 1, count: 256) +
+                             [Float](repeating: 3, count: 256), [2, 2, 128]).asType(.bfloat16)
+        let out = V41Weights.projectFP8(input, weight: weight, scale: scales)
+        XCTAssertEqual(out.shape, [2, 2, 128])
+        XCTAssertEqual(out.dtype, .bfloat16)
+        XCTAssertEqual(out[.ellipsis, 0].asType(.float32).asArray(Float.self), [128, 256, 384, 768])
+    }
+
+    func testMXFP4ExpertGatherSupportsUnsortedAndSortedRoutes() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // E2M1 0x2 and 0x4 encode +1 and +2. The first input has two routes.
+        let weight = MLXArray([UInt32](repeating: 0x22222222, count: 128 * 16) +
+                              [UInt32](repeating: 0x44444444, count: 128 * 16), [2, 128, 16])
+        let scales = MLXArray([UInt8](repeating: 127, count: 2 * 128 * 4), [2, 128, 4])
+        let bank = V41Weights.Projection(weight: weight, scales: scales)
+        let x = MLXArray.ones([1, 1, 1, 128], dtype: .bfloat16)
+        let decode = bank(x, MLXArray([1, 0], [1, 2]), sorted: false)
+        XCTAssertEqual(decode.shape, [1, 2, 1, 128])
+        XCTAssertEqual(decode[.ellipsis, 0].asType(.float32).asArray(Float.self), [256, 128])
+        let prompt = MLXArray.ones([64, 1, 128], dtype: .bfloat16)
+        let ids = MLXArray([Int](repeating: 0, count: 32) + [Int](repeating: 1, count: 32))
+        let prefill = bank(prompt, ids, sorted: true)
+        XCTAssertEqual(prefill.shape, [64, 1, 128])
+        XCTAssertEqual(prefill[.ellipsis, 0].asType(.float32).asArray(Float.self),
+                       [Float](repeating: 128, count: 32) + [Float](repeating: 256, count: 32))
+    }
+
+    func testGateBiasOnlyAffectsExpertSelection() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let logits = MLXArray.zeros([1, 8], dtype: .float32)
+        let bias = MLXArray([Float(-1), 10, 6, -2, 3, 2, 1, 4])
+        let (ids, scores) = V41Weights.route(logits, bias: bias)
+        XCTAssertEqual(ids.asArray(Int.self).sorted(), [1, 2, 4, 5, 6, 7])
+        for score in scores.asArray(Float.self) {
+            XCTAssertEqual(score, 0.25, accuracy: 1e-6)
+        }
+    }
+
+    func testClampedSwiGLUOnlyCapsGateFromAbove() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let gate = MLXArray([Float(-20), 20, 20])
+        let up = MLXArray([Float(20), 20, -20])
+        let output = V41Weights.swiglu(gate, up).asArray(Float.self)
+        XCTAssertEqual(output[0], -200 / (1 + exp(Float(20))), accuracy: 1e-8)
+        XCTAssertEqual(output[1], 100 / (1 + exp(Float(-10))), accuracy: 1e-4)
+        XCTAssertEqual(output[2], -output[1], accuracy: 1e-4)
+    }
+}

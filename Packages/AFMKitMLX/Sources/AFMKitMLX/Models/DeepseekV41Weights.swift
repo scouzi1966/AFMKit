@@ -1,0 +1,414 @@
+import Darwin
+import Foundation
+import MLX
+
+/// Metadata-only pass over the original DeepSeek shards. In particular, the
+/// 98 GB Engram embedding tensors must never be materialized by MLX.
+struct V41ShardIndex {
+    struct Tensor {
+        let url: URL
+        let offset: UInt64
+        let size: Int
+        let shape: [Int]
+        let dtype: String
+    }
+
+    struct Invalid: LocalizedError {
+        let detail: String
+        init(_ detail: String) { self.detail = detail }
+        var errorDescription: String? { "DeepSeek V4.1 checkpoint: \(detail)" }
+    }
+
+    private let tensors: [String: Tensor]
+
+    init(directory: URL) throws {
+        let paths = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "safetensors" }.sorted { $0.path < $1.path }
+        var entries = [String: Tensor]()
+        for path in paths {
+            let file = try FileHandle(forReadingFrom: path)
+            defer { try? file.close() }
+            let fileSize = try file.seekToEnd()
+            try file.seek(toOffset: 0)
+            guard let prefix = try file.read(upToCount: 8), prefix.count == 8 else {
+                throw Invalid("missing header in \(path.lastPathComponent)")
+            }
+            let length = prefix.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+            guard length > 0, length <= 100_000_000, length <= fileSize - 8,
+                  let data = try file.read(upToCount: Int(length)), data.count == length,
+                  let header = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw Invalid("invalid header in \(path.lastPathComponent)")
+            }
+            let base = length + 8
+            for (name, item) in header where name.hasPrefix("layers.") ||
+                ["embed.weight", "head.weight", "norm.weight"].contains(name) {
+                guard entries[name] == nil,
+                      let metadata = item as? [String: Any],
+                      let dtype = metadata["dtype"] as? String,
+                      let shape = metadata["shape"] as? [Int],
+                      let offsets = metadata["data_offsets"] as? [Int],
+                      offsets.count == 2, offsets[0] >= 0, offsets[1] > offsets[0],
+                      UInt64(offsets[1]) <= fileSize - base else {
+                    throw Invalid("duplicate or invalid tensor \(name) in \(path.lastPathComponent)")
+                }
+                entries[name] = Tensor(
+                    url: path, offset: base + UInt64(offsets[0]), size: offsets[1] - offsets[0],
+                    shape: shape, dtype: dtype)
+            }
+        }
+        tensors = entries
+    }
+
+    func tensor(_ name: String) throws -> Tensor {
+        guard let tensor = tensors[name] else { throw Invalid("missing \(name)") }
+        return tensor
+    }
+
+    /// This backend is specialized for the Flash backbone. Reject incompatible
+    /// shapes and truncated shards before allocating any of the expert banks.
+    func validate(layout: AFMDeepseekV41Layout) throws -> [String] {
+        var dense = [String]()
+        func require(_ name: String, _ shape: [Int], _ dtype: String = "BF16") throws {
+            let t = try tensor(name)
+            let elementBytes = dtype == "BF16" ? 2 : (dtype == "F32" ? 4 : 1)
+            guard t.dtype == dtype, t.shape == shape, t.size == shape.reduce(elementBytes, *) else {
+                throw Invalid("\(name) should be \(dtype) \(shape), found \(t.dtype) \(t.shape) (\(t.size) bytes)")
+            }
+            if !name.contains(".experts.") && !name.contains(".engram.embed.") {
+                dense.append(name)
+            }
+        }
+        func fp8(_ prefix: String, _ rows: Int, _ cols: Int) throws {
+            try require(prefix + ".weight", [rows, cols], "F8_E4M3")
+            try require(prefix + ".scale", [rows / 32, cols / 32], "F8_E8M0")
+        }
+        guard layout.layers.count == 40 else { throw Invalid("expected 40 Flash backbone layers") }
+        try require("embed.weight", [129280, 5120])
+        try require("head.weight", [129280, 5120])
+        try require("norm.weight", [5120])
+        for (i, layer) in layout.layers.enumerated() {
+            let p = "layers.\(i)."
+            for module in ["attn", "ffn"] {
+                try require(p + module + "_norm.weight", [5120])
+                try require(p + "hc_\(module)_fn", [24, 20480], "F32")
+                try require(p + "hc_\(module)_base", [24], "F32")
+                try require(p + "hc_\(module)_scale", [3], "F32")
+            }
+            try require(p + "attn.attn_sink", [64], "F32")
+            try require(p + "attn.q_norm.weight", [1280])
+            try require(p + "attn.kv_norm.weight", [512])
+            try fp8(p + "attn.wq_a", 1280, 5120)
+            try fp8(p + "attn.wq_b", 32768, 1280)
+            try fp8(p + "attn.wkv", 512, 5120)
+            try fp8(p + "attn.wo_a", 8192, 4096)
+            try fp8(p + "attn.wo_b", 5120, 8192)
+            if layer.compressedKVSource == i {
+                try require(p + "attn.compressor.norm.weight", [512])
+                try require(p + "attn.compressor.wkv.weight", [512, 5120])
+                if layer.compressionRatio > 1 {
+                    try require(p + "attn.compressor.wgate.weight", [512, 5120])
+                }
+                try require(p + "attn.indexer.wk.weight", [128, 512])
+                try require(p + "attn.indexer.k_norm.weight", [128])
+            }
+            if layer.indexSource == i {
+                try require(p + "attn.indexer.weights_proj.weight", [32, 5120])
+                try fp8(p + "attn.indexer.wq_b", 4096, 1280)
+            }
+            if let rows = layer.engramRows {
+                try require(p + "engram.embed.weight", [rows, 256], "F8_E4M3")
+                try require(p + "engram.embed.scale", [rows, 8], "F8_E8M0")
+                try require(p + "engram.q_weight", [4, 5120])
+                try require(p + "engram.k_weight", [4, 5120])
+                try fp8(p + "engram.wkv", 25600, 6144)
+            }
+            try require(p + "ffn.gate.bias", [384], "F32")
+            try require(p + "ffn.gate.weight", [384, 5120])
+            for (proj, rows, cols) in V41Weights.projections {
+                try fp8(p + "ffn.shared_experts." + proj, rows, cols)
+                for e in 0..<384 {
+                    let prefix = p + "ffn.experts.\(e)." + proj
+                    try require(prefix + ".weight", [rows, cols / 2], "I8")
+                    try require(prefix + ".scale", [rows, cols / 32], "F8_E8M0")
+                }
+            }
+        }
+        return dense
+    }
+}
+
+/// Reads directly into the destination slice. The original shard lays out the
+/// experts in lexicographic order. We read in file order and write in numeric
+/// order, so every gather uses the actual expert ID as its batch index.
+private final class V41TensorReader {
+    private var files = [URL: FileHandle]()
+
+    func read(_ tensor: V41ShardIndex.Tensor, into pointer: UnsafeMutableRawPointer) throws {
+        let file: FileHandle
+        if let existing = files[tensor.url] {
+            file = existing
+        } else {
+            file = try FileHandle(forReadingFrom: tensor.url)
+            files[tensor.url] = file
+        }
+        var done = 0
+        while done < tensor.size {
+            let count = Darwin.pread(
+                file.fileDescriptor, pointer.advanced(by: done), min(16 << 20, tensor.size - done),
+                off_t(tensor.offset) + off_t(done))
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else {
+                let reason = count < 0 ? String(cString: strerror(errno)) : "unexpected EOF"
+                throw V41ShardIndex.Invalid("\(tensor.url.lastPathComponent) at \(tensor.offset)+\(done): \(reason)")
+            }
+            done += count
+        }
+    }
+
+    func dense(_ tensor: V41ShardIndex.Tensor) throws -> MLXArray {
+        var shape = tensor.shape
+        let dtype: DType
+        switch tensor.dtype {
+        case "BF16": dtype = .bfloat16
+        case "F32": dtype = .float32
+        case "F8_E8M0": dtype = .uint8
+        case "F8_E4M3":
+            guard shape.count == 2, shape[1].isMultiple(of: 4) else {
+                throw V41ShardIndex.Invalid("invalid packed MXFP8 shape \(shape)")
+            }
+            shape[1] /= 4
+            dtype = .uint32
+        default: throw V41ShardIndex.Invalid("unsupported dense type \(tensor.dtype)")
+        }
+        guard !shape.isEmpty, shape.allSatisfy({ $0 > 0 && $0 <= Int(Int32.max) }),
+              shape.reduce(dtype.size, { $0 <= tensor.size / $1 ? $0 * $1 : 0 }) == tensor.size else {
+            throw V41ShardIndex.Invalid("invalid dense dimensions \(shape) for \(tensor.size) bytes")
+        }
+        var data = Data(count: tensor.size)
+        try data.withUnsafeMutableBytes { try read(tensor, into: $0.baseAddress!) }
+        return MLXArray(data, shape, dtype: dtype)
+    }
+
+    func banks(index: V41ShardIndex, layer: Int, scales: Bool) throws -> [MLXArray] {
+        let projections = V41Weights.projections
+        let suffix = scales ? "scale" : "weight"
+        let bytes = 5120 * 2304 / (scales ? 32 : 2)
+        let buffers = projections.map { _ in
+            UnsafeMutableRawBufferPointer.allocate(byteCount: 384 * bytes, alignment: 64)
+        }
+        defer { for buffer in buffers { buffer.deallocate() } }
+        var reads = [(tensor: V41ShardIndex.Tensor, projection: Int, expert: Int)]()
+        for (p, (name, _, _)) in projections.enumerated() {
+            for e in 0..<384 {
+                let tensor = try index.tensor("layers.\(layer).ffn.experts.\(e).\(name).\(suffix)")
+                reads.append((tensor, p, e))
+            }
+        }
+        reads.sort { $0.tensor.offset < $1.tensor.offset }
+        for (tensor, projection, expert) in reads {
+            let dest = buffers[projection].baseAddress!.advanced(by: bytes * expert)
+            try read(tensor, into: dest)
+        }
+        return zip(buffers, projections).map { buffer, projection in
+            let (_, rows, cols) = projection
+            let ptr = UnsafeRawBufferPointer(buffer)
+            if scales {
+                return MLXArray(ptr, [384, rows, cols / 32], type: UInt8.self)
+            }
+            return MLXArray(ptr, [384, rows, cols / 8], type: UInt32.self)
+        }
+    }
+}
+
+final class V41Weights {
+    fileprivate static let projections = [("w1", 2304, 5120), ("w2", 5120, 2304), ("w3", 2304, 5120)]
+    let layout: AFMDeepseekV41Layout
+    private let index: V41ShardIndex
+    private let dense: [String: MLXArray]
+    private let experts: [[Projection]]
+
+    struct Projection {
+        let weight: MLXArray
+        let scales: MLXArray
+
+        func callAsFunction(_ x: MLXArray, _ ids: MLXArray, sorted: Bool) -> MLXArray {
+            gatherQuantizedMM(x, weight, scales: scales, biases: nil, rhsIndices: ids,
+                              groupSize: 32, bits: 4, mode: .mxfp4, sortedIndices: sorted)
+        }
+    }
+
+    init(directory: URL, layout: AFMDeepseekV41Layout) throws {
+        self.layout = layout
+        let index = try V41ShardIndex(directory: directory)
+        let denseNames = try index.validate(layout: layout)
+        self.index = index
+        let reader = V41TensorReader()
+        var dense = [String: MLXArray]()
+        for name in denseNames {
+            let t = try index.tensor(name)
+            var value = try reader.dense(t)
+            if t.dtype == "F8_E8M0" {
+                // DeepSeek uses a 32x32 scale tile. MLX expects [row, K/32].
+                value = contiguous(repeated(value, count: 32, axis: 0))
+            }
+            if name.contains(".attn.wo_a.") {
+                value = value.reshaped(8, 1024, -1)
+            }
+            if name.hasSuffix(".gate.weight") {
+                value = value.asType(.float32)
+            }
+            value.eval()
+            dense[name] = value
+        }
+        self.dense = dense
+        var experts = [[Projection]]()
+        for layer in layout.layers.indices {
+            try Task.checkCancellation()
+            let scales = try reader.banks(index: index, layer: layer, scales: true)
+            let weights = try reader.banks(index: index, layer: layer, scales: false)
+            experts.append(zip(weights, scales).map { Projection(weight: $0, scales: $1) })
+            FileHandle.standardError.write(Data("[V4.1] loaded MXFP4 layer \(layer + 1)/\(layout.layers.count)\n".utf8))
+        }
+        self.experts = experts
+    }
+
+    func location(_ name: String) throws -> (url: URL, offset: UInt64, size: Int) {
+        let t = try index.tensor(name)
+        return (t.url, t.offset, t.size)
+    }
+
+    subscript(_ name: String) -> MLXArray {
+        // The complete Flash schema is validated before the first allocation.
+        guard let value = dense[name] else { preconditionFailure("Unknown V4.1 tensor \(name)") }
+        return value
+    }
+
+    /// E4M3FN round-trip with one power-of-two scale per SIMD group. The
+    /// smallest representable step is scale * 2^-9. For normal elements keep
+    /// three explicit mantissa bits and round ties to even.
+    private static let activation = MLXFast.metalKernel(
+        name: "afm_v41_activation_fp8",
+        inputNames: ["x"], outputNames: ["y"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            float v = float(x[i]);
+            float a = metal::max(simd_max(metal::abs(v)), 1.0e-4f);
+            float block = as_type<float>(as_type<uint>(a) & 0x7f800000u);
+            float scale = block * ((a > block * 1.75f) ? (1.0f / 128.0f) : (1.0f / 256.0f));
+            float exponent = as_type<float>(as_type<uint>(v) & 0x7f800000u);
+            float step = metal::max(exponent * 0.125f, scale * (1.0f / 512.0f));
+            y[i] = static_cast<Out>(metal::rint(v / step) * step);
+            """
+    )
+
+    static func fp8(_ x: MLXArray) -> MLXArray {
+        precondition(x.dim(-1).isMultiple(of: 32))
+        return activation(
+            [x], template: [("Out", x.dtype)], grid: (x.size, 1, 1),
+            threadGroup: (min(256, x.size), 1, 1), outputShapes: [x.shape], outputDTypes: [x.dtype],
+            cacheConfiguration: true)[0]
+    }
+
+    /// One SIMD group per vocabulary entry. Read the original BF16 weights
+    /// once without expanding a second 1.23 GiB per token. Keep FP32 logits.
+    private static let head = MLXFast.metalKernel(
+        name: "afm_v41_head",
+        inputNames: ["x", "weight"], outputNames: ["out"],
+        source: """
+            uint row = thread_position_in_grid.x / 32;
+            uint lane = thread_position_in_grid.x % 32;
+            auto input = reinterpret_cast<const device float4*>(x);
+            auto w = reinterpret_cast<const device bfloat4*>(weight) + row * 1280;
+            float4 accum = 0.0f;
+            for (uint i = lane; i < 1280; i += 32) {
+                accum = metal::fma(input[i], float4(w[i]), accum);
+            }
+            float total = simd_sum((accum.x + accum.y) + (accum.z + accum.w));
+            if (lane == 0) out[row] = total;
+            """
+    )
+
+    static func projectHead(_ x: MLXArray, weight: MLXArray) -> MLXArray {
+        precondition(x.size == 5120 && weight.ndim == 2 && weight.dim(1) == 5120 && weight.dtype == .bfloat16)
+        let rows = weight.dim(0)
+        return head([x.asType(.float32), weight], grid: (32 * rows, 1, 1),
+                    threadGroup: (256, 1, 1), outputShapes: [[1, 1, rows]], outputDTypes: [.float32],
+                    cacheConfiguration: true)[0]
+    }
+
+    func linear(_ x: MLXArray, _ prefix: String) -> MLXArray {
+        let weight = self[prefix + ".weight"]
+        guard let scale = dense[prefix + ".scale"] else {
+            return matmul(x, weight.transposed())
+        }
+        return Self.projectFP8(x, weight: weight, scale: scale)
+    }
+
+    static func projectFP8(_ x: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
+        projectRounded(fp8(x), weight: weight, scale: scale)
+    }
+
+    private static func projectRounded(_ input: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
+        if weight.ndim == 3 {
+            // Block-diagonal wo_a: eight independent [1024,4096] projections.
+            let grouped = input.transposed(1, 0, 2)
+            return quantizedMM(grouped, weight, scales: scale, biases: nil,
+                               groupSize: 32, bits: 8, mode: .mxfp8).transposed(1, 0, 2)
+        }
+        return quantizedMM(input, weight, scales: scale, biases: nil,
+                           groupSize: 32, bits: 8, mode: .mxfp8)
+    }
+
+    static func route(_ logits: MLXArray, bias: MLXArray) -> (ids: MLXArray, scores: MLXArray) {
+        let raw = sqrt(logAddExp(logits, 0))
+        let ids = argPartition(-(raw + bias), kth: 5, axis: -1)[.ellipsis, 0..<6]
+        let scores = takeAlong(raw, ids, axis: -1)
+        return (ids, (scores / (scores.sum(axis: -1, keepDims: true) + 1e-20)) * 1.5)
+    }
+
+    static func swiglu(_ gate: MLXArray, _ up: MLXArray) -> MLXArray {
+        let g = minimum(gate.asType(.float32), 10)
+        let u = clip(up.asType(.float32), min: -10, max: 10)
+        return (g * sigmoid(g)) * u
+    }
+
+    func moe(_ x: MLXArray, layer: Int) -> MLXArray {
+        let p = "layers.\(layer).ffn."
+        let logits = linear(x.asType(.float32), p + "gate")
+        let (ids, scores) = Self.route(logits, bias: self[p + "gate.bias"])
+        let projections = experts[layer]
+        let sorted = ids.size >= 64
+        let selected, inputs, factors: MLXArray
+        let inverse: MLXArray?
+        let rounded = Self.fp8(x)
+        if sorted {
+            // Group prompt rows by expert, including the score used before
+            // the down projection. Restore token order before reducing.
+            let order = argSort(ids.flattened())
+            selected = ids.flattened()[order]
+            inputs = rounded[order.floorDivide(6)].reshaped(-1, 1, 5120)
+            factors = scores.flattened()[order].reshaped(-1, 1, 1)
+            inverse = argSort(order)
+        } else {
+            selected = ids
+            inputs = rounded.reshaped(-1, 1, 1, 5120)
+            factors = scores.reshaped(-1, 6, 1, 1)
+            inverse = nil
+        }
+        let gate = projections[0](inputs, selected, sorted: sorted)
+        let up = projections[2](inputs, selected, sorted: sorted)
+        let hidden = Self.fp8((Self.swiglu(gate, up) * factors).asType(.bfloat16))
+        var routed = projections[1](hidden, selected, sorted: sorted)
+        if let inverse { routed = routed[inverse] }
+        let sum = routed.reshaped(-1, 6, 5120).asType(.float32).sum(axis: 1)
+        let shared = p + "shared_experts."
+        func sharedProjection(_ name: String) -> MLXArray {
+            Self.projectRounded(rounded, weight: self[shared + name + ".weight"],
+                                scale: self[shared + name + ".scale"])
+        }
+        let sharedHidden = Self.swiglu(sharedProjection("w1"), sharedProjection("w3"))
+        let sharedOutput = linear(sharedHidden.asType(.bfloat16), shared + "w2")
+        return (sum + sharedOutput.asType(.float32)).asType(.bfloat16)
+    }
+}

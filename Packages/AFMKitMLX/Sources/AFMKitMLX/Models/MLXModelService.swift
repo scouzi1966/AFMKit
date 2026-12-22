@@ -650,7 +650,7 @@ public final class MLXModelService:
 
     static func requiresSerialGeneration(canonicalModelType: String) -> Bool {
         switch canonicalModelType {
-        case "cohere2_moe", "muse_glimmer":
+        case "cohere2_moe", "muse_glimmer", "deepseek_v41":
             return true
         default:
             return false
@@ -2466,7 +2466,9 @@ public final class MLXModelService:
         do {
             let loaded: ModelContainer
             var actualFactory = selectedFactory
-            if selectedFactory == .vlm {
+            if modelArchitecture.canonicalModelType == "deepseek_v41" {
+                loaded = try await DeepseekV41Model.load(directory: directory, configuration: config)
+            } else if selectedFactory == .vlm {
                 loaded = try await VLMModelFactory.shared.loadContainer(configuration: config)
             } else {
                 do {
@@ -3016,7 +3018,8 @@ public final class MLXModelService:
                 }
             }
             self.radixCache?.invalidateAll()
-            if self.enablePrefixCaching {
+            // V4.1 caches include request-local CED state and host token history.
+            if self.enablePrefixCaching && modelArchitecture.canonicalModelType != "deepseek_v41" {
                 self.radixCache = RadixTreeCache(
                     modelID: modelID,
                     maxEntries: 64,
@@ -3683,7 +3686,9 @@ public final class MLXModelService:
             tools: tools,
             isTextOnlyInput: self.isTextOnlyInput(messages)
         )
-        if lockFreeGenerationEligible {
+        // Disk-backed Engram can fail mid-decode. Keep the request cache
+        // reachable until generation joins so its error reaches the caller.
+        if lockFreeGenerationEligible && !withStateLock({ currentModelArchitecture?.canonicalModelType == "deepseek_v41" }) {
             var params = baseParameters
             params.computeLogprobs = false
             params.topLogprobsCount = 0
@@ -4324,6 +4329,7 @@ public final class MLXModelService:
                 throw error
             }
 
+            if let error = (generationCache.first as? V41Sequence)?.failure { throw error }
             if let tail = jsonStopFilter?.finish() { out += tail.map(\.text).joined() }
             Stream.gpu.synchronize()
             // Optional per-request GPU memory cleanup (gated to avoid throughput hit).
@@ -5587,6 +5593,7 @@ public final class MLXModelService:
                             generationTask.cancel()
                         }
                         await generationTask.value
+                        if let error = (generationCache.first as? V41Sequence)?.failure { throw error }
                         if !receivedCompletionInfo {
                             let fallbackGenerateTime = Date().timeIntervalSince(genStart)
                             streamScratch.streamStatPromptTokens = fullPromptTokenCount
@@ -8724,14 +8731,15 @@ public final class MLXModelService:
         }
         flushSystemParts()
 
-        // Preserve the Qwen Next model-owned prompt exactly. Its published
-        // reference path does not synthesize a system turn, and adding one
+        // Preserve the model-owned Qwen Next and DeepSeek V4.1 prompts.
+        // Their reference encoders do not synthesize a system turn. Adding one
         // changes both the token sequence and the model's first-token logits.
         // Keep the established compatibility default for existing families.
         let promptModelType = withStateLock {
             currentModelArchitecture?.canonicalModelType
         }
-        if !hasSystemMessage, promptModelType != "qwen4_exp", promptModelType != "qwen4_moe" {
+        if !hasSystemMessage, promptModelType != "qwen4_exp", promptModelType != "qwen4_moe",
+           promptModelType != "deepseek_v41" {
             chatMessages.insert(.system("You are a helpful assistant!"), at: 0)
         }
 

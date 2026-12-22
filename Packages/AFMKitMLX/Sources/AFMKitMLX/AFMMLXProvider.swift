@@ -1112,8 +1112,17 @@ public enum AFMMLXModelDescriptor {
         }
 
         let textConfig = config?["text_config"] as? [String: Any]
-        let contextWindow = config?["max_position_embeddings"] as? Int
+        var contextWindow = config?["max_position_embeddings"] as? Int
             ?? textConfig?["max_position_embeddings"] as? Int
+        if canonicalModelType == "deepseek_v41" {
+            // The upstream template and vision tower advertise capabilities
+            // outside the native serial text implementation.
+            capabilities.remove(.prefixCaching)
+            capabilities.remove(.vision)
+            capabilities.remove(.toolCalling)
+            capabilities.remove(.speculativeDecoding)
+            contextWindow = DeepseekV41Model.contextLimit
+        }
         let displayName = modelID.split(separator: "/").last.map(String.init) ?? modelID
         return AFMModelDescriptor(
             providerID: AFMMLXProviderFactory.providerID,

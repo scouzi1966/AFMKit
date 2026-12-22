@@ -30,6 +30,19 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
         XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_OPS_PER_BUFFER": "75"]))
     }
 
+    func testDeepSeekV41M3UltraBufferLimitsPreserveOverrides() {
+        func limits(_ chip: String, _ env: [String: String] = [:]) -> AFMMLXMetalSchedulingLimits? {
+            AFMMLXMetalSchedulingPolicy.recommendedLimits(
+                canonicalModelType: "deepseek_v41", processorBrand: chip, environment: env)
+        }
+        XCTAssertEqual(limits("Apple M3 Ultra"), AFMMLXMetalSchedulingLimits(
+            maxOperationsPerBuffer: 200, maxMegabytesPerBuffer: 100_000))
+        XCTAssertNil(limits("Apple M3 Max"))
+        XCTAssertNil(limits("Apple M2 Ultra"))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_MB_PER_BUFFER": "100"]))
+        XCTAssertNil(limits("Apple M3 Ultra", ["MLX_MAX_OPS_PER_BUFFER": "75"]))
+    }
+
     func testDeepSeekV4UltraUsesMeasuredMetalSchedulingLimits() {
         XCTAssertEqual(
             AFMMLXMetalSchedulingPolicy.recommendedLimits(
@@ -449,6 +462,80 @@ final class AFMMLXModelArchitectureTests: XCTestCase {
             XCTAssertEqual(modelType, "afmoe")
             XCTAssertEqual(modelID, "apple/AFMoE")
         }
+    }
+
+    func testDeepseekV41HasDedicatedSerialTextRuntime() throws {
+        XCTAssertTrue(AFMMLXModelArchitecture.languageModelTypes.contains("deepseek_v41"))
+        XCTAssertFalse(AFMMLXModelArchitecture.visionModelTypes.contains("deepseek_v41"))
+        XCTAssertTrue(MLXModelService.requiresSerialGeneration(canonicalModelType: "deepseek_v41"))
+        XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightConfiguration(
+            ["model_type": "deepseek_v41"], modelID: "missing-text-config"))
+        XCTAssertThrowsError(try AFMMLXModelArchitecture.preflightConfiguration(
+            ["model_type": "deepseek_v41", "text_config": ["hidden_size": 5120],
+             "quantization": ["bits": 4]], modelID: "unsupported-repack"))
+    }
+
+    func testDeepseekV41CEDLayoutTracksIndependentKVAndIndexProducers() throws {
+        let ratios = [0, 0] + Array(repeating: 2, count: 18)
+            + Array(repeating: 1, count: 20) + [0, 0, 0]
+        var raw: [String: Any] = [
+            "num_hidden_layers": 40,
+            "num_nextn_predict_layers": 3,
+            "compress_ratios": ratios,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "candidate_source_layer_id": 20,
+            "candidate_topk_blocks": 2048,
+            "candidate_block_size": 8,
+            "engram_layer_ids": [1, 14],
+            "engram_num_embeddings": [384_006_168, 384_016_682],
+            "engram_max_ngram_size": 4,
+            "engram_n_heads": 8,
+            "engram_vocab_size": 16_000_000,
+        ]
+        let layout = try JSONDecoder().decode(
+            AFMDeepseekV41Layout.self, from: JSONSerialization.data(withJSONObject: raw))
+        XCTAssertEqual(layout.layers.count, 40)
+        XCTAssertNil(layout.layers[1].compressedKVSource)
+        XCTAssertEqual(layout.layers[1].engramRows, 384_006_168)
+        XCTAssertEqual(layout.layers[13].compressedKVSource, 8)
+        XCTAssertEqual(layout.layers[14].engramRows, 384_016_682)
+        let firstBuckets = try XCTUnwrap(layout.layers[1].engram?.buckets)
+        let secondBuckets = try XCTUnwrap(layout.layers[14].engram?.buckets)
+        XCTAssertEqual(firstBuckets.count, 24)
+        XCTAssertEqual(firstBuckets.first, 16_000_057)
+        XCTAssertEqual(secondBuckets.count, 24)
+        XCTAssertTrue(Set(firstBuckets).isDisjoint(with: secondBuckets))
+        let table = try XCTUnwrap(layout.layers[1].engram)
+        let multipliers: [Int64] = [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391]
+        // Reference values for the first and third tokens of "The moon is bright."
+        // using the official 1214 tokenizer and layer one's NumPy seed.
+        let firstRows = try table.hashRows(recentTokens: [237], padding: 2, multipliers: multipliers)
+        XCTAssertEqual(firstRows, [
+            5_184_683, 27_616_858, 44_205_083, 48_930_683, 72_087_340, 90_491_157,
+            107_696_542, 122_953_892, 136_968_925, 158_352_751, 173_777_793, 191_876_553,
+            204_617_348, 219_018_676, 224_658_863, 246_855_728, 268_680_887, 275_960_878,
+            289_515_523, 304_300_680, 324_827_216, 339_620_865, 358_763_618, 376_990_358,
+        ])
+        XCTAssertEqual(try table.hashRows(recentTokens: [237, nil, 42], padding: 2, multipliers: multipliers), firstRows)
+        XCTAssertEqual(try table.hashRows(recentTokens: [242, 12_888, 237], padding: 2, multipliers: multipliers), [
+            7_898_842, 26_021_994, 40_768_787, 62_792_213, 79_992_447, 91_103_280,
+            104_667_021, 122_677_070, 139_729_273, 144_496_241, 163_346_179, 185_544_945,
+            203_028_327, 211_831_890, 233_114_725, 251_510_029, 268_123_631, 274_529_934,
+            294_739_600, 304_859_961, 322_279_553, 348_417_575, 354_194_641, 376_120_244,
+        ])
+        XCTAssertThrowsError(try table.hashRows(recentTokens: [Int64.max], padding: 2, multipliers: multipliers))
+        XCTAssertEqual(layout.layers[19].compressionRatio, 2)
+        XCTAssertEqual(layout.layers[20].compressionRatio, 1)
+        XCTAssertNil(layout.layers[23].candidateSource)
+        XCTAssertEqual(layout.layers[24].candidateSource, 20)
+        XCTAssertEqual(layout.layers[39].compressedKVSource, 20)
+        XCTAssertEqual(layout.layers[39].indexSource, 36)
+
+        raw["index_source_layer_ids"] = [2, 8, 14, 24, 28, 32, 36]
+        raw["candidate_source_layer_id"] = -1
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            AFMDeepseekV41Layout.self, from: JSONSerialization.data(withJSONObject: raw)))
     }
 
     func testPreflightRejectsDFlashDraftCheckpointBeforeQwenFactorySelection() {

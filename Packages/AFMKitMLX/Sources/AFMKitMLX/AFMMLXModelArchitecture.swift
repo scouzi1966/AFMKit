@@ -176,6 +176,7 @@ public enum AFMMLXModelArchitecture {
         "internlm2",
         "deepseek_v3",
         "deepseek_v4",
+        "deepseek_v41",
         "kimi_k2",
         "kimi_k25",
         "joyai_llm_flash",
@@ -295,6 +296,10 @@ public enum AFMMLXModelArchitecture {
 
         guard let modelType = config["model_type"] as? String else {
             throw AFMMLXModelArchitecturePreflightError.invalidConfiguration(modelID)
+        }
+
+        if canonicalModelType(modelType) == "deepseek_v41" {
+            _ = try AFMDeepseekV41Layout.flashConfiguration(config)
         }
 
         guard isSupported(modelType) else {
