@@ -224,10 +224,17 @@ final class DeepseekV41Model: Module, LanguageModel {
             }
             if ids.count == 1 && logits {
                 let v = decodeInput[i]([streams, pre, position, frequencies])
+                // MLX.compile returns an empty result on recoverable apply failures.
+                guard v.count == 7 else {
+                    throw MLXServiceError.loadFailed("V4.1 attention projection failed at layer \(i)")
+                }
                 let qkv = V41Projections(latent: v[4], query: v[5], kv: v[6])
                 let values = qkv.attend(v[0], layer: i, offset: sequence.offset,
                                         weights: weights, cache: sequence.attention)
                 let output = decodeFFN[i]([streams, values, v[1], v[2], v[3], position, frequencies])
+                guard output.count == 2 else {
+                    throw MLXServiceError.loadFailed("V4.1 feed-forward projection failed at layer \(i)")
+                }
                 (streams, pre) = (output[0], output[1])
             } else {
                 let input = attentionInput(streams, pre: pre, layer: i)

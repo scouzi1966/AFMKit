@@ -102,6 +102,18 @@ final class DeepseekV41AttentionTests: XCTestCase {
         XCTAssertEqual(result.asArray(Float.self), [-2 / 64, 12 / 64])
     }
 
+    func testCompiledRotaryUsesCurrentPositionAcrossDecodeSteps() throws {
+        let rotate = MLX.compile { (inputs: [MLXArray]) -> [MLXArray] in
+            [V41AttentionMath.rotate(inputs[0], position: inputs[1], frequencies: nil, roundFP8: true)]
+        }
+        let x = MLXArray.ones([1, 3, 512], dtype: .bfloat16)
+        for offset in [17, 18] {
+            let actual = try XCTUnwrap(rotate([x, MLXArray(Int32(offset))]).first)
+            let expected = V41AttentionMath.rotate(x, offset: offset, frequencies: nil, roundFP8: true)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+        }
+    }
+
     func testFusedRotaryMatchesTrailingRoPEAndSeparateFP8Rounding() {
         for length in [1, 7] {
             let shape = [length, 3, 512]

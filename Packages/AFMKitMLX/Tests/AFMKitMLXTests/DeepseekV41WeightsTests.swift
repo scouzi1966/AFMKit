@@ -17,12 +17,15 @@ final class DeepseekV41WeightsTests: XCTestCase {
             V41ShardIndex.Tensor(url: url, offset: UInt64(start), size: end - start,
                                  shape: [end - start], dtype: "I8")
         }
-        V41ExpertCache.discard([], file: handle)
+        let spans = [
+            tensor(11, page + 40), tensor(page + 40, 3 * page + 1),
+            tensor(4 * page + 1, 4 * page + 2), tensor(6 * page, 8 * page)
+        ]
+        XCTAssertTrue(V41ExpertCache.pageRanges([]).isEmpty)
+        let p = UInt64(page)
+        XCTAssertEqual(V41ExpertCache.pageRanges(spans), [p..<(3 * p), (6 * p)..<(8 * p)])
         for _ in 0..<2 {
-            V41ExpertCache.discard([
-                tensor(11, page + 40), tensor(page + 40, 3 * page + 1),
-                tensor(4 * page + 1, 4 * page + 2), tensor(6 * page, 8 * page)
-            ], file: handle)
+            V41ExpertCache.discard(spans, file: handle)
             XCTAssertEqual(try handle.offset(), 0)
             XCTAssertEqual(try Data(contentsOf: url), original)
         }
@@ -70,7 +73,23 @@ final class DeepseekV41WeightsTests: XCTestCase {
         XCTAssertEqual(tied.ids.asArray(Int.self), [0, 1, 2, 3, 4, 5])
     }
 
-    func testCombineExpertsKeepsFP32SumUntilAfterSharedExpert() {
+    func testRouteAlwaysSelectsSixDistinctExpertsWithNonfiniteInputs() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let zeros = [Float](repeating: 0, count: 384)
+        let badGroup = [Float](repeating: .nan, count: 32) + zeros.dropFirst(32)
+        let invalid = [Float](repeating: -.infinity, count: 384)
+        for (logits, bias, first) in [
+            (zeros, badGroup, 32), (zeros, invalid, 0), (badGroup, zeros, 32),
+            ([Float](repeating: .infinity, count: 384), zeros, 0)
+        ] {
+            let result = V41Weights.route(MLXArray(logits, [1, 384]), bias: MLXArray(bias))
+            XCTAssertEqual(result.ids.asArray(Int.self), Array(first..<(first + 6)))
+            XCTAssertTrue(result.scores.asArray(Float.self).allSatisfy(\.isFinite))
+        }
+    }
+
+    func testCombineExpertsKeepsFP32SumUntilAfterSharedExpert() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let rows = 3
         let values = arange(rows * 6 * 5120).asType(.float32) % 1021 - 509
         let routed = values.asType(.bfloat16).reshaped(rows, 6, 1, 5120)

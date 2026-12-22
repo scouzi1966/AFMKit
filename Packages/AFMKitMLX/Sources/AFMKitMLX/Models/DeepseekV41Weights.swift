@@ -27,6 +27,7 @@ struct V41ShardIndex {
         ).filter { $0.pathExtension == "safetensors" }.sorted { $0.path < $1.path }
         var entries = [String: Tensor]()
         for path in paths {
+            try Task.checkCancellation()
             let file = try FileHandle(forReadingFrom: path)
             defer { try? file.close() }
             let fileSize = try file.seekToEnd()
@@ -158,6 +159,7 @@ private final class V41TensorReader {
         }
         var done = 0
         while done < tensor.size {
+            try Task.checkCancellation()
             let count = Darwin.pread(
                 file.fileDescriptor, pointer.advanced(by: done), min(16 << 20, tensor.size - done),
                 off_t(tensor.offset) + off_t(done))
@@ -189,12 +191,15 @@ private final class V41TensorReader {
               shape.reduce(dtype.size, { $0 <= tensor.size / $1 ? $0 * $1 : 0 }) == tensor.size else {
             throw V41ShardIndex.Invalid("invalid dense dimensions \(shape) for \(tensor.size) bytes")
         }
+        try Task.checkCancellation()
         var data = Data(count: tensor.size)
         try data.withUnsafeMutableBytes { try read(tensor, into: $0.baseAddress!) }
+        try Task.checkCancellation()
         return MLXArray(data, shape, dtype: dtype)
     }
 
     func banks(index: V41ShardIndex, layer: Int, scales: Bool) throws -> [MLXArray] {
+        try Task.checkCancellation()
         let projections = V41Weights.projections
         let suffix = scales ? "scale" : "weight"
         let bytes = 5120 * 2304 / (scales ? 32 : 2)
@@ -210,9 +215,7 @@ private final class V41TensorReader {
             }
         }
         reads.sort { $0.tensor.offset < $1.tensor.offset }
-        for (i, entry) in reads.enumerated() {
-            if i.isMultiple(of: 48) { try Task.checkCancellation() }
-            let (tensor, projection, expert) = entry
+        for (tensor, projection, expert) in reads {
             let dest = buffers[projection].baseAddress!.advanced(by: bytes * expert)
             try read(tensor, into: dest)
         }
@@ -222,7 +225,8 @@ private final class V41TensorReader {
             guard let file = files[url] else { continue }
             V41ExpertCache.discard(entries.map { $0.tensor }, file: file)
         }
-        return zip(buffers, projections).map { buffer, projection in
+        return try zip(buffers, projections).map { buffer, projection in
+            try Task.checkCancellation()
             let (_, rows, cols) = projection
             let ptr = UnsafeRawBufferPointer(buffer)
             if scales {
@@ -237,30 +241,38 @@ private final class V41TensorReader {
 /// Only coalesce adjacent ranges from one shard. Never invalidate a partial
 /// page shared with other tensors or touch the sparse Engram tables.
 enum V41ExpertCache {
-    static func discard(_ tensors: [V41ShardIndex.Tensor], file: FileHandle) {
-        guard let first = tensors.first else { return }
+    // The reader supplies a single shard in file order.
+    static func pageRanges(_ tensors: [V41ShardIndex.Tensor]) -> [Range<UInt64>] {
+        guard let first = tensors.first else { return [] }
         let page = UInt64(getpagesize())
-        func release(_ start: UInt64, _ end: UInt64) {
+        var ranges = [Range<UInt64>]()
+        func appendPages(_ start: UInt64, _ end: UInt64) {
             let aligned = (start + page - 1) / page * page
             let limit = end / page * page
-            guard limit > aligned else { return }
-            let size = Int(limit - aligned)
-            guard let address = mmap(nil, size, PROT_READ, MAP_SHARED, file.fileDescriptor,
-                                     off_t(aligned)), address != MAP_FAILED else { return }
-            defer { munmap(address, size) }
-            _ = msync(address, size, MS_INVALIDATE)
+            if limit > aligned { ranges.append(aligned..<limit) }
         }
 
         var start = first.offset
         var end = start + UInt64(first.size)
         for tensor in tensors.dropFirst() {
             if tensor.offset != end {
-                release(start, end)
+                appendPages(start, end)
                 start = tensor.offset
             }
             end = tensor.offset + UInt64(tensor.size)
         }
-        release(start, end)
+        appendPages(start, end)
+        return ranges
+    }
+
+    static func discard(_ tensors: [V41ShardIndex.Tensor], file: FileHandle) {
+        for range in pageRanges(tensors) {
+            let size = range.count
+            guard let address = mmap(nil, size, PROT_READ, MAP_SHARED, file.fileDescriptor,
+                                     off_t(range.lowerBound)), address != MAP_FAILED else { continue }
+            defer { munmap(address, size) }
+            _ = msync(address, size, MS_INVALIDATE)
+        }
     }
 }
 
@@ -307,6 +319,7 @@ final class V41Weights {
         // Each pair consumes exactly the same rounded activation. Stack
         // their packed rows and matching scale rows once, without requantizing.
         for layer in layout.layers.indices {
+            try Task.checkCancellation()
             let root = "layers.\(layer)."
             for (first, second, pair) in [
                 ("attn.wq_a", "attn.wkv", "attn.qkv"),
@@ -470,11 +483,21 @@ final class V41Weights {
         source: """
             uint row = thread_position_in_grid.x / 32;
             uint lane = thread_position_in_grid.x % 32;
-            float values[12], ranked[12];
+            float values[12];
+            uint ranked[12];
             for (uint j = 0; j < 12; ++j) {
                 uint id = j * 32 + lane;
-                values[j] = raw[row * 384 + id];
-                ranked[j] = values[j] + bias[id];
+                float value = raw[row * 384 + id];
+                bool valid = (as_type<uint>(value) & 0x7fffffffu) < 0x7f800000u;
+                values[j] = valid ? value : 0.0f;
+                // Sort IEEE floats by unsigned key so even a nonfinite row has
+                // a unique in-bounds winner. Key 1 ranks invalid data last and
+                // key 0 removes a winner. Treat both signed zeros as equal.
+                uint bits = as_type<uint>(value + bias[id]);
+                uint magnitude = bits & 0x7fffffffu;
+                uint key = (bits >> 31) ? ~bits : (bits ^ 0x80000000u);
+                if (magnitude == 0u) key = 0x80000000u;
+                ranked[j] = valid && magnitude < 0x7f800000u ? key : 1u;
             }
             float score = 0.0f;
             for (uint k = 0; k < 6; ++k) {
@@ -482,14 +505,14 @@ final class V41Weights {
                 for (uint j = 1; j < 12; ++j) {
                     if (ranked[j] > ranked[best]) best = j;
                 }
-                float peak = simd_max(ranked[best]);
+                uint peak = simd_max(ranked[best]);
                 uint id = simd_min(ranked[best] == peak ? best * 32 + lane : 384u);
                 float winner = simd_shuffle(values[best], ushort(id % 32));
                 if (lane == k) {
                     ids[row * 6 + k] = id;
                     score = winner;
                 }
-                if (lane == id % 32) ranked[best] = -INFINITY;
+                if (lane == id % 32) ranked[best] = 0u;
             }
             float total = simd_sum(score);
             if (lane < 6) scores[row * 6 + lane] = (score / (total + 1e-20f)) * 1.5f;
