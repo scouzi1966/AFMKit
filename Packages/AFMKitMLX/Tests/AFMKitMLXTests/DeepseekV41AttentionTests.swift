@@ -102,6 +102,33 @@ final class DeepseekV41AttentionTests: XCTestCase {
         XCTAssertEqual(result.asArray(Float.self), [-2 / 64, 12 / 64])
     }
 
+    func testFusedRotaryMatchesTrailingRoPEAndSeparateFP8Rounding() {
+        for length in [1, 7] {
+            let shape = [length, 3, 512]
+            let data = arange(length * 3 * 512).asType(.float32) % 311
+            let x = ((data - 159) / 11).reshaped(shape).asType(.bfloat16)
+            let frequencies = (arange(32).asType(.float32) + 1) * 17
+            for yarn in [true, false] {
+                let freqs = yarn ? frequencies : nil
+                for inverse in [true, false] {
+                    let heads = x[.ellipsis, 448...].transposed(1, 0, 2)
+                    let tail = MLXFast.RoPE(
+                        heads, dimensions: 64, traditional: true,
+                        base: yarn ? nil : 10_000, scale: inverse ? -1 : 1,
+                        offset: 16381, freqs: freqs)
+                    let expected = concatenated(
+                        [x[.ellipsis, ..<448], tail.transposed(1, 0, 2)], axis: -1)
+                    for rounded in [true, false] {
+                        let actual = V41AttentionMath.rotate(
+                            x, offset: 16381, frequencies: freqs, inverse: inverse, roundFP8: rounded)
+                        let reference = rounded ? V41Weights.fp8(expected) : expected
+                        XCTAssertTrue((actual .== reference).all().item(Bool.self))
+                    }
+                }
+            }
+        }
+    }
+
     func testRotaryGroupsUseFirstTokenAndOnlyTrailingPairs() {
         let input = arange(2 * 3 * 128).reshaped(2, 3, 128).asType(.float32) / 128
         let grouped = V41AttentionMath.rotate(input, offset: 7, frequencies: nil, stride: 2)

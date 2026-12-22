@@ -330,7 +330,7 @@ final class V41Weights {
     /// E4M3FN round-trip with one power-of-two scale per SIMD group. The
     /// smallest representable step is scale * 2^-9. For normal elements keep
     /// three explicit mantissa bits and round ties to even.
-    private static let roundFP8 = """
+    static let roundFP8 = """
             float a = metal::max(simd_max(metal::abs(v)), 1.0e-4f);
             float block = as_type<float>(as_type<uint>(a) & 0x7f800000u);
             float scale = block * ((a > block * 1.75f) ? (1.0f / 128.0f) : (1.0f / 256.0f));
@@ -418,6 +418,10 @@ final class V41Weights {
             return matmul(x, weight.transposed())
         }
         return Self.projectFP8(x, weight: weight, scale: scale)
+    }
+
+    func linearRounded(_ x: MLXArray, _ prefix: String) -> MLXArray {
+        Self.projectRounded(x, weight: self[prefix + ".weight"], scale: self[prefix + ".scale"])
     }
 
     static func projectFP8(_ x: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
