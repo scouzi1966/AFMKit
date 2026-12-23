@@ -125,6 +125,16 @@ if take.stopReason == .tokenLimit, take.samples.count >= 166 * 96_000 {
 }
 ```
 
+For a flexible song with a target length, set `refreshSongContext = true`
+and leave `followSongForm` unset. Supply the BPM, meter and duration bounds.
+The composer rereads the plan and the accepted music codes once near the end.
+This can change the remaining music and adds a bounded prefill during composition.
+The sampler continues with the same random state. No second audio render is
+required. The usual lead time is eight bars, doubled for fast vocals when
+eight bars are under 16 seconds and the song is long enough. Fixed timing,
+scored music and existing settings without this option keep their usual path.
+Listen to the last lyric and the chord release before choosing a performance.
+
 Samples are interleaved 48 kHz stereo floats. A token limit indicates that
 sampling ran out of space. Listen to judge whether the lyric or chord resolved.
 Choose a musical join with room for the transition. A retake preserves the

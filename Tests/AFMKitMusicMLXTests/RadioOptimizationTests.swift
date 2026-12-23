@@ -169,6 +169,49 @@ final class RadioOptimizationTests: XCTestCase {
         }
     }
 
+    func testClosingBarsRefreshKeepsSoftWindowAndOldRecipes() throws {
+        var settings = ACEGenerationSettings()
+        settings.bpm = 94
+        settings.meter = 4
+        settings.songMinimum = 1
+        settings.songMaximum = 216
+        func refresh(_ duration: Double = 180, score: Bool = false, vocal: Bool = true) -> Int? {
+            ACETokenGenerator.refreshPoint(duration: duration, scored: score, vocal: vocal, settings: settings)
+        }
+        let legacy = try JSONEncoder().encode(settings)
+        XCTAssertNil(refresh())
+        XCTAssertNil(try JSONDecoder().decode(ACEGenerationSettings.self, from: legacy).refreshSongContext)
+        settings.refreshSongContext = true
+        XCTAssertEqual(refresh(), 3990)
+        XCTAssertEqual(try ACETokenGenerator.codeWindow(duration: 180, fixed: false, settings: settings), 26...5400)
+        XCTAssertNil(refresh(20))
+        XCTAssertNil(refresh(180, score: true))
+        XCTAssertNil(refresh(.nan))
+        settings.meter = 3
+        XCTAssertEqual(refresh(vocal: false), 4118)
+        XCTAssertEqual(refresh(), 3734)
+        settings.meter = 4
+        settings.bpm = 120
+        XCTAssertEqual(refresh(), 4100)
+        settings.bpm = 132
+        XCTAssertEqual(refresh(170), 3522)
+        XCTAssertEqual(refresh(170, vocal: false), 3886)
+        XCTAssertEqual(refresh(45), refresh(45, vocal: false))
+        settings.bpm = 126
+        XCTAssertEqual(refresh(170), 3488)
+        settings.fixedDuration = true
+        XCTAssertNil(refresh())
+        settings.fixedDuration = false
+        settings.followSongForm = true
+        XCTAssertNil(refresh())
+        settings.followSongForm = nil
+        settings.bpm = nil
+        XCTAssertNil(refresh())
+        settings.bpm = 94
+        settings.songMinimum = 216
+        XCTAssertNil(refresh(216))
+    }
+
     func testNaturalTimingControlsOnlyOptedInUnscoredSongs() throws {
         var settings = ACEGenerationSettings()
         settings.songMinimum = 1
