@@ -9,6 +9,9 @@ let package = Package(
         .executableTarget(name: "MusicDemo", dependencies: [
             .product(name: "AFMKitMusic", package: "AFMKit"),
             .product(name: "AFMKitMusicMLX", package: "AFMKit")
+        ]),
+        .executableTarget(name: "TrainSoundAdapter", dependencies: [
+            .product(name: "AFMKitMusicMLX", package: "AFMKit")
         ])
     ]
 )

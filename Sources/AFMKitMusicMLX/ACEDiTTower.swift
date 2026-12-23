@@ -209,7 +209,8 @@ struct ACEDiTTower {
                 q.transposed(0, 2, 1, 3))
     }
 
-    func callAsFunction(_ sequence: MLXArray, audioStart: Int = 0, staged: Bool = false) throws -> MLXArray {
+    func callAsFunction(_ sequence: MLXArray, audioStart: Int = 0, staged: Bool = false,
+                        beforeLastMLP: Bool = false) throws -> MLXArray {
         var x = sequence.expandedDimensions(axis: 0)
         let length = sequence.dim(0)
         let reverse = MLXArray((0..<length).reversed().map(Int32.init))
@@ -237,14 +238,32 @@ struct ACEDiTTower {
                 update = concatenated([update[0..., ..<audioStart, 0...], refined], axis: 1)
             }
             x = x + update
-            let hidden = rms(x, weights["post_attention_layernorm.weight"]!)
-            let gates = silu(matmul(hidden, weights["mlp.gate_proj.weight"]!.T))
-            let up = matmul(hidden, weights["mlp.up_proj.weight"]!.T)
-            x = x + matmul(gates * up, weights["mlp.down_proj.weight"]!.T)
+            if beforeLastMLP && index == layers.count - 1 { return x[0] }
+            x = feedForward(x, weights)
             // Keep the full context and math intact while bounding the lazy
             // graph for long songs. Do not keep multiple layers in flight.
             if staged && length > 1024 { try checkedEval(x) }
         }
         return rms(x, norm)[0]
+    }
+
+    private func feedForward(_ x: MLXArray, _ weights: [String: MLXArray]) -> MLXArray {
+        let hidden = rms(x, weights["post_attention_layernorm.weight"]!)
+        let gates = silu(matmul(hidden, weights["mlp.gate_proj.weight"]!.T))
+        let up = matmul(hidden, weights["mlp.up_proj.weight"]!.T)
+        return x + matmul(gates * up, weights["mlp.down_proj.weight"]!.T)
+    }
+
+    /// Same FP32 merge and BF16 projection as the exported adapter. Only
+    /// the low-rank pairs are differentiation arguments.
+    func adaptedTail(_ residual: MLXArray, factors: [MLXArray]) -> MLXArray {
+        var last = layers[layers.count - 1]
+        for (index, projection) in ACEDiTTrainer.projections.enumerated() {
+            let key = "mlp.\(projection).weight"
+            let weight = last[key]!
+            let delta = matmul(factors[2 * index + 1], factors[2 * index])
+            last[key] = (weight.asType(.float32) + delta).asType(weight.dtype)
+        }
+        return rms(feedForward(residual, last), norm)
     }
 }

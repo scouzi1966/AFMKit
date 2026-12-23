@@ -10,6 +10,9 @@ public struct ACEGenerationSettings: Codable, Equatable, Sendable {
     /// Let ACE propose timing from the lyrics and structure. Nil keeps the
     /// original pinned plan for existing recipes, radio and scored work.
     public var followSongForm: Bool?
+    /// For new flexible song recordings only. Re-read the accepted codes once
+    /// before the closing bars. Missing in old recipes, fixed work and Radio.
+    public var refreshSongContext: Bool?
     public var bpm: Int?
     public var meter: Int?
     public var key: String?

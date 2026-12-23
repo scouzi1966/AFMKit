@@ -111,6 +111,27 @@ final class ACETokenGenerator {
         return Int((duration * 25).rounded(.down)) & ~1
     }
 
+    /// Use the requested length as a planning cue, never as an end-token gate.
+    /// Rebuild the recurrent state once before the closing phrase.
+    /// This keeps the exact accepted prefix and sampler history. No re-roll,
+    /// second audio render, or minimum duration is introduced.
+    static func refreshPoint(duration: Double, scored: Bool, vocal: Bool, settings: ACEGenerationSettings) -> Int? {
+        guard settings.refreshSongContext == true, !scored, !settings.exactTiming,
+              settings.followSongForm != true, let minimum = settings.songMinimum,
+              let maximum = settings.songMaximum, (1...600).contains(minimum),
+              (minimum...600).contains(maximum), (Double(minimum)...Double(maximum)).contains(duration),
+              let bpm = settings.bpm, (20...300).contains(bpm),
+              let meter = settings.meter, (1...16).contains(meter) else { return nil }
+        // Allow about four seconds per line of a four-line refrain. Move
+        // the same refresh one phrase earlier at fast tempos, only when
+        // there is still at least half a song before the closing section.
+        let phrase = 8 * Double(meter) * 60 / Double(bpm)
+        let bars = vocal && phrase < 16 && duration >= 4 * phrase ? 2 * phrase : phrase
+        let position = duration - bars
+        guard position >= max(16, bars) else { return nil }
+        return Int((position * 12.5).rounded()) * 2
+    }
+
     func generate(prompt: String, lyrics: String, score: String?, duration: Double, seed: UInt64,
                   progress: NativeACEMusic.ProgressHandler? = nil, window: ClosedRange<Int>) throws -> ACEMusicPlan {
         try Task.checkCancellation()
@@ -120,8 +141,10 @@ final class ACETokenGenerator {
         defer { model.reset() }
         let fixed = (score != nil) || settings.exactTiming
         var stop: NativeACEMusic.StopReason = fixed ? .fixedLength : .tokenLimit
+        let refresh = Self.refreshPoint(duration: duration, scored: score != nil,
+                                        vocal: !request.lyrics.isEmpty, settings: settings)
         var result = try Self.generate(request: request, plan: { try plan(request, seed: seed) }) { prefix in
-            try sample(prefix: prefix, window: window, seed: seed, progress: progress, stop: &stop)
+            try sample(prefix: prefix, window: window, seed: seed, progress: progress, stop: &stop, refresh: refresh)
         }
         result.stop = stop
         result.window = window
@@ -174,7 +197,7 @@ final class ACETokenGenerator {
 
     private func sample(prefix: String, window: ClosedRange<Int>, seed: UInt64,
                         progress: NativeACEMusic.ProgressHandler?, stop: inout NativeACEMusic.StopReason,
-                        keeping: [Int] = []) throws -> [Int] {
+                        keeping: [Int] = [], refresh: Int? = nil) throws -> [Int] {
         let limit = window.upperBound
         let input = try encode(prefix)
         guard input.count + limit <= Self.context else { throw ACETokenError.context }
@@ -189,6 +212,11 @@ final class ACETokenGenerator {
         progress?(.composing(codes.count, limit))
         for _ in codes.count..<limit {
             try Task.checkCancellation()
+            if codes.count == refresh {
+                // logits pre-fills in bounded chunks, checking cancellation between them.
+                model.reset()
+                tokens = input + codes.map { rows[$0] }
+            }
             let scores = try model.logits(tokens, rows: rows).asType(.float32).asArray(Float.self)
             guard scores.count == rows.count else { throw ACETokenError.logits }
             // A supplied score belongs to a continuous set. Hold its time grid even
