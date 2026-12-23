@@ -159,6 +159,29 @@ handling differ from the reference service, so a seed does not imply identical a
 across renderers. For a lightweight client of an existing loopback service, link just
 `AFMKitMusic` and use `ACEMusic(port: 23765)` as the generator.
 
+### Optional Flash sound adapter
+
+The native renderer accepts one local Flash DiT LoRA using the
+[ACE Music v0.4.0 conventions](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/v0.4.0/docs/INSTALL.md#lora).
+Supply reviewed, size-limited data and the adjacent PEFT configuration if present.
+
+```swift
+let adapter = try ACEDiTAdapter(safetensors: weightsData, configuration: configData, strength: 0.75)
+let renderer = try NativeACEMusic(modelDirectory: root, bits: 8, ditAdapter: adapter)
+```
+
+Use standard linear PEFT A/B or down/up pairs for the Flash diffusion backbone.
+Supported tensors are F16, BF16 and F32. Files are capped at 256 MiB and configuration
+at 256 KiB. Strength is greater than zero and at most 2. Persist the fingerprint and
+strength separately if a recording needs to be reproduced. An adapter never modifies
+the checkpoint. Release the old renderer and construct another with no adapter to
+restore the original sound. Staged mode merges on each diffusion load.
+Language model adapters and training require a separate implementation.
+
+Set `AFMKIT_TEST_ACE_ADAPTER_ROOT` to a local Flash snapshot with the 8-bit language
+model to exercise baseline, adapted and restored renders in `ACEDiTAdapterTests`.
+The projection fitting test uses synthetic data and checks the file round trip.
+
 The Swift implementation adapts [ACE Music V1 Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/bcd16f844619e1e64dbceabc0e8018a17cb61d8d)
 under [Apache 2.0](docs/licenses/ACE-Music.txt). The
 [model weights](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) are distributed

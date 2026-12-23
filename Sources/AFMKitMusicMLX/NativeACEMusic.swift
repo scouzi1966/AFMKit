@@ -56,13 +56,21 @@ public actor NativeACEMusic: MusicGenerating {
 
     public init(modelDirectory: URL, bits: Int, settings: ACEGenerationSettings = .init(),
                 memoryPolicy: MemoryPolicy = .resident) throws {
+        try self.init(modelDirectory: modelDirectory, bits: bits, settings: settings,
+                      memoryPolicy: memoryPolicy, ditAdapter: nil)
+    }
+
+    /// The adapter applies to acoustic synthesis and retakes, leaving composition unchanged.
+    public init(modelDirectory: URL, bits: Int, settings: ACEGenerationSettings = .init(),
+                memoryPolicy: MemoryPolicy = .resident, ditAdapter: ACEDiTAdapter?) throws {
         try settings.validate()
         let language = try Self.languageFolder(bits: String(bits))
-        engine = try Self.makeEngine(modelDirectory, language: language, settings: settings, policy: memoryPolicy)
+        engine = try Self.makeEngine(modelDirectory, language: language, settings: settings, policy: memoryPolicy,
+                                     ditAdapter: ditAdapter)
     }
 
     private static func makeEngine(_ modelDirectory: URL, language: String, settings: ACEGenerationSettings,
-                                   policy: MemoryPolicy) throws -> Engine {
+                                   policy: MemoryPolicy, ditAdapter: ACEDiTAdapter? = nil) throws -> Engine {
         let assets = [
             "\(language)/config.json", "\(language)/model.safetensors",
             "\(language)/tokenizer.json", "\(language)/tokenizer_config.json",
@@ -76,7 +84,7 @@ public actor NativeACEMusic: MusicGenerating {
             return FileManager.default.isReadableFile(atPath: file.path) &&
                 (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }) else { throw Failure.missingAssets }
-        return Engine(root: modelDirectory, language: language, settings: settings, policy: policy)
+        return Engine(root: modelDirectory, language: language, settings: settings, policy: policy, ditAdapter: ditAdapter)
     }
 
     private struct ACELanguagePrecisionError: LocalizedError {
@@ -178,8 +186,11 @@ private actor Engine {
     private let language: String
 
     private let settings: ACEGenerationSettings
+    private let ditAdapter: ACEDiTAdapter?
 
-    init(root: URL, language: String, settings: ACEGenerationSettings, policy: NativeACEMusic.MemoryPolicy) {
+    init(root: URL, language: String, settings: ACEGenerationSettings, policy: NativeACEMusic.MemoryPolicy,
+         ditAdapter: ACEDiTAdapter?) {
+        self.ditAdapter = ditAdapter
         self.policy = policy
         self.settings = settings
         self.root = root
@@ -221,7 +232,7 @@ private actor Engine {
     }
 
     private func diffusionModel() throws -> ACEDiT {
-        try models?.1 ?? ACEDiT(directory: root.appendingPathComponent("dit"), staged: policy == .staged)
+        try models?.1 ?? ACEDiT(directory: root.appendingPathComponent("dit"), staged: policy == .staged, adapter: ditAdapter)
     }
 
     private func waveDecoder() throws -> ACEWaveDecoder {

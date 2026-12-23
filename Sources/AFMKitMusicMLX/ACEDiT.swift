@@ -34,7 +34,7 @@ final class ACEDiT {
 
     private let steps = 15
 
-    init(directory: URL, staged: Bool = false) throws {
+    init(directory: URL, staged: Bool = false, adapter: ACEDiTAdapter? = nil) throws {
         self.staged = staged
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let settings = try JSONDecoder().decode(Settings.self, from: data)
@@ -54,7 +54,8 @@ final class ACEDiT {
         }
         let tokenizer = try AutoTokenizer.from(tokenizerConfig: localJSON("tokenizer_config.json"),
                                            tokenizerData: localJSON("tokenizer.json"), strict: false)
-        let all = try MLX.loadArrays(url: directory.appendingPathComponent("weights.safetensors"))
+        var all = try MLX.loadArrays(url: directory.appendingPathComponent("weights.safetensors"))
+        try adapter?.merge(into: &all)
         let promptEncoder = try ACEDiTTower(settings.text_tower, weights: all, prefix: "prompt_encoder",
                                         norm: "prompt_encoder.norm.weight", bidirectional: false)
         let lyricEncoder = try ACEDiTTower(settings.text_tower, weights: all, prefix: "lyrics_encoder",
