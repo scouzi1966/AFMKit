@@ -176,11 +176,104 @@ at 256 KiB. Strength is greater than zero and at most 2. Persist the fingerprint
 strength separately if a recording needs to be reproduced. An adapter never modifies
 the checkpoint. Release the old renderer and construct another with no adapter to
 restore the original sound. Staged mode merges on each diffusion load.
-Language model adapters and training require a separate implementation.
+Language model adapters remain unsupported.
 
 Set `AFMKIT_TEST_ACE_ADAPTER_ROOT` to a local Flash snapshot with the 8-bit language
 model to exercise baseline, adapted and restored renders in `ACEDiTAdapterTests`.
 The projection fitting test uses synthetic data and checks the file round trip.
+
+### Train a Flash sound adapter on Metal
+
+The experimental Swift trainer uses MLX on Apple silicon. It learns the
+acoustic sound of selected examples by fitting low-rank changes to the gate,
+up and down projections of the final Flash diffusion block. The music planner,
+other layers and checkpoint files stay unchanged. This path has no Python
+runtime, cloud service or automatic dataset collection.
+
+#### Run the example
+
+From the AFMKit checkout, choose a trusted local Flash root. Set the bit depth
+to match the installed language model. [quartet.json](Examples/MusicDemo/quartet.json)
+renders two short training takes and a separate validation take. Only the adapter
+is saved. Use your own prompts, lyrics, durations in seconds and seeds to try
+other sounds. Keep the JSON private.
+
+```sh
+cd Examples/MusicDemo
+export AFMKIT_MUSIC_BITS=8
+MODEL="/Volumes/YourDisk/ACE-Music-V1-Flash"
+swift run -c release TrainSoundAdapter "$MODEL" quartet.json Quartet.safetensors
+```
+
+#### Use the Swift API
+
+Enable training retention when making a take. Hold the example in memory and
+unload the renderer before training. The following example measures fit on the
+training take. For a more useful test, also pass independent takes in the
+trainer's optional `validation` array.
+
+```swift
+import Foundation
+import AFMKitMusicMLX
+
+func fitSound(root: URL, destination: URL) async throws {
+    let renderer = try NativeACEMusic(modelDirectory: root, bits: 8, memoryPolicy: .staged)
+    let take = try await renderer.performance(
+        prompt: "Piano trio with brushes", duration: 12, seed: 811,
+        retainForRetake: false, retainForTraining: true)
+    let example = try take.trainingExample()
+    await renderer.unload()
+    let result = try await ACEDiTTrainer().train(
+        modelDirectory: root, examples: [example],
+        configuration: .init(rank: 8, steps: 48),
+        publication: try .init(name: "Quiet trio")
+    ) { print($0) }
+    print(result.initialProbeLoss, result.selectedProbeLoss, result.selectedStep)
+    try result.write(to: destination)
+}
+```
+
+- Existing datasets can use `ACEDiTTrainingExample(codes:latents:caption:lyrics:bpm:key:meter:)`.
+  Supply 25 music codes per second with 128 pre-decoder floats per code. WAV,
+  MP3 and previously saved song cards alone lack those aligned features.
+- Supply 1–64 training takes and up to 8 validation takes. Each step trains
+  on one randomly cropped excerpt with fresh noise. The default excerpt spans
+  250 frames (10 seconds). The trainer uses Adam with global norm clipping.
+  Cancel the calling Swift task to stop at a cancellation check.
+- The trainer scores checkpoints on fixed excerpts at three noise levels.
+  A lower prediction error measures fit, not sound quality. Check `improved`
+  before promoting a result and audition the base and adapted renders using
+  the same settings and seed. A validation take used to select a checkpoint
+  is no longer an independent final listening test.
+
+#### Share an adapter
+
+The standalone file is for local use. For a portable folder, supply the unchanged
+[Flash agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/24af681c6be59f85cca8213a898de2e0b854ea04/LICENSE).
+The trainer verifies its digest offline. Review the agreement, the rights to
+your training data and applicable distribution permissions before sharing.
+
+```sh
+swift run -c release TrainSoundAdapter "$MODEL" quartet.json Quartet --package /path/to/LICENSE
+ditto -c -k --keepParent Quartet Quartet.zip
+```
+
+In Swift, use `result.writeDistribution(to: folder, agreement: try ACEFlashAgreement(bytes))`.
+The folder includes a single `Sound.safetensors`, LICENSE, NOTICE and a README
+with the file's SHA-256 fingerprint. The six learned tensors, optional public
+name and creator, and model metadata travel with the file. The package omits
+prompts, lyrics, audio, paths, optimizer state and base weights. Treat learned
+weights as potentially sensitive. A fingerprint checks file identity when
+compared with a trusted source. It does not authenticate a creator.
+
+Unzip the folder and choose it in a compatible JamDial build under
+**Studio → Song → Compose → Advanced Studio → Sound adapter**. Keep the file
+alongside any card that references it. Removing the adapter restores the base
+sound. The demo and trainer use [ACE Music](https://acemusic.ai) v1 Flash.
+
+Set `AFMKIT_TEST_ACE_TRAINING_ROOT` to the Flash 8-bit model root to run the
+live training and re-render test. Also set `AFMKIT_TEST_ACE_AGREEMENT` to the
+local agreement file to exercise the distribution folder and overwrite checks.
 
 The Swift implementation adapts [ACE Music V1 Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/bcd16f844619e1e64dbceabc0e8018a17cb61d8d)
 under [Apache 2.0](docs/licenses/ACE-Music.txt). The

@@ -1,0 +1,25 @@
+{
+  "name": "Brushed Quartet",
+  "rank": 8,
+  "steps": 48,
+  "excerptFrames": 150,
+  "training": [
+    {
+      "prompt": "Intimate instrumental jazz quartet, close brushed snare, felt piano, soft upright bass, breathy tenor saxophone.",
+      "seconds": 8,
+      "seed": 881
+    },
+    {
+      "prompt": "A warm small-room jazz quartet, brushed drums and mellow sax over acoustic bass and piano. Instrumental.",
+      "seconds": 8,
+      "seed": 1966
+    }
+  ],
+  "validation": [
+    {
+      "prompt": "Late-night instrumental jazz. Piano answers the tenor sax over quiet brushes and upright bass.",
+      "seconds": 8,
+      "seed": 1223
+    }
+  ]
+}

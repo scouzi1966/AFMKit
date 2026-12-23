@@ -10,6 +10,37 @@ public struct ACEDiTAdapter: Equatable, Sendable {
     public static let maximumBytes = 256 * 1024 * 1024
     public static let maximumConfigurationBytes = 256 * 1024
 
+    /// Optional public text for sharing. Treat imported metadata as unverified.
+    public struct Publication: Sendable, Equatable {
+        public let name: String
+        public let creator: String?
+
+        public init(name: String, creator: String? = nil) throws {
+            for field in [name, creator].compactMap({ $0 }) {
+                guard field.utf8.count <= 160, !field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      field.rangeOfCharacter(from: .controlCharacters) == nil else {
+                    throw ACEDiTError("Use short, single-line public adapter details.")
+                }
+            }
+            self.name = name
+            self.creator = creator
+        }
+    }
+
+    public let publication: Publication?
+    private static let format = "ace-flash-dit-lora-v1"
+    private static let model = "ACE-Music/ACE-Music-V1-Flash"
+
+    static func exportMetadata(rank: Int, publication: Publication?) -> [String: String] {
+        var meta = ["afmkit_format": format, "base_model": model, "target": "dit",
+                    "rank": String(rank), "alpha": String(rank)]
+        meta["name"] = publication?.name
+        meta["creator"] = publication?.creator
+        meta["license"] = "ace-music-v1-flash-community-license"
+        meta["modification"] = "Trained Flash audio LoRA by AFMKit. Base weights unchanged."
+        return meta
+    }
+
     /// Identifies the file and optional PEFT configuration, independent of strength.
     public let fingerprint: String
     public private(set) var strength: Float
@@ -105,6 +136,18 @@ public struct ACEDiTAdapter: Equatable, Sendable {
         let raw = entries.removeValue(forKey: "__metadata__")
         let metadata: Any = raw is NSNull ? [String: String]() : (raw ?? [String: String]())
         guard let meta = metadata as? [String: String], !entries.isEmpty else { throw invalid }
+        if let format = meta["afmkit_format"] {
+            guard format == Self.format, meta["base_model"] == Self.model, meta["target"] == "dit",
+                  let rank = Int(meta["rank"] ?? ""), (1...64).contains(rank),
+                  meta["alpha"] == String(rank), configuration == nil else {
+                throw ACEDiTError("Incompatible AFMKit sound adapter. Choose the standalone Flash file.")
+            }
+            publication = try meta["name"].map {
+                try Publication(name: $0, creator: meta["creator"])
+            }
+        } else {
+            publication = nil
+        }
         let config = try configuration.map { try JSONDecoder().decode(Configuration.self, from: $0) } ?? Configuration()
         let base = (config.base_model_name_or_path ?? meta["base_model"] ?? "").lowercased()
         guard (config.peft_type ?? "LORA") == "LORA", config.use_dora != true,
@@ -147,6 +190,9 @@ public struct ACEDiTAdapter: Equatable, Sendable {
                 throw ACEDiTError("Incomplete or incompatible Flash DiT LoRA pair for \(name).")
             }
             for tensor in part.values { try tensor.validate(in: snapshot) }
+            if meta["afmkit_format"] != nil, meta["rank"] != String(a.shape[0]) || part["alpha"] != nil {
+                throw invalid
+            }
             let rank = Float(a.shape[0])
             let alpha = part["alpha"]?.scalar(in: snapshot) ?? config.lora_alpha ??
                 (meta["alpha"] ?? meta["lora_alpha"]).map { Float($0) ?? .nan }

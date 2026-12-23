@@ -29,6 +29,14 @@ public actor NativeACEMusic: MusicGenerating {
         public let synthesisFrames: Int
         fileprivate let latents: [Float]
         fileprivate let scale: Float
+        fileprivate let canRetake, canTrain: Bool
+
+        /// Extract only explicitly retained acoustic context. No audio files are read or written.
+        public func trainingExample() throws -> ACEDiTTrainingExample {
+            guard canTrain, !latents.isEmpty else { throw ACEDiTError("Render with retainForTraining enabled first.") }
+            return try ACEDiTTrainingExample(codes: plan.codes, latents: latents, caption: plan.caption,
+                                             lyrics: plan.lyrics, bpm: plan.bpm, key: plan.key, meter: plan.meter)
+        }
     }
 
     public enum Failure: LocalizedError {
@@ -126,6 +134,15 @@ public actor NativeACEMusic: MusicGenerating {
         try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: 600)
     }
 
+    /// Opt in to training data retention, including exact-length or scored takes.
+    /// This does not enable retakes of fixed-length performances.
+    public func performance(prompt: String, lyrics: String = "", score: String? = nil, duration: Double,
+                            seed: UInt64, retainForRetake: Bool = true, retainForTraining: Bool,
+                            progress: ProgressHandler? = nil) async throws -> Performance {
+        try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake,
+                         maximum: 600, retainForTraining: retainForTraining)
+    }
+
     /// Only flexible performances with retained acoustic context can be retaken.
     /// Fixed or scored takes, expired references and joins without enough room
     /// for continuation throw Failure.invalid.
@@ -162,14 +179,15 @@ public actor NativeACEMusic: MusicGenerating {
 
     private func render(_ prompt: String, _ lyrics: String, _ score: String?, _ duration: Double,
                         _ seed: UInt64, _ progress: ProgressHandler? = nil, _ retainForRetake: Bool = false,
-                        maximum: Int = 180) async throws -> Performance {
+                        maximum: Int = 180, retainForTraining: Bool = false) async throws -> Performance {
         guard (0.08...Double(maximum)).contains(duration), !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               prompt.utf8.count + lyrics.utf8.count + (score?.utf8.count ?? 0) <= 63_000 else { throw Failure.invalid }
         guard !busy else { throw Failure.busy }
         busy = true
         defer { busy = false }
         do {
-            return try await engine.run(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: maximum)
+            return try await engine.run(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: maximum,
+                                        retainForTraining: retainForTraining)
         } catch ACETokenError.context, ACETokenError.input {
             throw Failure.invalid
         }
@@ -241,7 +259,7 @@ private actor Engine {
 
     func run(_ prompt: String, _ lyrics: String, _ score: String?, _ duration: Double,
              _ seed: UInt64, _ progress: NativeACEMusic.ProgressHandler?, _ retainForRetake: Bool,
-             maximum: Int) throws -> NativeACEMusic.Performance {
+             maximum: Int, retainForTraining: Bool) throws -> NativeACEMusic.Performance {
         let window = try ACETokenGenerator.codeWindow(duration: duration, fixed: score != nil || settings.exactTiming,
                                                       settings: settings, maximum: maximum)
         try beginRequest()
@@ -257,7 +275,8 @@ private actor Engine {
             try languageModel().generate(prompt: prompt, lyrics: lyrics, score: score, duration: duration,
                                          seed: seed, progress: progress, window: window)
         }
-        return try synthesize(plan, seed: seed, retain: retainForRetake,
+        return try synthesize(plan, seed: seed, canRetake: retainForRetake && plan.stop != .fixedLength,
+                              canTrain: retainForTraining,
                               exactDuration: score != nil || settings.exactTiming
                                 ? duration : nil, progress: progress)
     }
@@ -265,7 +284,7 @@ private actor Engine {
     func retake(_ original: NativeACEMusic.Performance, keeping seconds: Double, seed: UInt64,
                 progress: NativeACEMusic.ProgressHandler?) throws -> NativeACEMusic.Performance {
         try Task.checkCancellation()
-        guard original.owner == identity, seconds.isFinite, seconds > 0,
+        guard original.canRetake, original.owner == identity, seconds.isFinite, seconds > 0,
               seconds < Double(original.samples.count / 2) / 48_000 else {
             throw NativeACEMusic.Failure.invalid
         }
@@ -313,10 +332,11 @@ private actor Engine {
                                      at: join, offset: start * 1920)
         try Task.checkCancellation()
         return .init(samples: samples, plan: plan, owner: identity,
-                     synthesisFrames: windows.reduce(0) { $0 + $1.range.count }, latents: latents, scale: scale)
+                     synthesisFrames: windows.reduce(0) { $0 + $1.range.count }, latents: latents, scale: scale,
+                     canRetake: true, canTrain: original.canTrain)
     }
 
-    private func synthesize(_ plan: ACEMusicPlan, seed: UInt64, retain: Bool,
+    private func synthesize(_ plan: ACEMusicPlan, seed: UInt64, canRetake: Bool, canTrain: Bool,
                             exactDuration: Double?, progress: NativeACEMusic.ProgressHandler?) throws -> NativeACEMusic.Performance {
         let latent = try stage("diffusion \(plan.codes.count) \(plan.stop.rawValue)") {
             let result = try diffusionModel().generate(codes: plan.codes, caption: plan.caption, lyrics: plan.lyrics,
@@ -337,11 +357,11 @@ private actor Engine {
         progress?(.normalizing)
         let scale = try ACEAudioOutput.normalize(&samples)
         // Copy only floats, never retain an MLX graph or its model weights.
-        let saved = retain && plan.stop != .fixedLength ? latent.asArray(Float.self) : []
+        let saved = canRetake || canTrain ? latent.asArray(Float.self) : []
         try Task.checkCancellation()
         ACEBufferPool.trace("rendered \(samples.count / 2) stereo frames")
         return .init(samples: samples, plan: plan, owner: identity, synthesisFrames: plan.codes.count,
-                     latents: saved, scale: scale)
+                     latents: saved, scale: scale, canRetake: canRetake, canTrain: canTrain)
     }
 }
 

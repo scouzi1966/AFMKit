@@ -158,12 +158,55 @@ final class ACEDiT {
                                      bpm: bpm, key: key, meter: meter)
         if staged {
             try checkedEval(text)
-            encoders = nil
-            weights.removeValue(forKey: "prompt_encoder.embed_tokens.weight")
-            weights.removeValue(forKey: "lyrics_encoder.embed_tokens.weight")
-            Memory.clearCache()
+            releaseTextEncoders()
         }
         ACEBufferPool.trace("text encoded")
+        let features = makeFeatures(codes: codes)
+        var noise = MLXRandom.normal([frames, 128], key: MLXRandom.key(seed))
+        if !frames.isMultiple(of: 2) {
+            noise = concatenated([noise, features.source[frames..., 0...]], axis: 0)
+        }
+        try checkedEval(text, features.context, features.music, features.valid, noise, features.frequencies)
+        let state = try solve(noise, progress: progress) { latent, time in
+            // ACE Flash MLX streaming recipe. At every evaluation (including the
+            // midpoint) show the solver the committed sound at this noise level.
+            let conditioned: MLXArray
+            if let reference {
+                let known = reference * (1 - time) + noise[..<locked, 0...] * time
+                conditioned = concatenated([known, latent[locked..., 0...]], axis: 0)
+            } else {
+                conditioned = latent
+            }
+            let hidden = try audioHidden(conditioned, time: time, features: features, text: text)
+            return project(hidden) * features.valid
+        }
+        if let reference {
+            return concatenated([reference, state[locked..<frames, 0...]], axis: 0)
+        }
+        return state[..<frames, 0...]
+    }
+
+    func trainingText(_ example: ACEDiTTrainingExample) throws -> MLXArray {
+        let text = try textCondition(caption: example.caption, lyrics: example.lyrics,
+                                     seconds: (example.frameCount + 24) / 25, bpm: example.bpm,
+                                     key: example.key, meter: example.meter)
+        try checkedEval(text)
+        return text
+    }
+
+    func releaseTextEncoders() {
+        encoders = nil
+        weights.removeValue(forKey: "prompt_encoder.embed_tokens.weight")
+        weights.removeValue(forKey: "lyrics_encoder.embed_tokens.weight")
+        Memory.clearCache()
+    }
+
+    private struct Features {
+        let source, context, music, valid, frequencies: MLXArray
+    }
+
+    private func makeFeatures(codes: [Int]) -> Features {
+        let frames = codes.count
         // A final odd frame gets a silence partner. It participates in attention but never moves.
         let count = frames + frames % 2
         let positions = 0..<count
@@ -180,41 +223,44 @@ final class ACEDiT {
         let ids = MLXArray(positions.map { Int32(codes[min($0, frames - 1)]) })
         let embedding = weights["model.embeddings.ace_music_token_embed.weight"]!.take(ids, axis: 0)
         let music = matmul(embedding, weights["model.embeddings.ace_music_token_proj.weight"]!.T)
-        var noise = MLXRandom.normal([frames, 128], key: MLXRandom.key(seed))
-        if frames < count {
-            noise = concatenated([noise, source[frames..., 0...]], axis: 0)
-        }
         let logBase = -Foundation.log(Float(10000))
         let frequencies = MLXArray((0..<128).map { Foundation.exp(logBase * Float($0) / 128) })
+        return Features(source: source, context: context, music: music, valid: valid, frequencies: frequencies)
+    }
+
+    private func audioHidden(_ conditioned: MLXArray, time: Float, features: Features, text: MLXArray,
+                             beforeLastMLP: Bool = false) throws -> MLXArray {
         let input = weights["model.proj_in.weight"]!.reshaped(2048, 8192)
+        let (context, music, frequencies) = (features.context, features.music, features.frequencies)
+        let target = linear(conditioned.asType(.bfloat16), "target_proj")
+        let patches = concatenated([target, context], axis: 1)
+        let audio = addMM(weights["model.proj_in.bias"]!, patches, input.T) + music
+        let theta = frequencies * time
+        let t = concatenated([cos(theta), sin(theta)], axis: 0).reshaped(1, 256).asType(.bfloat16)
+        let timeRow = linear(silu(linear(t, "t_embed.mlp.0")), "t_embed.mlp.2")
+        let sequence = concatenated([text, timeRow, audio], axis: 0)
+        let start = text.dim(0) + 1
+        let hidden = try backbone(sequence, audioStart: start, staged: staged, beforeLastMLP: beforeLastMLP)
+        return hidden[start..., 0...]
+    }
+
+    private func project(_ hidden: MLXArray) -> MLXArray {
         let output = weights["model.proj_out.weight"]!.reshaped(2048, 2048)
-        try checkedEval(text, context, music, valid, noise, frequencies)
-        let state = try solve(noise, progress: progress) { latent, time in
-            // ACE Flash MLX streaming recipe. At every evaluation (including the
-            // midpoint) show the solver the committed sound at this noise level.
-            let conditioned: MLXArray
-            if let reference {
-                let known = reference * (1 - time) + noise[..<locked, 0...] * time
-                conditioned = concatenated([known, latent[locked..., 0...]], axis: 0)
-            } else {
-                conditioned = latent
-            }
-            let target = linear(conditioned.asType(.bfloat16), "target_proj")
-            let patches = concatenated([target, context], axis: 1)
-            let audio = addMM(weights["model.proj_in.bias"]!, patches, input.T) + music
-            let theta = frequencies * time
-            let t = concatenated([cos(theta), sin(theta)], axis: 0).reshaped(1, 256).asType(.bfloat16)
-            let timeRow = linear(silu(linear(t, "t_embed.mlp.0")), "t_embed.mlp.2")
-            let sequence = concatenated([text, timeRow, audio], axis: 0)
-            let start = text.dim(0) + 1
-            let hidden = try backbone(sequence, audioStart: start, staged: staged)
-            let expanded = addMM(weights["model.proj_out.bias"]!, hidden[start..., 0...], output)
-            return linear(expanded, "flow_head").asType(.float32) * valid
-        }
-        if let reference {
-            return concatenated([reference, state[locked..<frames, 0...]], axis: 0)
-        }
-        return state[..<frames, 0...]
+        let expanded = addMM(weights["model.proj_out.bias"]!, hidden, output)
+        return linear(expanded, "flow_head").asType(.float32)
+    }
+
+    /// Stop the graph at the last attention residual. The custom recurrent
+    /// Metal kernels are inference-only and never participate in autodiff.
+    func trainingResidual(_ noisy: MLXArray, time: Float, codes: [Int], text: MLXArray) throws -> MLXArray {
+        let x = try audioHidden(noisy, time: time, features: makeFeatures(codes: codes),
+                                text: text, beforeLastMLP: true)
+        try checkedEval(x)
+        return x
+    }
+
+    func trainingVelocity(_ residual: MLXArray, factors: [MLXArray]) -> MLXArray {
+        project(backbone.adaptedTail(residual, factors: factors))
     }
 
     // The default AB3 recipe uses 15 intervals and 16 model evaluations, including midpoint startup.
