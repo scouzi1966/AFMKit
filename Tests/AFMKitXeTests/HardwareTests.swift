@@ -41,5 +41,38 @@ final class HardwareTests: XCTestCase {
         try Task.checkCancellation()
         await engine.unload()
     }
+
+    func testEmbeddings() async throws {
+        let backend = try XeEmbeddingBackend(configuration: config("AFMKIT_XE_EMBED"))
+        let resolver = backend.resolver(createdEpoch: 0)
+        let (entry, model) = try await resolver.resolve(requestedModelID: "local")
+        XCTAssertEqual(entry.backend, .xe)
+        XCTAssertEqual(entry.nativeDimension, 1024)
+        let question = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: What is the capital of France?"
+        let result = try await model.embed([question, "Paris is the capital of France.", "A violin is a string instrument."])
+        XCTAssertEqual(result.vectors.count, 3)
+        XCTAssertEqual(result.truncatedInputCount, 0)
+        func dot(_ a: [Float], _ b: [Float]) -> Float { zip(a, b).map(*).reduce(0, +) }
+        for vector in result.vectors {
+            XCTAssertEqual(vector.count, entry.nativeDimension)
+            XCTAssertEqual(dot(vector, vector), 1, accuracy: 0.0001)
+        }
+        let vectors = result.vectors
+        let related = dot(vectors[0], vectors[1])
+        let unrelated = dot(vectors[0], vectors[2])
+        print("Xe embedding: \(entry.nativeDimension) dimensions, cosine \(related) vs \(unrelated)")
+        XCTAssertGreaterThan(related, unrelated)
+        let ids = try await backend.tokenize(text: question)
+        let fromIDs = try await model.embedTokenIDs([ids])
+        XCTAssertEqual(fromIDs.tokenCounts, [ids.count])
+        XCTAssertEqual(result.tokenCounts[0], ids.count)
+        XCTAssertEqual(dot(vectors[0], fromIDs.vectors[0]), 1, accuracy: 0.0001)
+        for invalid in [[], [-1], [Int.max], Array(repeating: 1, count: entry.maxInputTokens + 1)] {
+            do {
+                _ = try await model.embedTokenIDs([invalid])
+                XCTFail("Expected invalid token sequence to fail")
+            } catch EmbeddingError.invalidInput {}
+        }
+    }
 }
 #endif

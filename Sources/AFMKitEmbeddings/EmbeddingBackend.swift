@@ -68,6 +68,9 @@ public struct EmbeddingModelEntry: Sendable {
 
 public enum EmbeddingBackendKind: String, Sendable {
     case nlContextual
+    #if os(Linux)
+    case xe
+    #endif
 }
 
 public enum PoolingKind: String, Sendable {
