@@ -38,8 +38,33 @@ final class HardwareTests: XCTestCase {
         XCTAssertEqual(streamed, response.content)
         let short = try await engine.respond(to: messages, .init(temperature: 0, maxTokens: 1))
         XCTAssertEqual(short.completionTokens, 1)
-        try Task.checkCancellation()
+        XCTAssertEqual(short.finishReason, .length)
+        let stopped = try await engine.respond(to: messages, .init(temperature: 0, maxTokens: 24, stop: ["Paris"]))
+        XCTAssertEqual(stopped.finishReason, .stop)
+        XCTAssertFalse(stopped.content.contains("Paris"))
+        do {
+            _ = try await engine.respond(to: messages, .init(maxTokens: Int.max))
+            XCTFail("Output budget should be rejected before decoding")
+        } catch AFMError.invalidRequest {}
+
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await engine.respond(to: messages, options)
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled request succeeded")
+        } catch is CancellationError {}
+        let replay = try await engine.respond(to: messages, options)
+        XCTAssertEqual(replay.content, response.content)
         await engine.unload()
+
+        let missing = try XeConfiguration(modelID: "missing", file: config.file, pciAddress: "ffff:ff:1f.7")
+        let unbound = XeLanguageModel(configuration: missing)
+        do {
+            _ = try await unbound.load()
+            XCTFail("A missing device must not fall back to another GPU or CPU")
+        } catch AFMError.unavailable {}
     }
 
     func testEmbeddings() async throws {
@@ -67,6 +92,10 @@ final class HardwareTests: XCTestCase {
         XCTAssertEqual(fromIDs.tokenCounts, [ids.count])
         XCTAssertEqual(result.tokenCounts[0], ids.count)
         XCTAssertEqual(dot(vectors[0], fromIDs.vectors[0]), 1, accuracy: 0.0001)
+        // Cross a native microbatch boundary and verify the next independent input.
+        let longer = try await model.embedTokenIDs([Array(repeating: ids[0], count: 513), ids])
+        XCTAssertEqual(longer.tokenCounts, [513, ids.count])
+        XCTAssertEqual(dot(vectors[0], longer.vectors[1]), 1, accuracy: 0.0001)
         for invalid in [[], [-1], [Int.max], Array(repeating: 1, count: entry.maxInputTokens + 1)] {
             do {
                 _ = try await model.embedTokenIDs([invalid])

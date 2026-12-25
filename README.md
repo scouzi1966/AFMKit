@@ -10,7 +10,9 @@ decisions are in [`Architecture/`](Architecture/README.md).
 
 ## Package architecture
 
-The root Swift package exposes the following products, depending on the compiler.
+On Linux, see the [Xe quickstart](Examples/LinuxXe/README.md) for embedded chat and embeddings on a discrete Vulkan GPU. The default Linux build includes the portable Swift contracts, inference facade, embedding interfaces and evaluation tools. The optional `Xe` trait enables local GGUF inference.
+
+On Apple platforms, the root Swift package exposes the following products, depending on the compiler.
 
 | Area | Public products | Dependency boundary |
 | --- | --- | --- |

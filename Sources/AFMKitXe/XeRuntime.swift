@@ -45,10 +45,10 @@ final class XeRuntime {
 
     init(_ config: XeConfiguration, embedding: Bool = false) throws {
         let gpu = try XeDevice.resolve(config.pciAddress)
-        let devices: [OpaquePointer?] = [gpu, nil]
-        let loaded = devices.withUnsafeBufferPointer { buffer in
+        var devices: [OpaquePointer?] = [gpu, nil]
+        let loaded = devices.withUnsafeMutableBufferPointer { buffer in
             var params = llama_model_default_params()
-            params.devices = UnsafeMutablePointer(mutating: buffer.baseAddress)
+            params.devices = buffer.baseAddress
             params.split_mode = LLAMA_SPLIT_MODE_NONE
             params.main_gpu = 0
             params.n_gpu_layers = Int32.max

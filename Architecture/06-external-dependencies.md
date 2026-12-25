@@ -1,6 +1,6 @@
 # External Git Dependencies
 
-The public `AFMKit` package has one exact SwiftPM dependency graph. Its optional
+On Apple platforms the public `AFMKit` package has one exact SwiftPM dependency graph. Its optional
 products preserve target and link isolation, but SwiftPM resolves the complete
 root graph even when a consumer selects only Core. Apple services link only the
 system frameworks they use. This ledger distinguishes direct dependencies, the
@@ -163,3 +163,16 @@ For each AFM-compatible MLX materialization:
 6. Replace the materialization with upstream packages only when public API,
    model correctness, performance, and macOS 26/27 package tests meet the
    recorded baseline.
+
+## Experimental Linux graph
+
+On Linux the same root manifest omits Apple-only products and external Swift packages.
+The default build does not link an inference library. The opt-in `Xe` trait adds a
+system module, `CAFMKitLlama`, as a private dependency of `AFMKitXe`.
+[build-linux-xe.sh](../Scripts/build-linux-xe.sh) builds unpatched
+[llama.cpp at 35bee031](https://github.com/ggml-org/llama.cpp/tree/35bee031e17ed2b2e8e7278b284a6c8cd120d9f8)
+and its GGML Vulkan backend. The full Git revision in the script pins the C ABI.
+The host supplies the Vulkan loader and driver, matching headers and shared libraries,
+and local model files. Never mix llama.h and shared libraries from different revisions.
+Keep the pin and script synchronized and rerun the [hardware tests](../Examples/LinuxXe/README.md)
+and downstream example on upgrades. No model weights or engine binaries ship in the package.

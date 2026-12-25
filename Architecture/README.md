@@ -8,7 +8,9 @@ root `Package.swift` remain authoritative when a document and implementation dif
 ## Scope and status
 
 AFMKit is a Swift package for embedding provider-neutral language-model
-capabilities in macOS applications. It is not an HTTP server, command-line
+capabilities in macOS applications and, experimentally, Linux applications.
+The [Linux Xe adapter](../Examples/LinuxXe/README.md) implements the model and
+embedding protocols with an in-process native runtime. AFMKit is not an HTTP server, command-line
 application, WebUI, model marketplace, or application state store. Those are
 consumer responsibilities, including maclocal-api and Vesta.
 
