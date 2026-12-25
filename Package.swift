@@ -13,7 +13,7 @@ let package = Package(
         .library(name: "AFMEvalKit", targets: ["AFMEvalKit"]),
         .library(name: "AFMKitXe", targets: ["AFMKitXe"]),
     ],
-    traits: [.trait(name: "Xe", description: "Enable the native Linux Vulkan provider")],
+    traits: [.trait(name: "Xe", description: "Enable the native Linux Vulkan or SYCL provider")],
     targets: [
         .systemLibrary(name: "CAFMKitLlama", pkgConfig: "llama"),
         .target(name: "AFMKitXe", dependencies: [

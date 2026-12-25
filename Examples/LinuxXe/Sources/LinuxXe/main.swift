@@ -5,6 +5,16 @@ import AFMOpenAICompat
 import Foundation
 
 func run(_ args: [String]) async throws {
+    if args.first == "import-mlx" {
+        guard (3...4).contains(args.count),
+              let format = XeMLXImporter.Format(rawValue: args.count == 4 ? args[3] : "q4_1") else {
+            throw AFMError.invalidRequest("Usage: LinuxXe import-mlx CHECKPOINT_DIRECTORY NEW_GGUF [q4_1|f16]")
+        }
+        let output = URL(fileURLWithPath: args[2])
+        try XeMLXImporter.convert(checkpoint: URL(fileURLWithPath: args[1]), to: output, format: format)
+        print(output.path)
+        return
+    }
     if args == ["devices"] {
         for device in XeDevice.available() {
             print("\(device.pciAddress)  \(device.name)  \(device.description)  \(device.memoryBytes >> 20) MiB")
@@ -12,7 +22,7 @@ func run(_ args: [String]) async throws {
         return
     }
     guard args.count == 4, ["chat", "embed", "bench"].contains(args[0]) else {
-        throw AFMError.invalidRequest("Usage: LinuxXe devices | (chat|embed|bench) PCI_ADDRESS LOCAL_GGUF TEXT")
+        throw AFMError.invalidRequest("Usage: LinuxXe devices | import-mlx DIR NEW_GGUF [q4_1|f16] | (chat|embed|bench) PCI_ADDRESS LOCAL_GGUF TEXT")
     }
     let name = ProcessInfo.processInfo.environment["AFMKIT_XE_BACKEND"] ?? "vulkan"
     guard let backend = XeBackend(rawValue: name) else {

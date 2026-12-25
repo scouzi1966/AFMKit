@@ -10,14 +10,38 @@ import XCTest
 /// Opt-in qualification with local files only. A configured device must be present.
 final class HardwareTests: XCTestCase {
     private func config(_ variable: String) throws -> XeConfiguration {
+        guard let path = ProcessInfo.processInfo.environment[variable] else {
+            throw XCTSkip("Set \(variable) to a local GGUF.")
+        }
+        return try config(file: URL(fileURLWithPath: path))
+    }
+
+    private func config(file: URL) throws -> XeConfiguration {
         let env = ProcessInfo.processInfo.environment
-        guard let path = env[variable] else { throw XCTSkip("Set \(variable) to a local GGUF.") }
         let pci = try XCTUnwrap(env["AFMKIT_XE_PCI"])
         let backend = try XCTUnwrap(XeBackend(rawValue: env["AFMKIT_XE_BACKEND"] ?? "vulkan"))
         let device = try XCTUnwrap(XeDevice.available().first { $0.backend == backend && $0.pciAddress == pci })
         print("Xe test device: \(device)")
-        return try XeConfiguration(modelID: "local", file: URL(fileURLWithPath: path), pciAddress: pci,
-                                   contextSize: 2048, backend: backend)
+        return try XeConfiguration(modelID: "local", file: file, pciAddress: pci, contextSize: 2048, backend: backend)
+    }
+
+    func testImportedMLXChat() async throws {
+        guard let path = ProcessInfo.processInfo.environment["AFMKIT_XE_MLX"] else {
+            throw XCTSkip("Set AFMKIT_XE_MLX to a local MLX chat checkpoint directory.")
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).gguf")
+        let config = try config(file: file)
+        try XeMLXImporter.convert(checkpoint: URL(fileURLWithPath: path), to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let registry = AFMProviderRegistry()
+        try registry.register(XeProvider(models: [config]))
+        let engine = try AFMEngine(providerID: "xe", modelID: "local", registry: registry)
+        try await engine.load()
+        let response = try await engine.respond(
+            to: [Message(role: "user", content: "What is the capital of France? Reply with just the city name.")],
+            .init(temperature: 0, maxTokens: 24))
+        XCTAssertTrue(response.content.lowercased().contains("paris"))
+        await engine.unload()
     }
 
     func testChat() async throws {
