@@ -13,10 +13,11 @@ final class HardwareTests: XCTestCase {
         let env = ProcessInfo.processInfo.environment
         guard let path = env[variable] else { throw XCTSkip("Set \(variable) to a local GGUF.") }
         let pci = try XCTUnwrap(env["AFMKIT_XE_PCI"])
-        let device = try XCTUnwrap(XeDevice.available().first { $0.pciAddress == pci })
+        let backend = try XCTUnwrap(XeBackend(rawValue: env["AFMKIT_XE_BACKEND"] ?? "vulkan"))
+        let device = try XCTUnwrap(XeDevice.available().first { $0.backend == backend && $0.pciAddress == pci })
         print("Xe test device: \(device)")
         return try XeConfiguration(modelID: "local", file: URL(fileURLWithPath: path), pciAddress: pci,
-                                   contextSize: 2048)
+                                   contextSize: 2048, backend: backend)
     }
 
     func testChat() async throws {
@@ -59,7 +60,16 @@ final class HardwareTests: XCTestCase {
         XCTAssertEqual(replay.content, response.content)
         await engine.unload()
 
-        let missing = try XeConfiguration(modelID: "missing", file: config.file, pciAddress: "ffff:ff:1f.7")
+        let other: XeBackend = config.backend == .vulkan ? .sycl : .vulkan
+        if !XeDevice.available().contains(where: { $0.pciAddress == config.pciAddress && $0.backend == other }) {
+            let mismatch = try XeConfiguration(modelID: "other", file: config.file,
+                                               pciAddress: config.pciAddress, backend: other)
+            do {
+                _ = try await XeLanguageModel(configuration: mismatch).load()
+                XCTFail("A different backend on the same PCI address must not be selected")
+            } catch AFMError.unavailable {}
+        }
+        let missing = try XeConfiguration(modelID: "missing", file: config.file, pciAddress: "ffff:ff:1f.7", backend: config.backend)
         let unbound = XeLanguageModel(configuration: missing)
         do {
             _ = try await unbound.load()
@@ -92,10 +102,12 @@ final class HardwareTests: XCTestCase {
         XCTAssertEqual(fromIDs.tokenCounts, [ids.count])
         XCTAssertEqual(result.tokenCounts[0], ids.count)
         XCTAssertEqual(dot(vectors[0], fromIDs.vectors[0]), 1, accuracy: 0.0001)
-        // Cross a native microbatch boundary and verify the next independent input.
-        let longer = try await model.embedTokenIDs([Array(repeating: ids[0], count: 513), ids])
-        XCTAssertEqual(longer.tokenCounts, [513, ids.count])
-        XCTAssertEqual(dot(vectors[0], longer.vectors[1]), 1, accuracy: 0.0001)
+        // Exercise consecutive asynchronous copies across microbatch boundaries.
+        let long = Array(repeating: ids[0], count: 1025)
+        let longer = try await model.embedTokenIDs([Array(long.prefix(513)), long, ids, long])
+        XCTAssertEqual(longer.tokenCounts, [513, 1025, ids.count, 1025])
+        XCTAssertEqual(dot(vectors[0], longer.vectors[2]), 1, accuracy: 0.0001)
+        XCTAssertEqual(dot(longer.vectors[1], longer.vectors[3]), 1, accuracy: 0.0001)
         for invalid in [[], [-1], [Int.max], Array(repeating: 1, count: entry.maxInputTokens + 1)] {
             do {
                 _ = try await model.embedTokenIDs([invalid])

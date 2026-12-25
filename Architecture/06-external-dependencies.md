@@ -169,10 +169,14 @@ For each AFM-compatible MLX materialization:
 On Linux the same root manifest omits Apple-only products and external Swift packages.
 The default build does not link an inference library. The opt-in `Xe` trait adds a
 system module, `CAFMKitLlama`, as a private dependency of `AFMKitXe`.
-[build-linux-xe.sh](../Scripts/build-linux-xe.sh) builds unpatched
+[build-linux-xe.sh](../Scripts/build-linux-xe.sh) builds
 [llama.cpp at 35bee031](https://github.com/ggml-org/llama.cpp/tree/35bee031e17ed2b2e8e7278b284a6c8cd120d9f8)
-and its GGML Vulkan backend. The full Git revision in the script pins the C ABI.
-The host supplies the Vulkan loader and driver, matching headers and shared libraries,
-and local model files. Never mix llama.h and shared libraries from different revisions.
+and either the GGML Vulkan backend (default) or SYCL with oneDNN. Vulkan uses
+unmodified upstream sources. The SYCL build applies a [PCI metadata patch](../Scripts/xe/sycl-pci.patch)
+to a private snapshot because the pinned revision omits SYCL device IDs. The patch
+leaves compute kernels unchanged. The full Git revision in the script pins the C ABI.
+The host supplies matching headers, shared libraries, drivers, local GGUF files and
+the Vulkan loader or Intel oneAPI runtime. Use separate build and library paths for
+the two backends. Never mix llama.h and shared libraries from different revisions.
 Keep the pin and script synchronized and rerun the [hardware tests](../Examples/LinuxXe/README.md)
 and downstream example on upgrades. No model weights or engine binaries ship in the package.

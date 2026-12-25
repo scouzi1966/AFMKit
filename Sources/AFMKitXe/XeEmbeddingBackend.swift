@@ -10,6 +10,7 @@ public actor XeEmbeddingBackend: EmbeddingBackend, AFMTextTokenizing {
     public nonisolated let modelID: String
     public nonisolated let nativeDimension: Int
     public nonisolated let maxInputTokens: Int
+    private let backend: XeBackend
     private let runtime: XeRuntime
 
     public init(configuration: XeConfiguration) throws {
@@ -18,6 +19,7 @@ public actor XeEmbeddingBackend: EmbeddingBackend, AFMTextTokenizing {
             throw EmbeddingError.backendUnavailable(id: configuration.modelID, reason: "Last-token pooling required.")
         }
         modelID = configuration.modelID
+        backend = configuration.backend
         nativeDimension = Int(llama_model_n_embd_inp(loaded.model))
         maxInputTokens = configuration.contextSize
         runtime = loaded
@@ -27,7 +29,7 @@ public actor XeEmbeddingBackend: EmbeddingBackend, AFMTextTokenizing {
         let entry = EmbeddingModelEntry(
             id: modelID, backend: .xe, nativeDimension: nativeDimension, supportsMatryoshka: false,
             pooling: .lastToken, normalized: true, maxInputTokens: maxInputTokens,
-            description: "Local GGUF embedding via Vulkan", createdEpoch: createdEpoch)
+            description: "Local GGUF embedding via \(backend.rawValue)", createdEpoch: createdEpoch)
         return PreloadedEmbeddingResolver(entry: entry, backend: self)
     }
 

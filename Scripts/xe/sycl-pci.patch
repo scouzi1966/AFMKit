@@ -1,0 +1,18 @@
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -4523,2 +4523,3 @@
+     std::string description;
++    std::string pci_address;
+     int op_offload_min_batch_size;
+@@ -4549,2 +4550,4 @@
+ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
++    const auto * ctx = static_cast<const ggml_backend_sycl_device_context *>(dev->context);
++    props->device_id = ctx->pci_address.empty() ? nullptr : ctx->pci_address.c_str();
+     props->name        = ggml_backend_sycl_device_get_name(dev);
+@@ -5067,2 +5070,6 @@
+                 dev_ctx->description = prop.get_name();
++                const auto & device = dpct::dev_mgr::instance().get_device(i);
++                if (device.has(sycl::aspect::ext_intel_pci_address)) {
++                    dev_ctx->pci_address = device.get_info<sycl::ext::intel::info::device::pci_address>();
++                }
+                 dev_ctx->op_offload_min_batch_size = min_batch_size;

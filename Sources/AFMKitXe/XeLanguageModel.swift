@@ -5,7 +5,7 @@ import Foundation
 
 /// Only the host's catalog is addressable through the provider registry.
 public struct XeProvider: AFMProviderFactory {
-    public let descriptor = AFMProviderDescriptor(id: "xe", displayName: "Xe Vulkan", privacyBoundary: .device)
+    public let descriptor = AFMProviderDescriptor(id: "xe", displayName: "Xe GGUF", privacyBoundary: .device)
     private let models: [XeConfiguration]
 
     public init(models: [XeConfiguration]) throws {
@@ -44,8 +44,8 @@ public actor XeLanguageModel: AFMModel, AFMTextTokenizing {
         guard FileManager.default.isReadableFile(atPath: config.file.path) else {
             return .unavailable(reason: "GGUF is not readable.")
         }
-        guard XeDevice.available().contains(where: { $0.pciAddress == config.pciAddress }) else {
-            return .unavailable(reason: "Vulkan device is unavailable.")
+        guard XeDevice.available().contains(where: { $0.backend == config.backend && $0.pciAddress == config.pciAddress }) else {
+            return .unavailable(reason: "\(config.backend.rawValue) device is unavailable.")
         }
         return .available
     }

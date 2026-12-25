@@ -11,6 +11,10 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(config.descriptor.privacyBoundary, .device)
         XCTAssertEqual(config.descriptor.requiresNetwork, false)
         XCTAssertEqual(config.descriptor.capabilities, [.text, .streaming])
+        XCTAssertEqual(config.backend, .vulkan)
+        let other = try XeConfiguration(modelID: "test", file: file, pciAddress: config.pciAddress, backend: .sycl)
+        XCTAssertEqual(other.descriptor.metadata["backend"], .string("sycl"))
+        XCTAssertNotEqual(config, other)
         XCTAssertThrowsError(try XeConfiguration(modelID: "test", file: file, pciAddress: "auto"))
         XCTAssertThrowsError(try XeConfiguration(modelID: "test", file: file, pciAddress: config.pciAddress, contextSize: -1))
         XCTAssertThrowsError(try XeConfiguration(modelID: "test", file: XCTUnwrap(URL(string: "https://example.org")),
