@@ -11,8 +11,18 @@ let package = Package(
         .library(name: "AFMKitInference", targets: ["AFMKitInference"]),
         .library(name: "AFMKitEmbeddings", targets: ["AFMKitEmbeddings"]),
         .library(name: "AFMEvalKit", targets: ["AFMEvalKit"]),
+        .library(name: "AFMKitXe", targets: ["AFMKitXe"]),
     ],
+    traits: [.trait(name: "Xe", description: "Enable the native Linux Vulkan provider")],
     targets: [
+        .systemLibrary(name: "CAFMKitLlama", pkgConfig: "llama"),
+        .target(name: "AFMKitXe", dependencies: [
+            "AFMKitCore", "AFMKitEmbeddings",
+            .target(name: "CAFMKitLlama", condition: .when(traits: ["Xe"])),
+        ]),
+        .testTarget(name: "AFMKitXeTests", dependencies: [
+            "AFMKitXe", "AFMKitInference", "AFMKitCore", "AFMKitEmbeddings", "AFMOpenAICompat",
+        ]),
         .target(name: "AFMKitCore"),
         .target(name: "AFMOpenAICompat"),
         .target(name: "AFMKitInference", dependencies: ["AFMKitCore", "AFMOpenAICompat"]),
