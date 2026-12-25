@@ -1,6 +1,31 @@
 // swift-tools-version: 6.1
 import PackageDescription
 
+#if os(Linux)
+// Keep Linux dependency resolution independent of the Apple frameworks and vendored Metal runtime.
+let package = Package(
+    name: "AFMKit",
+    products: [
+        .library(name: "AFMKitCore", targets: ["AFMKitCore"]),
+        .library(name: "AFMOpenAICompat", targets: ["AFMOpenAICompat"]),
+        .library(name: "AFMKitInference", targets: ["AFMKitInference"]),
+        .library(name: "AFMKitEmbeddings", targets: ["AFMKitEmbeddings"]),
+        .library(name: "AFMEvalKit", targets: ["AFMEvalKit"]),
+    ],
+    targets: [
+        .target(name: "AFMKitCore"),
+        .target(name: "AFMOpenAICompat"),
+        .target(name: "AFMKitInference", dependencies: ["AFMKitCore", "AFMOpenAICompat"]),
+        .target(name: "AFMKitEmbeddings", exclude: ["NLContextualEmbeddingBackend.swift"]),
+        .target(name: "AFMEvalKit", dependencies: ["AFMOpenAICompat"]),
+        .testTarget(name: "AFMKitCoreTests", dependencies: ["AFMKitCore"]),
+        .testTarget(name: "AFMOpenAICompatTests", dependencies: ["AFMOpenAICompat"]),
+        .testTarget(name: "AFMKitInferenceTests", dependencies: ["AFMKitInference", "AFMKitCore", "AFMOpenAICompat"]),
+        .testTarget(name: "AFMKitEmbeddingsTests", dependencies: ["AFMKitEmbeddings"]),
+        .testTarget(name: "AFMEvalKitTests", dependencies: ["AFMEvalKit"]),
+    ]
+)
+#else
 // Keep no_cuda.cpp so Apple-platform builds link MLX's CUDA capability stubs.
 // SwiftPM ignores CUDA translation units, but the C++ implementation and
 // header-only subtrees must be excluded explicitly.
@@ -507,3 +532,4 @@ let package = Package(
     targets: targets,
     cxxLanguageStandard: .gnucxx20
 )
+#endif

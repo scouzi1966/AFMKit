@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 public enum AFMGenerationAdmissionError: Error, Hashable, Sendable {
     case capacity
@@ -18,7 +17,7 @@ public final class AFMGenerationLease: @unchecked Sendable {
         var providerOwnsTelemetry = false
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state = AFMStateLock(initialState: State())
     private let releaseOperation: @Sendable () -> Void
     private let abandonmentOperation: @Sendable () -> Void
 

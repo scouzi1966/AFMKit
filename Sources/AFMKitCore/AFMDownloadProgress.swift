@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 /// Provider-neutral metadata attached to aggregate model download progress.
 public enum AFMDownloadProgressUserInfo {
@@ -13,7 +12,7 @@ public enum AFMDownloadProgressUserInfo {
         public let expectedBytes: Int64
         public let destination: URL?
         public let progress: Progress
-        private let transport: OSAllocatedUnfairLock<String>
+        private let transport: AFMStateLock<String>
 
         public init(
             path: String,
@@ -26,7 +25,7 @@ public enum AFMDownloadProgressUserInfo {
             self.expectedBytes = expectedBytes
             self.destination = destination
             self.progress = progress
-            self.transport = OSAllocatedUnfairLock(initialState: transport)
+            self.transport = AFMStateLock(initialState: transport)
         }
 
         public func setTransport(_ value: String) {

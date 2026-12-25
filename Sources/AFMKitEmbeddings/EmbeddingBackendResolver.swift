@@ -38,6 +38,7 @@ public struct PreloadedEmbeddingResolver: EmbeddingBackendResolver {
     public func advertisedModels() async -> [EmbeddingModelEntry] { [entry] }
 }
 
+#if canImport(NaturalLanguage)
 /// Lazily loads + caches Apple NaturalLanguage contextual embedding backends on
 /// first use. Apple-only; never initializes MLX. Used by the unified main server.
 public actor LazyAppleEmbeddingResolver: EmbeddingBackendResolver {
@@ -71,3 +72,4 @@ public actor LazyAppleEmbeddingResolver: EmbeddingBackendResolver {
 
     public func advertisedModels() async -> [EmbeddingModelEntry] { registry.shippedModels() }
 }
+#endif
