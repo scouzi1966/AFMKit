@@ -125,12 +125,14 @@ argument. A missing backend or PCI address fails the load.
   the embedding backend and resolver to free the model.
 - Apple Foundation Models, NaturalLanguage, MLX and the other Apple service
   implementations remain on Apple platforms. The Linux Xe provider reads GGUF.
-  A packed MLX checkpoint requires [offline conversion](MLX.md) before loading on Xe.
+  Use [the native Swift importer](MLX.md) for supported 4-bit MLX Llama 3 and
+  Qwen3 chat checkpoints. The same GGUF works with either backend.
 
 ## B70 qualification
 
-The Linux release suite passed 72 XCTest cases and 9 Swift Testing cases
-on each backend with Swift 6.2.3, Ubuntu 24.04 and both fixtures enabled. The native loader
+The Linux release suite passed 79 XCTest cases and 9 Swift Testing cases
+on each backend with Swift 6.2.3, Ubuntu 24.04, both GGUF fixtures and
+the optional MLX import test enabled. The native loader
 reported 29 of 29 layers offloaded to the selected B70 for each model.
 The chat smoke test returned “Paris” on both backends. Embedding vectors had
 1,024 components. The query in `HardwareTests` scored 0.735 against the Paris

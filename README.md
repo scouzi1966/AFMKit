@@ -10,7 +10,7 @@ decisions are in [`Architecture/`](Architecture/README.md).
 
 ## Package architecture
 
-On Linux, see the [Xe quickstart](Examples/LinuxXe/README.md) for in-process chat and embeddings with Vulkan or Intel SYCL. The default Linux build includes the portable Swift contracts, inference facade, embedding interfaces and evaluation tools. The optional `Xe` trait enables local GGUF inference. See the [single-B70 benchmarks](Examples/LinuxXe/Benchmarks/README.md) for Qwen3 8B, 14B and 32B.
+On Linux, see the [Xe quickstart](Examples/LinuxXe/README.md) for in-process chat and embeddings with Vulkan or Intel SYCL. The default Linux build includes the portable Swift contracts, inference facade, embedding interfaces and evaluation tools. The optional `Xe` trait enables local GGUF inference. See the [single-B70 benchmarks](Examples/LinuxXe/Benchmarks/README.md) for Qwen3 8B, 14B and 32B. The [Swift importer](Examples/LinuxXe/MLX.md) converts supported 4-bit MLX Llama 3 and Qwen3 chat checkpoints locally.
 
 On Apple platforms, the root Swift package exposes the following products, depending on the compiler.
 
