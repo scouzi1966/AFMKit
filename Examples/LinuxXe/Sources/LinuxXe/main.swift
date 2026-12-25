@@ -11,10 +11,15 @@ func run(_ args: [String]) async throws {
         }
         return
     }
-    guard args.count == 4, ["chat", "embed"].contains(args[0]) else {
-        throw AFMError.invalidRequest("Usage: LinuxXe devices | (chat|embed) PCI_ADDRESS LOCAL_GGUF TEXT")
+    guard args.count == 4, ["chat", "embed", "bench"].contains(args[0]) else {
+        throw AFMError.invalidRequest("Usage: LinuxXe devices | (chat|embed|bench) PCI_ADDRESS LOCAL_GGUF TEXT")
     }
-    let config = try XeConfiguration(modelID: "local", file: URL(fileURLWithPath: args[2]), pciAddress: args[1])
+    let name = ProcessInfo.processInfo.environment["AFMKIT_XE_BACKEND"] ?? "vulkan"
+    guard let backend = XeBackend(rawValue: name) else {
+        throw AFMError.invalidRequest("AFMKIT_XE_BACKEND must be vulkan or sycl.")
+    }
+    let config = try XeConfiguration(modelID: "local", file: URL(fileURLWithPath: args[2]),
+                                     pciAddress: args[1], backend: backend)
     if args[0] == "embed" {
         let embeddings = try XeEmbeddingBackend(configuration: config)
         let result = try await embeddings.embed([args[3]])
@@ -28,6 +33,11 @@ func run(_ args: [String]) async throws {
     let engine = try AFMEngine(providerID: "xe", modelID: "local", registry: registry)
     try await engine.load()
     let messages = [Message(role: "user", content: args[3])]
+    if args[0] == "bench" {
+        try await benchmark(engine, messages: messages, backend: backend, config: config)
+        await engine.unload()
+        return
+    }
     for try await delta in engine.streamRespond(to: messages, .init(temperature: 0, maxTokens: 128)) {
         FileHandle.standardOutput.write(Data(delta.utf8))
     }
