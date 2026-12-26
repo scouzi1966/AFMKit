@@ -1,0 +1,63 @@
+import MLX
+import XCTest
+@testable import AFMKitMLX
+
+final class DeepseekV41DecodeMetalTests: XCTestCase {
+    func testDenseBlockMatchesMLXForVerificationAndGroupedAttention() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // The inputs are dyadic fractions so every partial sum is exactly
+        // representable. Exercise signed weights and E4M3 subnormal values.
+        for groups in [1, 8] {
+            let k = 1280, n = 128
+            let codes: [UInt32] = [0x01380080, 0xA83DB002, 0xB3841895, 0xB8380204]
+            let packed = (0..<(groups * n * k / 4)).map { codes[($0 + $0 / 7) % codes.count] }
+            let shape = groups == 1 ? [n] : [groups, n]
+            let w = MLXArray(packed, shape + [k / 4])
+            let blocks = arange(groups * n / 32).reshaped(-1, 1)
+            let scales = ((blocks + arange(k / 32)) % 4 + 122).asType(.uint8)
+            let s = contiguous(repeated(scales, count: 32, axis: 0)).reshaped(shape + [k / 32])
+            for batch in [2, 3, 4, 5, 6, 7, 8, 10, 12] {
+                let values = (arange(batch * groups * k).asType(.float32) % 19 - 9) / 16
+                let x = values.reshaped(groups == 1 ? [batch, k] : [batch, groups, k]).asType(.bfloat16)
+                let y = quantizedMM(groups == 1 ? x : x.transposed(1, 0, 2), w, scales: s,
+                                    biases: nil, groupSize: 32, bits: 8, mode: .mxfp8)
+                let expected = groups == 1 ? y : y.transposed(1, 0, 2)
+                if batch <= 6 {
+                    for columns in [2, 4] {
+                        let fused = V41DecodeMetal.project(x, weight: w, scale: s, columns: columns)
+                        XCTAssertTrue((fused .== expected).all().item(Bool.self))
+                    }
+                }
+                let actual = V41DecodeMetal.project(x, weight: w, scale: s)
+                XCTAssertEqual(actual.shape, expected.shape)
+                XCTAssertEqual(actual.dtype, expected.dtype)
+                XCTAssertTrue((actual .== expected).all().item(Bool.self))
+            }
+        }
+    }
+
+    func testExpertPairMatchesSeparateGathersWithDifferentRoutesAndScales() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let k = 5120, n = 128, experts = 7
+        let gate = MLXArray.full([experts, n, k / 8], values: MLXArray(UInt32(0x76543210)))
+        let up = MLXArray.full([experts, n, k / 8], values: MLXArray(UInt32(0x89ABCDEF)))
+        let base = arange(experts * n * k / 32).reshaped(experts, n, k / 32)
+        let gs = (base % 7 + 121).asType(.uint8), us = (base % 3 + 125).asType(.uint8)
+        for (tokens, routes) in [(1, 3), (1, 6), (4, 6), (6, 3)] {
+            let ids = ((arange(tokens * routes) * 5 + 1) % experts).reshaped(tokens, routes).asType(.uint32)
+            let x = ((arange(tokens * k).asType(.float32) % 17 - 8) / 16)
+                .reshaped(tokens, 1, 1, k).asType(.bfloat16)
+            let expectedGate = V41Weights.Projection(weight: gate, scales: gs)(x, ids, sorted: false)
+            let expectedUp = V41Weights.Projection(weight: up, scales: us)(x, ids, sorted: false)
+            let pair = V41DecodeMetal.gateUp(x, ids: ids, gate: gate, gateScale: gs, up: up, upScale: us)
+            let expected = concatenated([expectedGate, expectedUp], axis: -1)
+            XCTAssertEqual(pair.shape, expected.shape)
+            XCTAssertEqual(pair.dtype, expected.dtype)
+            XCTAssertTrue((pair .== expected).all().item(Bool.self))
+            let scores = MLXArray.ones([tokens, routes, 1, 1]) / 8
+            let actual = V41Weights.expertHidden(pair, scores: scores)
+            let hidden = V41Weights.expertHidden(expectedGate, expectedUp, scores: scores)
+            XCTAssertTrue((actual .== hidden).all().item(Bool.self))
+        }
+    }
+}

@@ -1352,7 +1352,7 @@ actor BatchScheduler {
                 // request into `batchCaches`; that transition is unsupported
                 // and traps. Keep every later admission request-owned as well.
                 if Self.shouldUseIndependentPrefill(
-                    cacheModeIsIndependent: cacheMode == .independent || ownsQwenMTPSessions,
+                    cacheModeIsIndependent: cacheMode == .independent || ownsQwenMTPSessions || model is DeepseekV41Model,
                     acceptedContainsGLMMTP: accepted.contains(where: \.usesSpeculativeSession))
                 {
                     switch cacheMode {
@@ -1360,6 +1360,10 @@ actor BatchScheduler {
                         let interleaveQwenBurst = qwenMTPAdmissionInterleave
                             && accepted.count > 2 && accepted.allSatisfy(\.usesQwenMTP)
                         for (index, req) in accepted.enumerated() {
+                            if model is DeepseekV41Model, isCancellationRequested(req.id) {
+                                failPendingRequest(req, error: CancellationError())
+                                continue
+                            }
                             if req.usesGLMMTP {
                                 prefillGLMMTP(req)
                             } else if req.usesQwenMTP {
@@ -2138,6 +2142,10 @@ actor BatchScheduler {
             }
         }
         var cache = model.newCache(parameters: req.parameters)
+        if let sequence = cache.first as? V41Sequence {
+            sequence.configureDraftSampling(req.parameters)
+            sequence.cancelled = { [weak self, id = req.id] in self?.isCancellationRequested(id) ?? true }
+        }
         var generateInput = req.input
         var cachedTokens = 0
         var cacheOutcome = "miss"
@@ -2607,11 +2615,50 @@ actor BatchScheduler {
             finishSlot(at: index)
         }
         cancelledIndices.removeAll(keepingCapacity: true)
+        if model is DeepseekV41Model {
+            // Reject an exhausted request before it can advance a peer's
+            // draft window or begin a shared verifier pass.
+            for i in slots.indices.reversed() {
+                let slot = slots[i]
+                if let cache = slot.prefillCaches.first as? V41Sequence,
+                   let error = cache.decodeError(for: slot.lastTokenId) {
+                    failDeepseekSlot(at: i, error: error)
+                }
+            }
+        }
         guard !slots.isEmpty else { retainedRequestBatch?.reset(); return 0 }
         var profileLap = executionProfile == nil ? nil : DispatchTime.now().uptimeNanoseconds
         prepareUniformDecodeGroups()
 
         var groupedLogits: [UUID: MLXArray] = [:]
+        var heldDeepseek = Set<UUID>()
+        if let deepseek = model as? DeepseekV41Model, slots.count > 1 {
+            let sequences = slots.compactMap { $0.prefillCaches.first as? V41Sequence }
+            if sequences.count == slots.count {
+                do {
+                    // Drain already verified rows before starting another expensive
+                    // forward. This keeps draft/target passes together across clients.
+                    let ready = DeepseekV41Model.alignDrafts ? slots.indices.filter {
+                        sequences[$0].alreadyVerified(slots[$0].lastTokenId)
+                    } : []
+                    let selected = ready.isEmpty ? Array(slots.indices) : ready
+                    if !ready.isEmpty {
+                        for i in slots.indices where !ready.contains(i) { heldDeepseek.insert(slots[i].id) }
+                    }
+                    let rows = try deepseek.decodeBatch(
+                        tokens: selected.map { slots[$0].lastTokenId }, sequences: selected.map { sequences[$0] })
+                    for (i, logits) in zip(selected, rows) { groupedLogits[slots[i].id] = logits }
+                    if requestOwnedBatchRowsSeen.insert(slots.count).inserted {
+                        print("[BatchScheduler] DeepSeek V4.1 request-owned decode rows=\(slots.count)")
+                    }
+                } catch {
+                    for index in slots.indices.reversed() where !heldDeepseek.contains(slots[index].id) {
+                        failDeepseekSlot(at: index, error: error)
+                    }
+                    return 0
+                }
+            }
+        }
         if enablesRequestOwnedDecodeBatch, let adapter = model as? any RequestOwnedDecodeBatchModel {
             let candidates = slots.filter {
                 $0.permitsUniformDecodeGroup && $0.modelState == nil && $0.speculativeSession == nil
@@ -2804,7 +2851,10 @@ actor BatchScheduler {
                     }
                 }
             }
-            if let token = sharedQwenTokens[slot.id] {
+            if heldDeepseek.contains(slot.id) {
+                sampledTokens.append(MLXArray(Int32(0)))
+                sampledLogits.append(nil)
+            } else if let token = sharedQwenTokens[slot.id] {
                 sampledTokens.append(MLXArray(Int32(token)))
                 sampledLogits.append(nil)
             } else if qwenMTPSharedVerification,
@@ -2862,7 +2912,11 @@ actor BatchScheduler {
                 completedIndices.append(slotIndex)
                 continue
             }
-            if heldQwenSlotIDs.contains(slot.id) { continue }
+            if (slot.prefillCaches.first as? V41Sequence)?.failure != nil {
+                completedIndices.append(slotIndex)
+                continue
+            }
+            if heldQwenSlotIDs.contains(slot.id) || heldDeepseek.contains(slot.id) { continue }
             let tokenArray = sampledTokens[requestIndex]
             if dispatchSampledToken(
                 tokenArray,
@@ -2882,13 +2936,17 @@ actor BatchScheduler {
             profileLap = now
         }
         for index in Set(completedIndices).sorted().reversed() {
-            finishSlot(at: index)
+            if let error = (slots[index].prefillCaches.first as? V41Sequence)?.failure {
+                failDeepseekSlot(at: index, error: error)
+            } else {
+                finishSlot(at: index)
+            }
         }
         if let start = profileLap {
             executionProfile?.record(.independentRetire, rows: activeSlotIDs.count,
                 nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
         }
-        return activeSlotIDs.count - heldQwenSlotIDs.count
+        return activeSlotIDs.count - heldQwenSlotIDs.count - heldDeepseek.count
     }
 
     // MARK: - Batched Prefill
@@ -3305,6 +3363,21 @@ actor BatchScheduler {
         StatsAggregator.shared.requestCompleted()
     }
 
+    // DeepSeek has independent caches, no shared dense rows, tool matcher
+    // state or radix snapshots to persist. Never emit a success trailer.
+    private func failDeepseekSlot(at index: Int, error: Error) {
+        retainedRequestBatch?.reset()
+        let slot = slots.remove(at: index)
+        clearCancellation(slot.id)
+        slot.constraintRuntime?.matcherHandle?.release()
+        slot.continuation.finish(throwing: error)
+        _inFlightCount.withLock { $0 = max(0, $0 - 1) }
+        publishAdmission()
+        StatsAggregator.shared.requestSucceeded(reason: error is CancellationError ? "abort" : "error")
+        StatsAggregator.shared.requestCompleted()
+        if slots.isEmpty { cacheMode = .empty }
+    }
+
     /// Finish a completed slot: save prefix cache, yield timing info, remove from batch.
     private func finishSlot(at index: Int) {
         retainedRequestBatch?.reset()
@@ -3372,7 +3445,7 @@ actor BatchScheduler {
         logCacheProfile(
             phase: "save",
             mode: "batch",
-            outcome: slot.prefixCacheTokens.isEmpty || wasCancelled ? "skip" : "save",
+            outcome: saveInsertTime == nil ? "skip" : "save",
             inputTokenCount: slot.inputTokens.count,
             cachedTokenCount: slot.cachedTokens,
             promptTime: slot.prefillTime,

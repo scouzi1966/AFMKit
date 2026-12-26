@@ -197,6 +197,10 @@ final class DeepseekV41WeightsTests: XCTestCase {
         let input = MLXArray([Float](repeating: 1, count: 256) +
                              [Float](repeating: 3, count: 256), [2, 2, 128]).asType(.bfloat16)
         let out = V41Weights.projectFP8(input, weight: weight, scale: scales)
+        for columns in [1, 2, 4] {
+            let result = V41DecodeMetal.project(input, weight: weight, scale: scales, columns: columns)
+            XCTAssertTrue((result .== out).all().item(Bool.self))
+        }
         XCTAssertEqual(out.shape, [2, 2, 128])
         XCTAssertEqual(out.dtype, .bfloat16)
         XCTAssertEqual(out[.ellipsis, 0].asType(.float32).asArray(Float.self), [128, 256, 384, 768])
@@ -240,5 +244,22 @@ final class DeepseekV41WeightsTests: XCTestCase {
         XCTAssertEqual(output[0], -200 / (1 + exp(Float(20))), accuracy: 1e-8)
         XCTAssertEqual(output[1], 100 / (1 + exp(Float(-10))), accuracy: 1e-4)
         XCTAssertEqual(output[2], -output[1], accuracy: 1e-4)
+    }
+}
+
+extension DeepseekV41WeightsTests {
+    func testVerificationHeadMatchesSeparateCalls() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let x = ((arange(6 * 5120).asType(.float32) % 29 - 14) / 16).reshaped(6, 5120)
+        let weights = ((arange(17 * 5120).asType(.float32) % 31 - 15) / 32)
+            .asType(.bfloat16).reshaped(17, 5120)
+        for n in 2...6 {
+            let result = V41Weights.projectHead(x[..<n], weight: weights)
+            XCTAssertEqual(result.shape, [1, n, 17])
+            for i in 0..<n {
+                XCTAssertEqual(result[0, i].asArray(Float.self),
+                               V41Weights.projectHead(x[i], weight: weights).asArray(Float.self))
+            }
+        }
     }
 }

@@ -44,6 +44,10 @@ final class DeepseekV41CheckpointTests: XCTestCase {
         let layout = try AFMDeepseekV41Layout.flashConfiguration(raw)
         let dense = try V41ShardIndex(directory: folder).validate(layout: layout)
         XCTAssertEqual(dense.count, 1214)
+        let speculative = try V41ShardIndex(directory: folder, draft: true).validate(layout: layout, draft: true)
+        XCTAssertTrue(speculative.contains("mtp.0.main_proj.weight"))
+        XCTAssertTrue(speculative.contains("mtp.2.markov_head.head.weight"))
+        XCTAssertTrue(speculative.contains("mtp.2.confidence_head.proj.weight"))
         XCTAssertFalse(dense.contains { $0.contains(".engram.embed.") || $0.contains(".experts.") })
     }
 

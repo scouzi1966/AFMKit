@@ -1,4 +1,5 @@
 import MLX
+import MLXLMCommon
 import XCTest
 @testable import AFMKitMLX
 
@@ -9,10 +10,10 @@ final class DeepseekV41AttentionTests: XCTestCase {
 
     func testBoundedReplayCoversAllTokensAndKeepsTheFullDecoderTail() {
         for count in [1, 127, 128, 129, 513, 1153, 16530, 32768] {
-            for step in [63, 512, 1024, 4096] {
+            for step in [63, 512, 1024, 2048, 4096, 8192] {
                 let chunks = DeepseekV41Model.prefillChunks(count: count, offset: 0, step: step, bounded: true)
                 XCTAssertEqual(chunks.flatMap { $0.range }, Array(0..<count))
-                XCTAssertTrue(chunks.allSatisfy { $0.range.count <= min(step, 1024) })
+                XCTAssertTrue(chunks.allSatisfy { $0.range.count <= min(step, 4096) })
                 let tail = chunks.filter { !$0.encoderOnly }.flatMap { $0.range }
                 XCTAssertEqual(tail, Array(max(0, count - 128)..<count))
             }
@@ -165,5 +166,91 @@ final class DeepseekV41AttentionTests: XCTestCase {
         XCTAssertEqual(Array(split.prefix(16)), Array(shared.prefix(16)))
         XCTAssertEqual(shared[16], 0)
         XCTAssertEqual(split[16], 0.25)
+    }
+}
+
+extension DeepseekV41AttentionTests {
+    func testVerificationRollsBackWindowsAndPendingPairs() {
+        for start in [1, 126, 127, 128, 129] {
+            for accepted in 1...6 {
+                let cache = V41AttentionCache()
+                let prefix = arange(start).reshaped(-1, 1)
+                _ = cache.appendWindow(prefix, layer: 2)
+                _ = cache.completeGroups(prefix, layer: 2, ratio: 2)
+                cache.beginVerification()
+                let trial = arange(start, start + 6).reshaped(-1, 1)
+                _ = cache.appendWindow(trial, layer: 2)
+                _ = cache.completeGroups(trial, layer: 2, ratio: 2)
+                cache.finishVerification(discard: 6 - accepted)
+                let end = start + accepted
+                let next = MLXArray([999]).reshaped(1, 1)
+                let keys = cache.appendWindow(next, layer: 2).keys
+                XCTAssertEqual(keys.asArray(Int.self), Array(max(0, end - 127)..<end) + [999])
+                let pair = cache.completeGroups(next, layer: 2, ratio: 2)
+                XCTAssertEqual(pair?.asArray(Int.self), end.isMultiple(of: 2) ? nil : [end - 1, 999])
+            }
+        }
+    }
+}
+
+extension DeepseekV41AttentionTests {
+    func testLookupUsesOnlyKnownContinuationAndHonorsBudget() {
+        var lookup = V41Lookup()
+        XCTAssertEqual(lookup.continuation(limit: 5), [])
+        lookup.append(Array(0...12))
+        lookup.append(Array(0...3))
+        XCTAssertEqual(lookup.continuation(limit: 5), [])
+        lookup.append([4])
+        XCTAssertEqual(lookup.continuation(limit: 3), [5, 6, 7])
+        lookup.append([42])
+        XCTAssertEqual(lookup.continuation(limit: 5), [])
+    }
+}
+
+extension DeepseekV41AttentionTests {
+    func testConfidenceLimitsSpeculativeWork() {
+        XCTAssertEqual(DeepseekV41Model.verificationDepth([0.1, 1]), 1)
+        XCTAssertEqual(DeepseekV41Model.verificationDepth([1, 0.7, 0.25, 0.8]), 2)
+        XCTAssertEqual(DeepseekV41Model.verificationDepth([1, 1, 1, 1, 1]), 5)
+        XCTAssertEqual(DeepseekV41Model.verificationDepth([1, .nan]), 1)
+    }
+}
+
+extension DeepseekV41AttentionTests {
+    func testResidualSamplerMarginalMatchesTarget() {
+        let target = MLXArray([Float(0.2), 0.75, 0.05, 0], [1, 1, 4])
+        for proposal in [[Float(0.2), 0.75, 0.05, 0], [0.5, 0.2, 0.1, 0.2], [1, 0, 0, 0], [0, 0, 0, 1]] {
+            let q = MLXArray(proposal, [1, 4])
+            var result = MLXArray.zeros(like: target)
+            for i in proposal.indices where proposal[i] > 0 {
+                let row = V41Sequence.conditional(target: target, proposal: q, token: i)
+                XCTAssertEqual(row.sum().item(Float.self), 1, accuracy: 1e-6)
+                result = result + proposal[i] * row
+            }
+            XCTAssertTrue(allClose(result, target).item(Bool.self))
+        }
+    }
+}
+
+extension DeepseekV41AttentionTests {
+    func testDraftSamplerBypassesFilteredAndLogprobRequests() {
+        let cache = V41Sequence(allowsDraft: true)
+        var p = GenerateParameters(temperature: 1, topP: 1)
+        p.seed = 77
+        cache.configureDraftSampling(p)
+        if ProcessInfo.processInfo.environment["AFM_V41_RESIDUAL"] != "0" {
+            XCTAssertNotNil(cache.draftRandom)
+        }
+        p.computeLogprobs = true
+        cache.configureDraftSampling(p)
+        XCTAssertNil(cache.draftRandom)
+        p.computeLogprobs = false
+        p.topK = 10
+        cache.configureDraftSampling(p)
+        XCTAssertNil(cache.draftRandom)
+        p.topK = 0
+        p.temperature = 0
+        cache.configureDraftSampling(p)
+        XCTAssertNil(cache.draftRandom)
     }
 }

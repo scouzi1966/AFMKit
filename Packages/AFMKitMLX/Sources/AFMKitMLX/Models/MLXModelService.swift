@@ -2949,7 +2949,9 @@ public final class MLXModelService:
                         self.builtinChatTemplate = Self.swiftJinjaCompatibleGLM5NextTemplate(
                             directory: modelDir)
                     }
-                    if Self.requiresSerialGeneration(canonicalModelType: modelArchitecture.canonicalModelType) {
+                    if Self.requiresSerialGeneration(canonicalModelType: modelArchitecture.canonicalModelType),
+                       !(modelArchitecture.canonicalModelType == "deepseek_v41"
+                         && ProcessInfo.processInfo.environment["AFM_V41_BATCH"] == "1") {
                         self.forceSerialGeneration = true
                         if debugLogging {
                             print("[\(ts())] [BatchScheduler] \(modelArchitecture.canonicalModelType) — forcing serial generation (batch decode unvalidated)")
@@ -3213,7 +3215,7 @@ public final class MLXModelService:
                 processor: context.processor,
                 configuration: context.configuration,
                 maxConcurrent: limit,
-                enablePrefixCaching: schedulerPrefixCaching,
+                enablePrefixCaching: schedulerPrefixCaching && !(context.model is DeepseekV41Model),
                 cacheProfilePath: self.cacheProfilePath,
                 glmMTPGenerator: glmMTPGenerator,
                 qwenMTPGenerator: qwenMTPGenerator,
@@ -3346,7 +3348,7 @@ public final class MLXModelService:
                 processor: context.processor,
                 configuration: context.configuration,
                 maxConcurrent: limit,
-                enablePrefixCaching: schedulerPrefixCaching,
+                enablePrefixCaching: schedulerPrefixCaching && !(context.model is DeepseekV41Model),
                 cacheProfilePath: self.cacheProfilePath,
                 glmMTPGenerator: glmMTPGenerator,
                 qwenMTPGenerator: qwenMTPGenerator,
@@ -4233,6 +4235,7 @@ public final class MLXModelService:
                         }).output
                 }
             }
+            (generationCache.first as? V41Sequence)?.configureDraftSampling(params)
             let generationIterator = try TokenIterator(
                 input: generateInput,
                 model: context.model,
@@ -5413,6 +5416,7 @@ public final class MLXModelService:
                             }
                         }
                         do {
+                            (generationCache.first as? V41Sequence)?.configureDraftSampling(params)
                             generationIterator = try TokenIterator(
                                 input: generateInput,
                                 model: context.model,

@@ -21,7 +21,7 @@ struct V41ShardIndex {
 
     private let tensors: [String: Tensor]
 
-    init(directory: URL) throws {
+    init(directory: URL, draft: Bool = false) throws {
         let paths = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil
         ).filter { $0.pathExtension == "safetensors" }.sorted { $0.path < $1.path }
@@ -42,7 +42,7 @@ struct V41ShardIndex {
                 throw Invalid("invalid header in \(path.lastPathComponent)")
             }
             let base = length + 8
-            for (name, item) in header where name.hasPrefix("layers.") ||
+            for (name, item) in header where name.hasPrefix("layers.") || (draft && name.hasPrefix("mtp.")) ||
                 ["embed.weight", "head.weight", "norm.weight"].contains(name) {
                 guard entries[name] == nil,
                       let metadata = item as? [String: Any],
@@ -68,7 +68,7 @@ struct V41ShardIndex {
 
     /// This backend is specialized for the Flash backbone. Reject incompatible
     /// shapes and truncated shards before allocating any of the expert banks.
-    func validate(layout: AFMDeepseekV41Layout) throws -> [String] {
+    func validate(layout: AFMDeepseekV41Layout, draft: Bool = false) throws -> [String] {
         var dense = [String]()
         func require(_ name: String, _ shape: [Int], _ dtype: String = "BF16") throws {
             let t = try tensor(name)
@@ -88,8 +88,18 @@ struct V41ShardIndex {
         try require("embed.weight", [129280, 5120])
         try require("head.weight", [129280, 5120])
         try require("norm.weight", [5120])
-        for (i, layer) in layout.layers.enumerated() {
-            let p = "layers.\(i)."
+        if draft {
+            try fp8("mtp.0.main_proj", 5120, 15360)
+            try require("mtp.0.main_norm.weight", [5120])
+            try require("mtp.2.norm.weight", [5120])
+            try require("mtp.2.confidence_head.proj.weight", [1, 5376])
+            try require("mtp.2.markov_head.embed.weight", [129280, 256])
+            try require("mtp.2.markov_head.head.weight", [129280, 256])
+        }
+        for i in 0..<(draft ? 43 : 40) {
+            let layer = i < 40 ? layout.layers[i] : nil
+            let p = V41Weights.root(i)
+            let count = i < 40 ? 384 : 128
             for module in ["attn", "ffn"] {
                 try require(p + module + "_norm.weight", [5120])
                 try require(p + "hc_\(module)_fn", [24, 20480], "F32")
@@ -104,31 +114,31 @@ struct V41ShardIndex {
             try fp8(p + "attn.wkv", 512, 5120)
             try fp8(p + "attn.wo_a", 8192, 4096)
             try fp8(p + "attn.wo_b", 5120, 8192)
-            if layer.compressedKVSource == i {
+            if layer?.compressedKVSource == i {
                 try require(p + "attn.compressor.norm.weight", [512])
                 try require(p + "attn.compressor.wkv.weight", [512, 5120])
-                if layer.compressionRatio > 1 {
+                if (layer?.compressionRatio ?? 0) > 1 {
                     try require(p + "attn.compressor.wgate.weight", [512, 5120])
                 }
                 try require(p + "attn.indexer.wk.weight", [128, 512])
                 try require(p + "attn.indexer.k_norm.weight", [128])
             }
-            if layer.indexSource == i {
+            if layer?.indexSource == i {
                 try require(p + "attn.indexer.weights_proj.weight", [32, 5120])
                 try fp8(p + "attn.indexer.wq_b", 4096, 1280)
             }
-            if let rows = layer.engramRows {
+            if let rows = layer?.engramRows {
                 try require(p + "engram.embed.weight", [rows, 256], "F8_E4M3")
                 try require(p + "engram.embed.scale", [rows, 8], "F8_E8M0")
                 try require(p + "engram.q_weight", [4, 5120])
                 try require(p + "engram.k_weight", [4, 5120])
                 try fp8(p + "engram.wkv", 25600, 6144)
             }
-            try require(p + "ffn.gate.bias", [384], "F32")
-            try require(p + "ffn.gate.weight", [384, 5120])
+            try require(p + "ffn.gate.bias", [count], "F32")
+            try require(p + "ffn.gate.weight", [count, 5120])
             for (proj, rows, cols) in V41Weights.projections {
                 try fp8(p + "ffn.shared_experts." + proj, rows, cols)
-                for e in 0..<384 {
+                for e in 0..<count {
                     let prefix = p + "ffn.experts.\(e)." + proj
                     try require(prefix + ".weight", [rows, cols / 2], "I8")
                     try require(prefix + ".scale", [rows, cols / 32], "F8_E8M0")
@@ -200,17 +210,18 @@ private final class V41TensorReader {
 
     func banks(index: V41ShardIndex, layer: Int, scales: Bool) throws -> [MLXArray] {
         try Task.checkCancellation()
+        let count = layer < 40 ? 384 : 128
         let projections = V41Weights.projections
         let suffix = scales ? "scale" : "weight"
         let bytes = 5120 * 2304 / (scales ? 32 : 2)
         let buffers = projections.map { _ in
-            UnsafeMutableRawBufferPointer.allocate(byteCount: 384 * bytes, alignment: 64)
+            UnsafeMutableRawBufferPointer.allocate(byteCount: count * bytes, alignment: 64)
         }
         defer { for buffer in buffers { buffer.deallocate() } }
         var reads = [(tensor: V41ShardIndex.Tensor, projection: Int, expert: Int)]()
         for (p, (name, _, _)) in projections.enumerated() {
-            for e in 0..<384 {
-                let tensor = try index.tensor("layers.\(layer).ffn.experts.\(e).\(name).\(suffix)")
+            for e in 0..<count {
+                let tensor = try index.tensor(V41Weights.root(layer) + "ffn.experts.\(e).\(name).\(suffix)")
                 reads.append((tensor, p, e))
             }
         }
@@ -230,9 +241,9 @@ private final class V41TensorReader {
             let (_, rows, cols) = projection
             let ptr = UnsafeRawBufferPointer(buffer)
             if scales {
-                return MLXArray(ptr, [384, rows, cols / 32], type: UInt8.self)
+                return MLXArray(ptr, [count, rows, cols / 32], type: UInt8.self)
             }
-            return MLXArray(ptr, [384, rows, cols / 8], type: UInt32.self)
+            return MLXArray(ptr, [count, rows, cols / 8], type: UInt32.self)
         }
     }
 }
@@ -281,6 +292,7 @@ final class V41Weights {
     let layout: AFMDeepseekV41Layout
     private let index: V41ShardIndex
     private let dense: [String: MLXArray]
+    private let tiled: [String: V41DenseTile]
     private let experts: [[Projection]]
 
     struct Projection {
@@ -293,10 +305,14 @@ final class V41Weights {
         }
     }
 
-    init(directory: URL, layout: AFMDeepseekV41Layout) throws {
+    static func root(_ layer: Int) -> String {
+        layer < 40 ? "layers.\(layer)." : "mtp.\(layer - 40)."
+    }
+
+    init(directory: URL, layout: AFMDeepseekV41Layout, draft: Bool = false) throws {
         self.layout = layout
-        let index = try V41ShardIndex(directory: directory)
-        let denseNames = try index.validate(layout: layout)
+        let index = try V41ShardIndex(directory: directory, draft: draft)
+        let denseNames = try index.validate(layout: layout, draft: draft)
         self.index = index
         let reader = V41TensorReader()
         var dense = [String: MLXArray]()
@@ -318,9 +334,9 @@ final class V41Weights {
         }
         // Each pair consumes exactly the same rounded activation. Stack
         // their packed rows and matching scale rows once, without requantizing.
-        for layer in layout.layers.indices {
+        for layer in 0..<(draft ? 43 : 40) {
             try Task.checkCancellation()
-            let root = "layers.\(layer)."
+            let root = Self.root(layer)
             for (first, second, pair) in [
                 ("attn.wq_a", "attn.wkv", "attn.qkv"),
                 ("ffn.shared_experts.w1", "ffn.shared_experts.w3", "ffn.shared_experts.gate_up")
@@ -337,13 +353,23 @@ final class V41Weights {
             }
         }
         self.dense = dense
+        var tiled = [String: V41DenseTile]()
+        if ProcessInfo.processInfo.environment["AFM_V41_TILE_DENSE"] == "1" {
+            for (name, scale) in dense where name.hasSuffix(".scale") {
+                try Task.checkCancellation()
+                let key = String(name.dropLast(6))
+                guard let weight = dense[key + ".weight"], weight.dtype == .uint32 else { continue }
+                tiled[key] = V41DenseTile(weight: weight, scale: scale)
+            }
+        }
+        self.tiled = tiled
         var experts = [[Projection]]()
-        for layer in layout.layers.indices {
+        for layer in 0..<(draft ? 43 : 40) {
             try Task.checkCancellation()
             let scales = try reader.banks(index: index, layer: layer, scales: true)
             let weights = try reader.banks(index: index, layer: layer, scales: false)
             experts.append(zip(weights, scales).map { Projection(weight: $0, scales: $1) })
-            FileHandle.standardError.write(Data("[V4.1] loaded MXFP4 layer \(layer + 1)/\(layout.layers.count)\n".utf8))
+            FileHandle.standardError.write(Data("[V4.1] loaded MXFP4 layer \(layer + 1)/\(draft ? 43 : 40)\n".utf8))
         }
         self.experts = experts
     }
@@ -431,40 +457,78 @@ final class V41Weights {
             uint lane = thread_position_in_grid.x % 32;
             auto input = reinterpret_cast<const device float4*>(x);
             auto w = reinterpret_cast<const device bfloat4*>(weight) + row * 1280;
-            float4 accum = 0.0f;
+            float4 accum[Batch];
+            for (uint j = 0; j < Batch; ++j) accum[j] = 0.0f;
             for (uint i = lane; i < 1280; i += 32) {
-                accum = metal::fma(input[i], float4(w[i]), accum);
+                float4 v = float4(w[i]);
+                for (uint j = 0; j < Batch; ++j)
+                    accum[j] = metal::fma(input[j * 1280 + i], v, accum[j]);
             }
-            float total = simd_sum((accum.x + accum.y) + (accum.z + accum.w));
-            if (lane == 0) out[row] = total;
+            for (uint j = 0; j < Batch; ++j) {
+                float4 a = accum[j];
+                float total = simd_sum((a.x + a.y) + (a.z + a.w));
+                if (lane == 0) out[j * Vocab + row] = total;
+            }
             """
     )
 
     static func projectHead(_ x: MLXArray, weight: MLXArray) -> MLXArray {
-        precondition(x.size == 5120 && weight.ndim == 2 && weight.dim(1) == 5120 && weight.dtype == .bfloat16)
+        let batch = x.size / 5120
+        precondition((1...6).contains(batch) && x.size == 5120 * batch && weight.ndim == 2 && weight.dim(1) == 5120 && weight.dtype == .bfloat16)
         let rows = weight.dim(0)
-        return head([x.asType(.float32), weight], grid: (32 * rows, 1, 1),
-                    threadGroup: (256, 1, 1), outputShapes: [[1, 1, rows]], outputDTypes: [.float32],
+        return head([x.asType(.float32), weight], template: [("Batch", batch), ("Vocab", rows)], grid: (32 * rows, 1, 1),
+                    threadGroup: (256, 1, 1), outputShapes: [[1, batch, rows]], outputDTypes: [.float32],
                     cacheConfiguration: true)[0]
     }
 
     func linear(_ x: MLXArray, _ prefix: String) -> MLXArray {
         let weight = self[prefix + ".weight"]
-        guard let scale = dense[prefix + ".scale"] else {
+        guard dense[prefix + ".scale"] != nil else {
             return matmul(x, weight.transposed())
         }
-        return Self.projectFP8(x, weight: weight, scale: scale)
+        return linearRounded(Self.fp8(x), prefix)
     }
 
     func linearRounded(_ x: MLXArray, _ prefix: String) -> MLXArray {
-        Self.projectRounded(x, weight: self[prefix + ".weight"], scale: self[prefix + ".scale"])
+        // At six rows and below, direct FP8 matvec avoids the cost of a full tile.
+        if x.dtype == .bfloat16, (7...24).contains(x.dim(0)), let tile = tiled[prefix] {
+            return tile(x)
+        }
+        return Self.projectRounded(x, weight: self[prefix + ".weight"], scale: self[prefix + ".scale"])
     }
 
     static func projectFP8(_ x: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
         projectRounded(fp8(x), weight: weight, scale: scale)
     }
 
+    // Independent switches permit matched A/B runs against the stock MLX paths.
+    private static let multiColumn = ProcessInfo.processInfo.environment["AFM_V41_MULTI"] == "1"
+    private static let useDenseBlock = ProcessInfo.processInfo.environment["AFM_V41_MX8"] == "1"
+    // Larger SIMD batches increase register pressure sharply above 12.
+    private static let denseBlockLimit = ProcessInfo.processInfo.environment["AFM_V41_MX8_WIDE"] == "1" ? 12 : 6
+    private static let usePrefillTiles = ProcessInfo.processInfo.environment["AFM_V41_MX_PREFILL"] == "1"
+    private static let runMinimum = ProcessInfo.processInfo.environment["AFM_V41_SMALL_RUNS"] == "1" ? 3 : 7
+    private static let useSmallExperts = ProcessInfo.processInfo.environment["AFM_V41_MX_SMALL"] == "1"
+    private static let useSmallDown = ProcessInfo.processInfo.environment["AFM_V41_MX_SMALL_DOWN"] == "1"
+    private static let useExpertRuns = ProcessInfo.processInfo.environment["AFM_V41_MX_RUNS"] == "1"
+    private static let usePairedExperts = ProcessInfo.processInfo.environment["AFM_V41_MX4"] == "1"
+
     private static func projectRounded(_ input: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
+        if useDenseBlock, input.dtype == .bfloat16, input.ndim == weight.ndim,
+           (2...denseBlockLimit).contains(input.dim(0)) {
+            var columns = 1
+            if multiColumn && input.dim(0) <= 6 {
+                // The grouped output projection has the same 32x32 exponent
+                // tiling as the dense banks. Keep each group independent.
+                if weight.ndim == 3 && weight.dim(1) == 1024 {
+                    columns = input.dim(0) <= 4 ? 4 : 2
+                } else if weight.ndim == 2 && weight.dim(0) >= 4096 {
+                    let wide = weight.dim(0) >= 32768 || weight.dim(1) == 8192 / 4
+                    columns = wide && input.dim(0) <= 5 ? 4 : 2
+                }
+            }
+            return V41DecodeMetal.project(input, weight: weight, scale: scale, columns: columns)
+        }
         if weight.ndim == 3 {
             // Block-diagonal wo_a: eight independent [1024,4096] projections.
             let grouped = input.transposed(1, 0, 2)
@@ -519,9 +583,9 @@ final class V41Weights {
             """
     )
 
-    static func route(_ logits: MLXArray, bias: MLXArray) -> (ids: MLXArray, scores: MLXArray) {
+    static func route(_ logits: MLXArray, bias: MLXArray, count: Int = 6) -> (ids: MLXArray, scores: MLXArray) {
         let raw = sqrt(logAddExp(logits, 0))
-        if raw.ndim == 2, raw.dim(1) == 384, bias.shape == [384] {
+        if count == 6, raw.ndim == 2, raw.dim(1) == 384, bias.shape == [384] {
             let rows = raw.dim(0)
             let result = topSix(
                 [raw, bias], grid: (rows * 32, 1, 1), threadGroup: (min(256, rows * 32), 1, 1),
@@ -529,7 +593,7 @@ final class V41Weights {
                 cacheConfiguration: true)
             return (result[0], result[1])
         }
-        let ids = argPartition(-(raw + bias), kth: 5, axis: -1)[.ellipsis, 0..<6]
+        let ids = argPartition(-(raw + bias), kth: count - 1, axis: -1)[.ellipsis, 0..<count]
         let scores = takeAlong(raw, ids, axis: -1)
         return (ids, (scores / (scores.sum(axis: -1, keepDims: true) + 1e-20)) * 1.5)
     }
@@ -562,37 +626,86 @@ final class V41Weights {
     }
 
     func moe(_ x: MLXArray, layer: Int) -> MLXArray {
-        let p = "layers.\(layer).ffn."
+        let p = Self.root(layer) + "ffn."
         let logits = linear(x.asType(.float32), p + "gate")
-        let (ids, scores) = Self.route(logits, bias: self[p + "gate.bias"])
+        let routes = layer < 40 ? 6 : 3
+        let (ids, scores) = Self.route(logits, bias: self[p + "gate.bias"], count: routes)
         let projections = experts[layer]
-        let sorted = ids.size >= 64
+        // Below 256 tokens the backing gather still dispatches one vector
+        // at a time. Reuse packed weights for equal expert IDs instead.
+        let small = Self.useSmallExperts && (routes == 6 || routes == 3) && x.dtype == .bfloat16 && (2...6).contains(x.dim(0))
+            ? V41SmallExperts(ids) : nil
+        let runs = small == nil && Self.useExpertRuns && routes == 6 && x.dtype == .bfloat16
+            && (Self.runMinimum..<256).contains(x.dim(0))
+        let sorted = runs || ids.size >= 64
         let selected, inputs, factors: MLXArray
         let inverse: MLXArray?
+        var tiles: V41ExpertTiles?
         let rounded = Self.fp8(x)
         if sorted {
             // Group prompt rows by expert, including the score used before
             // the down projection. Restore token order before reducing.
             let order = argSort(ids.flattened())
             selected = ids.flattened()[order]
-            inputs = rounded[order.floorDivide(6)].reshaped(-1, 1, 5120)
             factors = scores.flattened()[order].reshaped(-1, 1, 1)
-            inverse = argSort(order)
+            if Self.usePrefillTiles, routes == 6, x.dim(0) >= 2048, rounded.dtype == .bfloat16 {
+                // Gather input rows and scatter down projections in the tile kernel.
+                // A wider tile amortizes dequantization on long prompts.
+                // Inputs are BF16 and each MXFP4 weight times its power-of-two
+                // scale is representable in BF16. Accumulate in FP32.
+                let wide = DeepseekV41Model.widePrefill && x.dim(0) >= 4096
+                tiles = V41ExpertTiles(sortedIDs: selected, order: order, experts: 384, wide: wide)
+                inputs = rounded
+                inverse = nil
+            } else {
+                inputs = rounded[order.floorDivide(routes)].reshaped(-1, 1, 5120)
+                inverse = argSort(order)
+            }
         } else {
             selected = ids
             inputs = rounded.reshaped(-1, 1, 1, 5120)
-            factors = scores.reshaped(-1, 6, 1, 1)
+            factors = scores.reshaped(-1, routes, 1, 1)
             inverse = nil
         }
-        let gate = projections[0](inputs, selected, sorted: sorted)
-        let up = projections[2](inputs, selected, sorted: sorted)
-        let hidden = Self.expertHidden(gate, up, scores: factors)
-        var routed = projections[1](hidden, selected, sorted: sorted)
+        func project(_ index: Int, _ input: MLXArray) -> MLXArray {
+            let bank = projections[index]
+            if let tiles {
+                return tiles.project(input, weight: bank.weight, scales: bank.scales, down: index == 1)
+            }
+            if index == 1, let small, Self.useSmallDown {
+                return small(input, weight: bank.weight, scales: bank.scales)
+            }
+            if runs {
+                return V41ExpertRuns.project(input, ids: selected, weight: bank.weight, scales: bank.scales)
+            }
+            return bank(input, selected, sorted: sorted)
+        }
+        let hidden: MLXArray
+        if let small {
+            let gate = projections[0], up = projections[2]
+            let pair = small(inputs, weight: gate.weight, scales: gate.scales,
+                             up: up.weight, upScales: up.scales)
+            hidden = Self.expertHidden(pair, scores: factors)
+        } else if Self.usePairedExperts, !sorted, inputs.dtype == .bfloat16 {
+            let gate = projections[0], up = projections[2]
+            let pair = V41DecodeMetal.gateUp(
+                inputs, ids: selected, gate: gate.weight, gateScale: gate.scales,
+                up: up.weight, upScale: up.scales)
+            hidden = Self.expertHidden(pair, scores: factors)
+        } else {
+            let gate = project(0, inputs)
+            let up = project(2, inputs)
+            hidden = Self.expertHidden(gate, up, scores: factors)
+        }
+        var routed = project(1, hidden)
         if let inverse { routed = routed[inverse] }
         let shared = p + "shared_experts."
         let sharedHidden = Self.expertHidden(linearRounded(rounded, shared + "gate_up"))
-        let sharedOutput = Self.projectRounded(sharedHidden, weight: self[shared + "w2.weight"],
-                                               scale: self[shared + "w2.scale"])
+        let sharedOutput = linearRounded(sharedHidden, shared + "w2")
+        if routes == 3 {
+            let result = routed.reshaped(-1, 3, 5120).asType(.float32).sum(axis: 1)
+            return (result + sharedOutput.asType(.float32)).asType(.bfloat16)
+        }
         return Self.combine(routed, shared: sharedOutput)
     }
 }
