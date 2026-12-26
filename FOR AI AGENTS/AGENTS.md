@@ -18,7 +18,7 @@ For the `afm` executable, HTTP routes, flags, TUI, WebUI, Homebrew or server ben
 
 ## Establish the version first
 
-This guide was checked against `b55d2f46405ef44a49fd77f883f06aa422293bda` on main, also tagged `v0.1.25`. AFM 0.9.22 pins AFMKit `0.1.24`. The newer snapshot adds Flash adapter and training APIs and song context refresh. Check the consumer's `Package.swift`, `Package.resolved` and any local path override before recommending them. The two projects use different version numbers. Do not apply pending PR behavior to a tagged binary.
+This guide covers AFMKit `0.1.26`. AFM 0.9.22 pins AFMKit `0.1.24`. Version 0.1.25 adds Flash adapters, training and song context refresh. Version 0.1.26 adds [MLX inference profiles](../docs/INFERENCE_PROFILES.md). Check the consumer's `Package.swift`, `Package.resolved` and any local path override before recommending them. The two projects use different version numbers. Do not apply pending PR behavior to a tagged binary.
 
 1. Record `git rev-parse HEAD` and `git status --short --branch`. If changing code, preserve unrelated edits. Check the actual toolchain with `swift --version` and `xcodebuild -version` on macOS.
 2. Inspect the product in the root manifest and its source. The normalized [API baselines](../docs/api-baselines) describe the reviewed public declarations. Check source for defaults, availability, errors and implementation details. If source and the guide differ, report the discrepancy.
