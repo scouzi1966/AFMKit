@@ -18,14 +18,8 @@ enum Qwen4ExpGatedNormFusion {
             "AFM_QWEN_FUSED_GDN_NORM_GATE"
         ] != "0"
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_exp_gdn_norm_gate",
-        inputNames: ["values", "gate", "weight", "epsilon"],
-        outputNames: ["output"],
-        source: """
-            const uint lane = thread_position_in_threadgroup.x;
-            const uint row = threadgroup_position_in_grid.y;
-            const uint head = threadgroup_position_in_grid.z;
+    static func normSource(destination: String) -> String {
+        """
             constexpr uint width = 128;
             const uint base = (row * uint(HEADS) + head) * width + lane * 4;
 
@@ -52,8 +46,20 @@ enum Qwen4ExpGatedNormFusion {
                     ? sigmoid_tail : T(1) - sigmoid_tail;
                 const T gated = bool(SIGMOID_GATE)
                     ? sigmoid_value : gate_value * sigmoid_value;
-                output[index] = normalized * gated;
+                \(destination)[index] = normalized * gated;
             }
+        """
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_exp_gdn_norm_gate",
+        inputNames: ["values", "gate", "weight", "epsilon"],
+        outputNames: ["output"],
+        source: """
+            const uint lane = thread_position_in_threadgroup.x;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            \(normSource(destination: "output"))
         """)
 
     static func call(

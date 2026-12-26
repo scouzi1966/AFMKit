@@ -16,6 +16,44 @@ final class MLXSerialVLMReplayTests: XCTestCase {
         XCTAssertFalse(permits(Gemma4VLM.self, 1024))
     }
 
+    func testOnlySerialMissKeepsOneEarlierCompletedChunk() {
+        func anchor(_ checkpoints: [Int], overlap: Bool = true, prefix: Int = 0,
+                    step: Int = 1024, setting: String? = nil) -> Int? {
+            MLXReplayPrefill.serialChunkBoundary(eligible: overlap, restoredPrefix: prefix,
+                checkpoints: checkpoints, step: step, setting: setting)
+        }
+        XCTAssertNil(anchor([]))
+        XCTAssertNil(anchor([1024]))
+        XCTAssertNil(anchor([4421], overlap: false))
+        XCTAssertNil(anchor([4421], prefix: 1024))
+        XCTAssertNil(anchor([4421], step: 0))
+        XCTAssertNil(anchor([4421], setting: "0"))
+        XCTAssertNil(anchor([4096, 4421]))
+        XCTAssertEqual(anchor([4096]), 3072)
+        XCTAssertEqual(anchor([4421]), 4096)
+    }
+
+    func testSerialChunkRestoresBranchWithoutTrimmingRecurrentState() throws {
+        let radix = RadixTreeCache(modelID: "qwen-serial-branch")
+        let common = Array(repeating: 7, count: 4400)
+        let first = common + Array(repeating: 8, count: 52)
+        let branch = common + Array(repeating: 9, count: 53)
+        let boundaries = MLXReplayPrefill.boundaries(restoredPrefix: 0,
+            finalBoundary: first.count - 1, promptSnapshotBackoffTokens: 31)
+        XCTAssertEqual(boundaries, [4421])
+        let anchor = try XCTUnwrap(MLXReplayPrefill.serialChunkBoundary(eligible: true,
+            restoredPrefix: 0, checkpoints: boundaries, step: 1024, setting: nil))
+        for length in [anchor, 4421, first.count] {
+            radix.insert(tokens: Array(first.prefix(length)), layerStates: [],
+                         statesAreIndependentSnapshots: true)
+        }
+        let restored = radix.findExactBoundaryMatch(branch)
+        XCTAssertEqual(restored.prefixLen, 4096)
+        XCTAssertEqual(restored.sourceTokenCount, restored.prefixLen)
+        XCTAssertEqual(radix.findExactBoundaryMatch(first).prefixLen, first.count)
+        XCTAssertEqual(radix.findExactBoundaryMatch(Array(first.prefix(4095)) + [0]).prefixLen, 0)
+    }
+
     func testTextWrapperSharesSerialBackoffPolicyWithoutEnablingIneligibleInputs() {
         for model in [Qwen4ExpModel.self, Qwen4ExpVL.self] as [Any.Type] {
             XCTAssertTrue(MLXReplayPrefill.supportsSerialTextBackoff(

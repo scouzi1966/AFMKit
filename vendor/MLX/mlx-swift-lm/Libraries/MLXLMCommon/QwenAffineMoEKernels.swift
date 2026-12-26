@@ -51,9 +51,28 @@ package struct Qwen4SharedDown {
     // Follow MLX affine qmv for the scalar gate and qmv_fast for the
     // matrices. Keep the BF16 four-value sums before FP32 accumulation.
     package static let projectionHeader = """
-        template<typename U, uint K, uint W>
+        template<typename U, uint K, uint W, uint Bits>
         inline U shared_projection(const device U* x, const device uint* weights,
             const device U* scales, const device U* biases, uint row, uint lane) {
+            // The oQ scalar gate uses groups of 64. Its shared expert
+            // matrices use groups of 128 and qmv_fast's double-width load.
+            if constexpr (Bits == 8) {
+                constexpr uint width = W / 2;
+                constexpr uint group = W == 8 ? 64 : 128;
+                const device uchar* bytes = (const device uchar*)weights + row * K;
+                float total = 0.0f;
+                for (uint k = lane * width; k < K; k += 32 * width) {
+                    float sum = 0.0f, dot = 0.0f;
+                    for (uint j = 0; j < width; ++j) {
+                        const float a = float(x[k + j]);
+                        sum += a;
+                        dot += a * bytes[k + j];
+                    }
+                    const uint g = row * (K / group) + k / group;
+                    total += float(scales[g]) * dot + sum * float(biases[g]);
+                }
+                return U(simd_sum(total));
+            }
             const device ushort* codes = (const device ushort*)weights + row * (K / 4);
             float total = 0.0f;
             for (uint k = lane * W; k < K; k += 32 * W) {
@@ -215,7 +234,7 @@ enum QwenAffineMoEKernels {
                 if (slot == 8) {
                     #pragma unroll
                     for (uint j = 0; j < ROWS; ++j) {
-                        const T v = shared_projection<T,512,16>(shared, sw, ss, sb, row + j, lane);
+                        const T v = shared_projection<T,512,16,SHARED_BITS>(shared, sw, ss, sb, row + j, lane);
                         if (lane == 0) values[8 * ROWS + j] = T(shared[512] * v);
                     }
                 } else {
@@ -262,7 +281,8 @@ enum QwenAffineMoEKernels {
             operands += [shared.activation, projection.weight, projection.scales, projection.biases!]
         }
         return (shared == nil ? expertDown : combinedDown)(operands,
-            template: [("T", DType.bfloat16)], grid: (1024 * threads, 1, 1),
+            template: [("T", DType.bfloat16), ("SHARED_BITS", shared?.projection.bits ?? 4)],
+            grid: (1024 * threads, 1, 1),
             threadGroup: (threads, 1, 1), outputShapes: [[1, 1, 2048]],
             outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }

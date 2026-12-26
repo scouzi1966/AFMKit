@@ -1,5 +1,196 @@
 # Qwen4-35B-A3B community MLX decode on M3 Ultra
 
+## December 21, 2026 M3 Ultra retest with AFMKit `3991962`
+
+For the MLX Community 4-bit model, ordinary decode exceeded the 10%
+target against both reference servers at both output lengths. This
+applies to the 4,448–4,449-token workload. Prefill and total request
+time are separate measurements.
+
+| Generated tokens | Engine | Samples | Decode tok/s | Client tok/s | Prefill tok/s | First text (s) | Total (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | AFM | 9 | 171.55 | 169.91 | 2,931 | 1.536 | 3.033 |
+| 256 | oMLX 0.8.7 | 12 | 150.75 | 150.20 | 2,803 | 1.595 | 3.292 |
+| 256 | MLX-Serve 26.12.6 | 12 | 144.00 | 143.32 | 2,860 | 1.557 | 3.334 |
+| 1,024 | AFM | 9 | 170.26 | 169.82 | 2,871 | 1.567 | 7.600 |
+| 1,024 | oMLX 0.8.7 | 12 | 151.42 | 151.28 | 2,799 | 1.597 | 8.359 |
+| 1,024 | MLX-Serve 26.12.6 | 12 | 143.96 | 143.74 | 2,858 | 1.558 | 8.675 |
+
+AFM's decode leads over oMLX were 13.80% and 12.45%. The corresponding
+leads over MLX-Serve were 19.13% and 18.27%. Client rates measured from
+first visible text to stream completion also cleared 10%. AFM prefill
+was 0.48% to 4.57% faster than the two references. At 1,024 output
+tokens MLX-Serve showed text about 10 ms earlier.
+
+Each launch used the same model snapshot, stream settings and tutorial
+prompts as the earlier tests. Run one short warm-up, then a full-size
+warm-up with a different first word. Use the three timed requests per
+launch and pool their individual measurements for each median. Use
+256 tokens for the short warm-up in the 256-output test and 128 in
+the 1,024-output test. All timed requests started with zero cached
+tokens. We appended one launch of each reference engine to the three
+used for `696b12c`. In the last round AFM ran between the two references
+and reached 171.20 and 169.86 tokens/s. Its 18 timed text hashes matched
+the corresponding AFM v0.9.21 answers. Reference engines produced
+different answers. These are throughput tests with capped generations.
+
+At 48 and 1,698 input tokens with 256 generated tokens, the leads
+over oMLX were 9.00% and 8.36%. Both workloads stay within the dense
+attention budget. At 8,848 input tokens, AFM reached 169.82 tokens/s,
+16.00% ahead of oMLX and 17.74% ahead of MLX-Serve. These additional
+lengths used three AFM requests and six per reference.
+
+Giving the four 256-output workloads equal weight, the geometric mean
+of AFM's decode speed ratios was 11.74% above oMLX and 17.63% above
+MLX-Serve. The client-observed leads were 10.80% and 16.78%. This is
+a descriptive average across these four prompt lengths.
+
+The shared lookup and recurrent optimizations also sped up ordinary
+decode with the two oQ checkpoints. At the same input length and 256
+generated tokens, oQ4e reached 127.10 tokens/s versus 125.75 and 120.41.
+oQ6e reached 106.61 versus 116.42 and 113.61. Each comparison uses
+three fresh requests per engine, with oMLX first and MLX-Serve second
+in the reference figures. MTP was disabled for these comparisons.
+
+The following controls each used the binary introducing that change,
+with one setting disabled and three 256-output requests. Small timing
+differences can vary by launch.
+
+| AFMKit | Change | Median with change | Control | Control tok/s |
+| --- | --- | ---: | --- | ---: |
+| `c36a8a3` | Combine the recurrent output gate, normalization and projection | 165.345 | `AFM_QWEN4_GDN_OUTPUT=0` | 163.90 |
+| `d0c0167` | Pick the greedy token from 485 tiles of 512 scores | 166.405 | `AFM_QWEN4_TILED_ARGMAX=0` | 165.76 |
+| `63dc812` | Share position values across sparse layers during decode | 167.095 | `AFM_QWEN4_DECODE_QSA_POSITIONS=0` | 165.98 |
+| `3991962` | Normalize and rotate an index query in one SIMD group | 172.060 | `AFM_QWEN4_QSA_QUERY=0` | 167.38 |
+
+The enabled medians in this table use the first two launches per build.
+The [MLX-Serve position cache](https://github.com/ddalcu/mlx-serve/blob/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c/src/plugins/qwen4_exp/qsa/indexer.zig#L236)
+reuses pooled key angles. AFM's existing shared verification tables now
+also cover ordinary single-token text decode on M3 Ultra. Query and
+pooled key positions keep separate offsets. Explicit image coordinates
+and imported key histories retain their position checks. For the
+four 128-wide BF16 query heads, each lane normalizes four consecutive
+values. The first 64 positions in each head exchange rotary pairs
+eight lanes apart. This preserves the separate BF16 rounding steps.
+
+The release-mode executable pairs maclocal-api `ffef0d9` with AFMKit
+`3991962`. Its SHA-256 is
+`3924ab21aab883432c4a899c6e2bbc80af755430526fb63f679bd2ffa4fbe5e9`.
+The focused suite passed 119 tests and skipped 11. Separate runs passed
+11 CPU lookup tests and five tests with each oQ checkpoint. The skipped
+cases included six opt-in CPU tests exercised separately, three Qwen
+Next fixture checks and two timing diagnostics.
+
+## Earlier split attention comparison
+
+The M3 Ultra runs paired maclocal-api `ffef0d9` with AFMKit `bb98131`
+for the split attention kernel and `6582420` for the earlier
+cache and decode measurements below.
+
+**Four sparse reads per step.** The split kernel now loads four key and
+value fragments before processing their scores. It keeps the original
+32 softmax chains per head and the order of all FP32 updates. Separate
+key and value strides also work with interleaved heads. The eight-read
+schedule used by [MLX-Serve](https://github.com/ddalcu/mlx-serve/blob/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c/src/kernels/attention/qsa_decode_parts.metal#L54)
+ran slower in the AFM trials.
+
+With the same MLX Community 4-bit snapshot, each server received a
+short warm-up and a matched warm-up, then three fresh 4,448–4,449-token
+prompts. The medians below pool two launches per engine, with the
+order of the reference servers reversed on the repeat. All measured
+requests reported zero cached tokens. These are ordinary decode
+tokens/s with greedy text generation and thinking off.
+
+| Generated tokens | AFM | oMLX 0.8.7 | MLX-Serve 26.12.6 | AFM lead vs oMLX | AFM lead vs MLX-Serve |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 159.27 | 152.41 | 144.80 | 4.50% | 9.99% |
+| 1,024 | 157.02 | 151.76 | 143.74 | 3.47% | 9.24% |
+
+At 256 generated tokens AFM reached 2,917 prefill tokens/s, with
+1.543 s to first visible text and 3.152 s total. Client decode was
+158.05 tokens/s. The 10% goal against both engines remains open.
+All twelve 4K answers matched the previous AFM build. The engines
+generated different answers. The new AFM executable had SHA-256
+`e8afd29aa058e0972a1914a71c731dec2734a18c2afd2a212265933a7c0ba5b6`.
+
+### Follow-up with AFMKit `696b12c`
+
+On the same machine, the next release-mode build reached 164.06
+tokens/s with 256 generated tokens and 162.90 with 1,024. Each AFM
+median covers six uncached responses from two launches. Each reference
+median includes the six earlier requests and three new requests from
+one more launch. We kept the same prompt lengths, weights and settings.
+
+| Generated tokens | AFM | oMLX 0.8.7 | MLX-Serve 26.12.6 | AFM lead vs oMLX | AFM lead vs MLX-Serve |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 164.06 | 152.15 | 144.20 | 7.83% | 13.78% |
+| 1,024 | 162.90 | 151.69 | 143.89 | 7.39% | 13.21% |
+
+**4-bit hyper-connections.** Both [oMLX](https://github.com/jundot/omlx/blob/70b48f6a02321430db2276d0fd7d0454724db2a0/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py#L985)
+and [MLX-Serve](https://github.com/ddalcu/mlx-serve/blob/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c/src/sdk/blocks/hc/hc_decode2.zig#L1)
+can combine a pending residual update, normalization and part of the
+projection in one GPU dispatch. AFM now computes all four streams in
+each group on M3 Ultra. This preserves the order of the original FP32
+sums, the BF16 gates and the separate eager and traced mean constants.
+The 256-token median with `AFM_QWEN4_PENDING_BANKS=0` was 158.54 in a
+three-request control with the same executable.
+
+**Mixed precision.** [oMLX can join the embedding shards](https://github.com/jundot/omlx/blob/70b48f6a02321430db2276d0fd7d0454724db2a0/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py#L5285)
+to avoid a host wait during decode. AFMKit `3c1b4db` keeps the original
+128 buffers for each tensor family. Each hash head can reach at most
+nine consecutive shards, so the GPU can select a row without a host
+read or a temporary copy of the full table. The ordinary decode medians
+for oQ4e and oQ6e were 124.21 and 104.06 tokens/s. The three-request
+controls with `AFM_QWEN4_SHARDED_LOOKUP=0` reached 106.45 and 92.62.
+MTP was off. Both remain below the earlier oMLX ordinary decode rates
+of 125.75 and 116.42 tokens/s.
+
+All 33 timed responses matched AFMKit `bb98131` on the corresponding
+weights and prompt. This includes the shorter and longer prompts and
+both oQ checkpoints. The new build passed 111 focused tests with ten
+skips. Separate runs passed 11 CPU lookup tests and five tests with
+each oQ checkpoint. The executable SHA-256 was
+`4da10d3e861c607cc71fbb7eeed112ab8cd6606683c65f8d102878fa5df697c9`.
+
+### Earlier cache and decode measurements with AFMKit 6582420
+
+**Reusing a shared prompt.** With prefix caching enabled, the 40-layer,
+2,048-wide Qwen4 MoE text model can now save one additional recurrent
+state on a serial cache miss. It uses the last complete 1,024-token chunk
+before the near-end snapshot. This preserves the original prefill splits.
+Changing more than the last 31 tokens can now reuse work when the new
+prompt shares that chunk. The entry uses memory and counts against the
+existing cache limit. Set `AFM_QWEN4_REPLAY_CHUNK=0` to disable it.
+The optimization requires serial prefill overlap and does not change
+vision or batch scheduling.
+
+On the 512 GB M3 Ultra, we primed each server with a common opening
+and then changed the leading word of the final Swift tutorial request.
+For 4,452–4,453 input tokens and 256 generated tokens, AFM reused 4,096
+tokens and returned first text in 244 ms. Median total times across
+two launches and six follow-ups per engine were 1.890 s for AFM,
+2.154 s for oMLX 0.8.7 and 3.324 s for MLX-Serve 26.12.6 without MTP
+or PLD. The same AFM build took 3.163 s with the extra entry disabled.
+The six answers matched full recomputation. oMLX reused more tokens
+and finished sooner on the shorter and longer shared prompts.
+
+**Fresh prompts.** The same 4-bit snapshot with the uncached tutorial
+requests below reached 2,937 prefill and 155.93 decode tokens/s at
+4,448–4,449 tokens. The packaged AFM v0.9.21 control reached 2,740 and
+148.69 respectively. AFM now uses eight lanes per packed gated-delta
+row on M3 Ultra and selects larger command buffers during Qwen4 prompt
+normalization. Set `AFM_QWEN4_PREFILL_BUFFERS=0` for the previous buffer
+limits. The historical explicit `1` still enables broader shape detection.
+
+The earlier split kernel paired sparse addresses without changing
+softmax order. The 4-bit embedding path reads eight head tables per
+dispatch in their original layout. Set `AFM_QWEN4_HEAD_LOOKUP=0` to use
+individual lookups. Dedicated 8-bit affine projections also cover the
+mixed-precision oQ4e and oQ6e checkpoints. Their ordinary decode rates
+rose from 40.59 to 104.96 and from 39.05 to 92.17 tokens/s respectively,
+with identical output on the three measured requests per checkpoint.
+The opt-in MTP throughput profile changed all six longer responses.
+
 ## Hyper-connection benchmark
 
 The test used a 512 GB M3 Ultra and `mlx-community/Qwen4-35B-A3B-4bit`.
@@ -693,7 +884,7 @@ decode tokens/s relative to the initial default. All six explicit AFM
 settings and the repeat matched the initial AFM text and cache checks.
 The two servers produced different text on the same prompts.
 
-### Opt-in prompt scheduling
+### Earlier opt-in prompt scheduling
 
 Launch the release CLI with `AFM_QWEN4_PREFILL_BUFFERS=1` to test
 larger buffers during prompt processing. Leave the variable unset for

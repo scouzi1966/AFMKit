@@ -518,7 +518,7 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
   wait_events_.push_back(std::move(event));
 }
 
-// Opt in per process, track the phase per stream. A long four-stream
+// Track the prompt phase per stream. A long four-stream
 // activation identifies prompt work. Ignore strided KV views and weights.
 void CommandEncoder::observe_qwen4_shape(const array& a) {
   if (a.ndim() == 3 && a.shape(0) == 1 && a.shape(2) == 8192 &&

@@ -7,6 +7,7 @@
 #include "mlx/fast_primitives.h"
 
 #include <fmt/format.h>
+#include <cstdlib>
 #include <string_view>
 
 namespace mlx::core::fast {
@@ -62,6 +63,16 @@ void CustomKernel::eval_gpu(
   });
   auto kernel = d.get_kernel(name_, lib);
   auto& compute_encoder = metal::get_command_encoder(s);
+  // The explicit AFM_QWEN4_PREFILL_BUFFERS override is handled in eval.cpp.
+  // In automatic mode use only the Qwen4 prompt HC kernels on M3 Ultra.
+  // The stream encoder clears the phase at the end of each evaluated graph.
+  static const bool automatic = std::getenv("AFM_QWEN4_PREFILL_BUFFERS") == nullptr;
+  if (automatic && !inputs.empty() && inputs[0].ndim() == 3 &&
+      inputs[0].shape(1) >= 128 && inputs[0].shape(2) == 8192 &&
+      d.get_architecture() == "applegpu_g15d" &&
+      name_.starts_with("custom_kernel_qwen4_exp_hc_prefill_normalize_")) {
+    compute_encoder.observe_qwen4_shape(inputs[0]);
+  }
   compute_encoder.set_compute_pipeline_state(kernel);
   int index = 0;
   for (int i = 0; i < checked_inputs.size(); i++) {

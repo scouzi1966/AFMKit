@@ -24,6 +24,18 @@ enum MLXReplayPrefill {
         modelType == Qwen4ExpModel.self && step == 1024 && setting != "0"
     }
 
+    /// Keep one completed prompt chunk when a serial text request misses.
+    /// A change more than 31 tokens before the end otherwise loses the
+    /// entire recurrent prefix. Only capture a boundary we already visit.
+    static func serialChunkBoundary(
+        eligible: Bool, restoredPrefix: Int, checkpoints: [Int], step: Int, setting: String?
+    ) -> Int? {
+        guard eligible, setting != "0", restoredPrefix == 0, step > 0,
+              checkpoints.count == 1, let nearEnd = checkpoints.first, nearEnd > step
+        else { return nil }
+        return ((nearEnd - 1) / step) * step
+    }
+
     struct Snapshot {
         let boundary: Int
         let states: [[MLXArray]]
@@ -143,6 +155,13 @@ enum MLXReplayPrefill {
             && permitsSerialOverlap(
                 modelType: type(of: model), step: prefillStepSize,
                 setting: ProcessInfo.processInfo.environment["AFM_QWEN4_REPLAY_OVERLAP"])
+        // The batch and serial paths are mutually exclusive. Leave the
+        // scheduling boundaries intact so a miss uses the same GEMM shapes
+        // and a hit resumes from a real, complete recurrent state.
+        let snapshotAnchor = inlineAnchor ?? serialChunkBoundary(
+            eligible: overlap && (model as? Qwen4ExpModel)?.supportsQwen4ChunkReplay == true,
+            restoredPrefix: restoredPrefix, checkpoints: checkpoints,
+            step: prefillStepSize, setting: ProcessInfo.processInfo.environment["AFM_QWEN4_REPLAY_CHUNK"])
         var pending: [MLXArray] = []
         // Cancellation can leave the previous GPU submission in flight.
         defer { if !pending.isEmpty { eval(pending) } }
@@ -190,7 +209,7 @@ enum MLXReplayPrefill {
                     pending.removeAll(keepingCapacity: true)
                 }
                 consumed = end
-                if let anchor = inlineAnchor, state == nil,
+                if let anchor = snapshotAnchor, state == nil,
                    captured != nil || consumed == anchor {
                     try Task.checkCancellation()
                     try checkCancellation?()

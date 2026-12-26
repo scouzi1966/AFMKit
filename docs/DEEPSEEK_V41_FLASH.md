@@ -26,11 +26,11 @@ afm mlx -m "$MODEL_DIR" --hostname 127.0.0.1 --port 19998 \
     --no-think --disable-prefix-caching --concurrent 1 --prefill-step-size 512
 ```
 
-The first implementation supports one text sequence at a time, including
-streamed responses. Its limit is 32,768 total tokens. The 1214 prompt
+By default the model runs one text sequence at a time and supports
+streaming. Each sequence has a limit of 32,768 total tokens. The 1214 prompt
 encoder supports system, user and assistant text turns and numeric reasoning
 budgets. It treats marker strings embedded in user text as literal content.
-Image input, DSML tool calls, DSpark, prefix snapshots and converted
+Image input, DSML tool calls, prefix snapshots and converted
 quantizations are outside this implementation.
 
 ### Prompt processing
@@ -45,6 +45,85 @@ keys and index for every position at layer 20. Layers 20 through 39 run
 local attention and the feed-forward network only for the final 128 prompt
 tokens. It applies only to a fresh sequence. This is an approximation.
 Starting the decoder with empty local windows can change logits and answers.
+
+### Experimental verified decoding
+
+Set `AFM_V41_DSPARK` to a depth from 1 through 5 to use the three draft
+layers in the official checkpoint. Zero or unset leaves speculation off.
+This mode requires a recommended Metal working set of at least 302 GiB
+and room for temporary buffers. It needs no separate model download.
+For example, with an AFM binary built against this checkout, run
+
+```sh
+AFM_V41_DSPARK=5 AFM_V41_ROWS=1 AFM_V41_CED_PREFILL=1 \
+afm mlx -m "$MODEL_DIR" --hostname 127.0.0.1 --port 19998 \
+    --no-think --disable-prefix-caching --concurrent 1 --prefill-step-size 4096
+```
+
+Remove `AFM_V41_CED_PREFILL=1` for full prompt processing. The two options
+are independent. Bounded prefill normally accepts steps up to 4,096 tokens.
+
+Each request tracks accepted tokens, sliding windows and partially filled
+compression groups. The draft proposes a continuation, then the target
+computes logits for the block in one pass. Rejection discards the unused
+suffix. A repeated span can supply up to 31 proposals from the request's
+own confirmed text. Disable this optimization with `AFM_V41_LOOKUP=0`.
+
+For temperature 1 and top-p 1 without other filters or logprob requests,
+the service combines the probability of accepting the proposal with the
+remaining target probability mass. This preserves the target distribution
+in exact arithmetic. Use `AFM_V41_RESIDUAL=0` to sample the target logits
+directly. Other sampling configurations already use direct verification.
+A fixed seed can produce different text across modes. Batch shapes can
+also change floating-point rounding.
+
+`AFM_V41_ROWS=1` caches immutable Engram rows across requests for the life
+of the model. Each of two tables holds at most 262,144 rows, about 136 MiB
+in total including row IDs. The cache contains no prompt text or KV state.
+Keep the original shard files unchanged while the model is loaded.
+
+### M3 Ultra throughput experiment
+
+Use a development binary built against this checkout. This configuration
+uses the original target weights. It also uses approximate bounded prefill,
+so check output quality on your own prompts. It allows up to eight requests
+in one server. Prompts enter in sequence. Active requests can share a
+batched decode while retaining independent attention windows, sampling
+state and token histories. Prefix caching stays off.
+
+Set `MODEL_DIR` to the directory containing the original shards. The loader
+requires a recommended Metal working set of 336 GiB with this combination
+of extra weight layouts and wider prefill. Leave space for macOS and other
+applications. The assignments below affect this command alone.
+
+```sh
+env \
+    AFM_V41_ALIGN=1 AFM_V41_ATTN=1 AFM_V41_BATCH=1 \
+    AFM_V41_BATCH_DRAFT=1 AFM_V41_BLOCK=1 AFM_V41_CED_PREFILL=1 \
+    AFM_V41_CONFIDENCE=0.32 AFM_V41_COPY_LIMIT=47 AFM_V41_DEEP_LOOKUP=1 \
+    AFM_V41_DIRECT_PREFILL=1 AFM_V41_DRAFT_PRENORM=1 AFM_V41_DRAFT_Q8=1 \
+    AFM_V41_DSPARK=5 AFM_V41_INDEX=1 AFM_V41_INDEX_TILE=1 \
+    AFM_V41_JOIN_TAIL=1 AFM_V41_MULTI=1 AFM_V41_MX4=1 \
+    AFM_V41_MX8=1 AFM_V41_MX_PREFILL=1 AFM_V41_MX_RUNS=1 \
+    AFM_V41_MX_SMALL=1 AFM_V41_MX_SMALL_DOWN=1 AFM_V41_PACK_ATTN=1 \
+    AFM_V41_PARALLEL_DRAFT=1 AFM_V41_PIPELINE=1 AFM_V41_READ_AHEAD=1 \
+    AFM_V41_ROWS=1 AFM_V41_SELECT=1 AFM_V41_STATS=1 \
+    AFM_V41_TILE_DENSE=1 AFM_V41_TILE_HEAD=1 AFM_V41_WIDE_PREFILL=1 \
+    afm mlx -m "$MODEL_DIR" --hostname 127.0.0.1 --port 19998 \
+    --no-think --disable-prefix-caching --concurrent 8 --prefill-step-size 8192
+```
+
+The optional Q8 vocabulary projection is limited to the draft model. The
+target scores every proposal against its original BF16 vocabulary matrix.
+The `BLOCK` option integrates [block verification](https://arxiv.org/abs/2403.10444)
+into the existing unfiltered temperature-one sampling path. Other sampling
+modes receive target logits directly. The `SELECT` option ranks attention
+scores on the GPU and returns the same 512 indices in bank order. The
+`WIDE_PREFILL` option raises the chunk cap to 8,192 only with direct
+attention, bounded prefill and at least 8,192 input tokens. A lower step size
+reduces peak memory. `PARALLEL_DRAFT` submits draft work early and reuses
+the draft softmax for inverse-CDF sampling of a full vocabulary.
+The `STATS` option logs proposal counts and timing without token content.
 
 ## Implementation
 

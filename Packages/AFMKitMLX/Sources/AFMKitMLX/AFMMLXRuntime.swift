@@ -423,3 +423,20 @@ extension AFMProviderConfiguration {
         return value
     }
 }
+
+extension AFMMLXRuntimeConfiguration {
+    /// Resolve the plan for this model first. DeepSeek worker environments
+    /// must be fixed before process startup. Never mutate them per request.
+    public func applying(_ plan: AFMInferenceProfile.Plan) throws -> Self {
+        try plan.validateEnvironment(ProcessInfo.processInfo.environment)
+        var result = self
+        result.prefillStepSize = plan.prefillStepSize
+        result.enablePrefixCaching = plan.prefixCaching
+        result.kvBits = plan.kvBits
+        result.maxConcurrent = plan.concurrent
+        result.mtpEnabled = plan.mtp
+        result.mtpDepth = plan.mtpDepth
+        result.mtpModelID = plan.assistant
+        return result
+    }
+}

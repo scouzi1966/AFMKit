@@ -1,0 +1,64 @@
+import XCTest
+@testable import AFMKitMLX
+
+final class DeepseekV41ConeTests: XCTestCase {
+    func testExhaustedRequestDoesNotMutateHealthyPeer() {
+        let a = V41Sequence(), b = V41Sequence()
+        a.offset = DeepseekV41Model.contextLimit
+        b.offset = DeepseekV41Model.contextLimit - 1
+        XCTAssertNotNil(a.decodeError(for: 7))
+        XCTAssertNotNil(b.decodeError(for: -1))
+        XCTAssertNil(b.decodeError(for: 7))
+        XCTAssertEqual(b.offset, DeepseekV41Model.contextLimit - 1)
+    }
+
+    func testWidePrefillIsBoundedAndPreservesAllEncoderAndDecoderRows() {
+        for count in [129, 513, 4097, 8191, 8192, 8193, 16383, 32256, 32768] {
+            for step in [4096, 6144, 8192, 16384] {
+                let chunks = DeepseekV41Model.prefillChunks(
+                    count: count, offset: 0, step: step, bounded: true, joinTail: true, wide: true)
+                XCTAssertTrue(chunks.allSatisfy { $0.range.count <= min(step, 8192) })
+                XCTAssertEqual(chunks.flatMap { $0.range }, Array(0..<count))
+                let queries = chunks.filter { !$0.encoderOnly }.flatMap { $0.range.dropFirst($0.skipDecoderRows) }
+                XCTAssertEqual(queries, Array(count - 128..<count))
+                if count < 8192 { XCTAssertTrue(chunks.allSatisfy { $0.range.count <= 4096 }) }
+                if count == 32256 && step == 8192 { XCTAssertEqual(chunks.count, 4) }
+            }
+        }
+        let full = DeepseekV41Model.prefillChunks(
+            count: 8192, offset: 0, step: 8192, bounded: false, wide: true)
+        XCTAssertTrue(full.allSatisfy { $0.range.count <= 512 && !$0.encoderOnly })
+    }
+
+    func testBoundedTailJoinsWithoutChangingDecoderPositions() {
+        for count in [127, 128, 129, 511, 2048, 4095, 4096, 4097, 8192, 32256, 32768] {
+            for step in [63, 128, 512, 4096] {
+                let chunks = DeepseekV41Model.prefillChunks(
+                    count: count, offset: 0, step: step, bounded: true, joinTail: true)
+                XCTAssertTrue(chunks.allSatisfy { $0.range.count <= step })
+                XCTAssertEqual(chunks.flatMap { $0.range }, Array(0..<count))
+                let queries = chunks.filter { !$0.encoderOnly }.flatMap { $0.range.dropFirst($0.skipDecoderRows) }
+                XCTAssertEqual(queries, Array(max(0, count - 128)..<count))
+                if count == step && step > 128 { XCTAssertEqual(chunks.count, 1) }
+                let resumed = DeepseekV41Model.prefillChunks(
+                    count: count, offset: 5, step: step, bounded: true, joinTail: true)
+                XCTAssertTrue(resumed.allSatisfy { !$0.encoderOnly && $0.skipDecoderRows == 0 })
+            }
+        }
+    }
+
+    func testEveryRetainedQueryHasItsWholeDependencyWindow() {
+        for length in [127, 128, 129, 255, 2048, 2541, 2542, 4097, 32256, 32768] {
+            for step in [63, 512, 4096] {
+                let chunks = DeepseekV41Model.prefillChunks(count: length, offset: 0, step: step, bounded: true, retained: 2541)
+                XCTAssertEqual(chunks.flatMap { $0.range }, Array(0..<length))
+                for layer in 20..<40 {
+                    let required = min(length, 128 + (39 - layer) * 127)
+                    let first = chunks.first { DeepseekV41Model.decoderEnd(trailing: length - $0.range.upperBound) > layer }
+                    XCTAssertLessThanOrEqual(first?.range.lowerBound ?? length, length - required)
+                }
+                XCTAssertEqual(chunks.filter(\.encoderOnly).last?.range.upperBound ?? 0, max(0, length - 2541))
+            }
+        }
+    }
+}

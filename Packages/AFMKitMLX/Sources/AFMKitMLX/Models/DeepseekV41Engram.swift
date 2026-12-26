@@ -118,10 +118,10 @@ enum V41EngramVocabulary {
 
 /// The two embedding tables total about 203 GB. Keep only the selected rows
 /// in memory and use positional reads so workers never share a file cursor.
-final class V41EngramStorage {
+final class V41EngramStorage: Sendable {
     typealias Location = (url: URL, offset: UInt64, size: Int)
 
-    private struct Region {
+    private struct Region: Sendable {
         let file: FileHandle
         let offset: off_t
 
@@ -153,14 +153,29 @@ final class V41EngramStorage {
         }
     }
 
+    // Direct-mapped immutable checkpoint rows, independent of the prompt
+    // and KV caches. Exact tags make collisions misses. Keep disk I/O out
+    // of the critical sections and publish only fully read rows.
+    private struct RowCache {
+        var tags: [Int]
+        var bytes: Data
+
+        init(capacity: Int) {
+            tags = Array(repeating: -1, count: capacity)
+            bytes = Data(count: capacity * 264)
+        }
+    }
+    private let cache: OSAllocatedUnfairLock<RowCache>?
     private let values: Region
     private let scales: Region
     private let rowCount: Int
 
-    init(values: Location, scales: Location, rowCount: Int) throws {
+    init(values: Location, scales: Location, rowCount: Int, cacheRows: Int = 0) throws {
         guard rowCount > 0, rowCount <= Int(Int32.max) else {
             throw V41EngramError.invalidTable("invalid row count")
         }
+        let capacity = min(rowCount, cacheRows, 524288)
+        cache = capacity > 0 ? OSAllocatedUnfairLock(initialState: RowCache(capacity: capacity)) : nil
         self.rowCount = rowCount
         self.values = try Region(values, bytes: rowCount * 256)
         self.scales = try Region(scales, bytes: rowCount * 8)
@@ -170,6 +185,76 @@ final class V41EngramStorage {
         guard !rows.isEmpty, rows.allSatisfy({ (0..<rowCount).contains($0) }) else {
             throw V41EngramError.invalidTable("invalid row index")
         }
+        guard let cache else { return try readRows(rows) }
+        var misses = [Int]()
+        var destinations = [Int]()
+        var packed = Data(count: rows.count * 264)
+        packed.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+            cache.withLockUnchecked { table in
+                table.bytes.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                    for (i, row) in rows.enumerated() {
+                        let slot = row % table.tags.count
+                        if table.tags[slot] == row {
+                            memcpy(dst.baseAddress! + i * 264, src.baseAddress! + slot * 264, 264)
+                        } else {
+                            misses.append(row)
+                            destinations.append(i)
+                        }
+                    }
+                }
+            }
+        }
+        if misses.isEmpty { return packed }
+        let fetched = try readDistinct(misses)
+        fetched.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            packed.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                cache.withLockUnchecked { table in
+                    table.bytes.withUnsafeMutableBytes { (store: UnsafeMutableRawBufferPointer) in
+                        for (i, row) in misses.enumerated() {
+                            let slot = row % table.tags.count
+                            table.tags[slot] = row
+                            memcpy(store.baseAddress! + slot * 264, src.baseAddress! + i * 264, 264)
+                            memcpy(dst.baseAddress! + destinations[i] * 264, src.baseAddress! + i * 264, 264)
+                        }
+                    }
+                }
+            }
+        }
+        return packed
+    }
+
+    // One chunk can refer to the same immutable embedding hundreds of times.
+    // Read each cold value and scale once, retaining occurrence order even
+    // when two distinct IDs map to the same cache slot.
+    private func readDistinct(_ rows: [Int]) throws -> Data {
+        guard rows.count >= 512 else { return try readRows(rows) }
+        var slots = [Int: Int]()
+        var unique = [Int]()
+        var offsets = [Int]()
+        offsets.reserveCapacity(rows.count)
+        for row in rows {
+            if let index = slots[row] {
+                offsets.append(index)
+            } else {
+                slots[row] = unique.count
+                offsets.append(unique.count)
+                unique.append(row)
+            }
+        }
+        let fetched = try readRows(unique)
+        if rows.count == unique.count { return fetched }
+        var packed = Data(count: rows.count * 264)
+        fetched.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            packed.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                for (i, index) in offsets.enumerated() {
+                    memcpy(dst.baseAddress! + i * 264, src.baseAddress! + index * 264, 264)
+                }
+            }
+        }
+        return packed
+    }
+
+    private func readRows(_ rows: [Int]) throws -> Data {
         let values = self.values
         let scales = self.scales
         let failure = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
@@ -227,7 +312,8 @@ final class V41Engram {
             tables[layer] = try V41EngramStorage(
                 values: weights.location("\(prefix).weight"),
                 scales: weights.location("\(prefix).scale"),
-                rowCount: table.rows)
+                rowCount: table.rows,
+                cacheRows: ProcessInfo.processInfo.environment["AFM_V41_ROWS"] == "1" ? 262144 : 0)
         }
         self.tables = tables
     }
@@ -256,13 +342,86 @@ final class V41Engram {
         return rows
     }
 
-    func apply(_ x: MLXArray, layer: Int, tokens: [Int], history: [Int]) throws -> MLXArray {
+    // Only positional reads and the immutable-row cache run off-thread.
+    // MLX tensors stay on the model executor. One task per Engram layer,
+    // bounded by the current prompt chunk, with no state shared across requests.
+    struct Read {
+        private let group = DispatchGroup()
+        private let result = OSAllocatedUnfairLock<Result<Data, Error>?>(initialState: nil)
+
+        init(_ storage: V41EngramStorage, rows: [Int]) {
+            let box = result
+            DispatchQueue.global(qos: .userInitiated).async(group: group) {
+                let fetched = Result { try storage.gather(rows) }
+                box.withLock { $0 = fetched }
+            }
+        }
+
+        func get() throws -> Data {
+            group.wait()
+            guard let fetched = result.withLock({ $0 }) else {
+                throw V41EngramError.invalidTable("missing Engram read")
+            }
+            return try fetched.get()
+        }
+    }
+
+    static let pipeline = ProcessInfo.processInfo.environment["AFM_V41_PIPELINE"] == "1"
+    private static let readAhead = ProcessInfo.processInfo.environment["AFM_V41_READ_AHEAD"] == "1"
+    func prefetch(tokens: [Int], history: [Int]) throws -> [Int: Read] {
+        guard tokens.count >= 128, Self.readAhead else { return [:] }
+        var reads = [Int: Read]()
+        for layer in tables.keys.sorted() {
+            guard let table = weights.layout.layers[layer].engram, let storage = tables[layer] else { continue }
+            let rows = try Self.rowIndices(
+                table: table, layer: layer, tokenMap: tokenMap, tokens: tokens, history: history)
+            reads[layer] = Read(storage, rows: rows)
+        }
+        return reads
+    }
+
+    func apply(_ x: MLXArray, layer: Int, tokens: [Int], history: [Int], read: Read? = nil) throws -> MLXArray {
+        if let read { return project(x, packed: try read.get(), layer: layer) }
         guard let storage = tables[layer], let table = weights.layout.layers[layer].engram else { return x }
         let rows = try Self.rowIndices(
             table: table, layer: layer, tokenMap: tokenMap, tokens: tokens, history: history)
-        let embedded = V41EngramStorage.dequantize(try storage.gather(rows))
+        return try projectRows(x, rows: rows, storage: storage, layer: layer)
+    }
+
+    func applyPacked(_ x: MLXArray, layer: Int, tokens: [[Int]], histories: [[Int]]) throws -> MLXArray {
+        guard tokens.count == histories.count, !tokens.isEmpty, tokens.allSatisfy({ !$0.isEmpty }),
+              tokens.reduce(0, { $0 + $1.count }) == x.dim(0) else {
+            throw V41EngramError.invalidTable("inconsistent Engram batch")
+        }
+        guard let storage = tables[layer], let table = weights.layout.layers[layer].engram else { return x }
+        if !V41PackedAttention.enabled {
+            var start = 0
+            return concatenated(try zip(tokens, histories).map { ids, history in
+                let range = start..<(start + ids.count)
+                start += ids.count
+                return try apply(x[range], layer: layer, tokens: ids, history: history)
+            })
+        }
+        // Hash independently before packing so no n-gram crosses a request.
+        var rows = [Int]()
+        rows.reserveCapacity(x.dim(0) * table.buckets.count)
+        for (ids, history) in zip(tokens, histories) {
+            rows += try Self.rowIndices(
+                table: table, layer: layer, tokenMap: tokenMap, tokens: ids, history: history)
+        }
+        return try projectRows(x, rows: rows, storage: storage, layer: layer)
+    }
+
+    private func projectRows(
+        _ x: MLXArray, rows: [Int], storage: V41EngramStorage, layer: Int
+    ) throws -> MLXArray {
+        project(x, packed: try storage.gather(rows), layer: layer)
+    }
+
+    private func project(_ x: MLXArray, packed: Data, layer: Int) -> MLXArray {
+        let embedded = V41EngramStorage.dequantize(packed)
         let prefix = "layers.\(layer).engram"
-        let kv = weights.linear(embedded.reshaped([tokens.count, 6144]), "\(prefix).wkv")
+        let kv = weights.linear(embedded.reshaped([x.dim(0), 6144]), "\(prefix).wkv")
         return Self.gatedResidual(
             x, kv: kv, qWeight: weights["\(prefix).q_weight"], kWeight: weights["\(prefix).k_weight"])
     }

@@ -63,6 +63,18 @@ final class DeepseekV41EngramTests: XCTestCase {
         let storage = try V41EngramStorage(values: (file, 2, 512), scales: (file, 514, 16), rowCount: 2)
         let expected = (b + second) + (a + first) + (b + second)
         XCTAssertEqual(try storage.gather([1, 0, 1]), expected)
+        let cached = try V41EngramStorage(values: (file, 2, 512), scales: (file, 514, 16),
+                                          rowCount: 2, cacheRows: 1)
+        XCTAssertEqual(try cached.gather([1, 0, 1]), expected)
+        XCTAssertEqual(try cached.gather([1, 0, 1]), expected)
+        XCTAssertEqual(try cached.gather([0, 1, 0]), try storage.gather([0, 1, 0]))
+        let repeated = (0..<1536).map { ($0 / 3) % 2 }
+        XCTAssertEqual(try cached.gather(repeated), try storage.gather(repeated))
+        let good = V41Engram.Read(cached, rows: [1, 0, 1])
+        let invalid = V41Engram.Read(cached, rows: [2])
+        XCTAssertThrowsError(try invalid.get())
+        XCTAssertEqual(try good.get(), expected)
+        XCTAssertThrowsError(try cached.gather([2]))
         XCTAssertThrowsError(try storage.gather([-1]))
         XCTAssertThrowsError(try storage.gather([2]))
         XCTAssertThrowsError(try V41EngramStorage(

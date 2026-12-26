@@ -11,6 +11,9 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+#if canImport(Metal)
+import Metal
+#endif
 
 enum Qwen4ExpBatchedQuantizedProjection {
     static let enabled = QwenMTPExecutionProfile.environment["AFM_QWEN_VERIFY_QMM"] == "1"
@@ -185,14 +188,10 @@ func qwen4ExpVerificationLinear(
 enum Qwen4SingletonProjection {
     private static let enabled = ProcessInfo.processInfo.environment["AFM_QWEN4_SINGLETON_QMV"] != "0"
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_singleton_qmv",
-        inputNames: ["x", "w", "scales", "biases"], outputNames: ["result"],
-        source: """
-            const uint lane = thread_index_in_simdgroup;
-            const uint row = thread_position_in_grid.x / 32;
+    private static func dot4(unroll: String = "") -> String {
+        """
             float total = 0.0f;
-            #pragma unroll
+            #pragma unroll\(unroll)
             for (uint k = lane * 16; k < K; k += 512) {
                 float sum = 0.0f;
                 float4 v[4];
@@ -215,24 +214,115 @@ enum Qwen4SingletonProjection {
                 total += float(scales[g]) * acc + sum * float(biases[g]);
             }
             total = simd_sum(total);
+        """
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_singleton_qmv",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            \(dot4())
             if (lane == 0) result[row] = T(total);
         """)
 
-    static func call(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+    private static let byteKernel = MLXFast.metalKernel(
+        name: "qwen4_singleton_qmv8",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            const device uchar* bytes = (const device uchar*)w + row * K;
+            float total = 0.0f;
+            #pragma unroll
+            for (uint k = lane * 8; k < K; k += 256) {
+                float sum = 0.0f, dot = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    const float a = float(x[k + j]);
+                    sum += a;
+                    dot += a * bytes[k + j];
+                }
+                const uint g = row * (K / 64) + k / 64;
+                total += float(scales[g]) * dot + sum * float(biases[g]);
+            }
+            total = simd_sum(total);
+            if (lane == 0) result[row] = T(total);
+        """)
+
+    private static func projection(_ linear: Linear, _ x: MLXArray) -> QuantizedLinear? {
         guard enabled, x.ndim == 3, x.dim(0) == 1, x.dim(1) == 1,
               x.dtype == .bfloat16, x.dim(2) == 2048 || x.dim(2) == 4096,
               let q = linear as? QuantizedLinear, type(of: q) == QuantizedLinear.self,
-              q.mode == .affine, q.groupSize == 64, q.bits == 4, q.bias == nil,
-              q.weight.dtype == .uint32, q.weight.ndim == 2, q.weight.dim(1) == x.dim(2) / 8,
+              q.mode == .affine, q.groupSize == 64, (q.bits == 4 || q.bits == 8), q.bias == nil,
+              q.weight.dtype == .uint32, q.weight.ndim == 2, q.weight.dim(1) == x.dim(2) / (32 / q.bits),
               let biases = q.biases, biases.dtype == x.dtype, q.scales.dtype == x.dtype,
               q.scales.shape == [q.weight.dim(0), x.dim(2) / 64], biases.shape == q.scales.shape,
               Device.defaultDevice().deviceType == .gpu else { return nil }
+        return q
+    }
+
+    static func call(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+        guard let q = projection(linear, x), let biases = q.biases else { return nil }
         let k = x.dim(2), n = q.weight.dim(0)
         guard (k == 2048 && (n == 8192 || n == 4096 || n == 512)) ||
               (k == 4096 && n == 2048) else { return nil }
-        return kernel([x, q.weight, q.scales, biases],
+        return (q.bits == 8 ? byteKernel : kernel)([x, q.weight, q.scales, biases],
             template: [("T", x.dtype), ("K", k)],
             grid: (32 * n, 1, 1), threadGroup: (64, 1, 1),
             outputShapes: [[1, 1, n]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
     }
+
+    private static let gatedOutputEnabled: Bool = {
+        if let override = ProcessInfo.processInfo.environment["AFM_QWEN4_GDN_OUTPUT"] {
+            return override == "1"
+        }
+        #if canImport(Metal)
+        return MTLCreateSystemDefaultDevice()?.name == "Apple M3 Ultra"
+        #else
+        return false
+        #endif
+    }()
+
+    // Reconstruct one 128-wide gated head per SIMD group in local memory.
+    // After the barrier the same 32 groups project 32 independent rows.
+    // Keep the two BF16 rounding points in the existing gate implementation.
+    private static let gatedOutput = MLXFast.metalKernel(
+        name: "qwen4_gdn_output",
+        inputNames: ["values", "gate", "weight", "epsilon", "w", "scales", "biases"],
+        outputNames: ["result"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            threadgroup T x[4096];
+            {
+                const uint row = 0;
+                const uint head = simdgroup_index_in_threadgroup;
+                constexpr uint HEADS = 32;
+                \(Qwen4ExpGatedNormFusion.normSource(destination: "x"))
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint row = thread_position_in_grid.x / 32;
+            constexpr int K = 4096;
+            \(dot4(unroll: " 2"))
+            if (lane == 0) result[row] = T(total);
+        """)
+
+    static func gatedProjection(
+        _ linear: Linear, values: MLXArray, gate: MLXArray, weight: MLXArray,
+        epsilon: Float, sigmoidGate: Bool, enabledForTesting: Bool? = nil
+    ) -> MLXArray? {
+        guard enabledForTesting ?? gatedOutputEnabled, Qwen4ExpGatedNormFusion.enabled,
+              values.shape == [1, 1, 32, 128], gate.shape == values.shape, gate.dtype == values.dtype,
+              weight.shape == [128], weight.dtype == values.dtype,
+              let q = projection(linear, values.reshaped(1, 1, 4096)),
+              q.weight.dim(0) == 2048, q.bits == 4, let biases = q.biases
+        else { return nil }
+        return gatedOutput(
+            [values, gate, weight, MLXArray(epsilon), q.weight, q.scales, biases],
+            template: [("T", values.dtype), ("SIGMOID_GATE", sigmoidGate ? 1 : 0)],
+            grid: (2048 * 32, 1, 1), threadGroup: (1024, 1, 1),
+            outputShapes: [[1, 1, 2048]], outputDTypes: [values.dtype], cacheConfiguration: true)[0]
+    }
+
 }
