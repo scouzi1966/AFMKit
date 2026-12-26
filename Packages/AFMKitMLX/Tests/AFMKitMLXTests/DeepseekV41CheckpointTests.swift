@@ -41,6 +41,7 @@ final class DeepseekV41CheckpointTests: XCTestCase {
         XCTAssertFalse(result.requiresVisionModelFactory)
         let data = try Data(contentsOf: folder.appendingPathComponent("config.json"))
         let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(AFMInferenceProfile.Family.identify(directory: folder), .deepseek1214)
         let layout = try AFMDeepseekV41Layout.flashConfiguration(raw)
         let dense = try V41ShardIndex(directory: folder).validate(layout: layout)
         XCTAssertEqual(dense.count, 1214)

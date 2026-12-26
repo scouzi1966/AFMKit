@@ -206,6 +206,19 @@ struct AFMDeepseekV41Layout: Decodable {
 }
 
 extension AFMDeepseekV41Layout {
+    /// Shared by profile qualification and the loader. Full prefill can still
+    /// load an otherwise compatible checkpoint without DSpark metadata.
+    static func supportsDSpark(_ config: [String: Any]) -> Bool {
+        guard let text = config["text_config"] as? [String: Any] else { return false }
+        return text["num_nextn_predict_layers"] as? Int == 3 &&
+            text["dspark_block_size"] as? Int == 5 &&
+            text["dspark_noise_token_id"] as? Int == 128799 &&
+            text["dspark_target_layer_ids"] as? [Int] == [37, 38, 39] &&
+            text["dspark_markov_rank"] as? Int == 256 &&
+            text["dspark_n_routed_experts"] as? Int == 128 &&
+            text["dspark_num_experts_per_tok"] as? Int == 3
+    }
+
     /// This path consumes the official tile scales and packed FP4 experts.
     /// A converted model can have the same architecture name but different storage.
     static func flashConfiguration(_ config: [String: Any]) throws -> Self {

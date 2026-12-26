@@ -360,17 +360,8 @@ final class DeepseekV41Model: Module, LanguageModel {
         guard (0...5).contains(depth) else {
             throw MLXServiceError.loadFailed("AFM_V41_DSPARK expects a draft depth of 0 through 5")
         }
-        if depth > 0 {
-            guard let text = config["text_config"] as? [String: Any],
-                  text["num_nextn_predict_layers"] as? Int == 3,
-                  text["dspark_block_size"] as? Int == 5,
-                  text["dspark_noise_token_id"] as? Int == 128799,
-                  text["dspark_target_layer_ids"] as? [Int] == [37, 38, 39],
-                  text["dspark_markov_rank"] as? Int == 256,
-                  text["dspark_n_routed_experts"] as? Int == 128,
-                  text["dspark_num_experts_per_tok"] as? Int == 3 else {
-                throw MLXServiceError.loadFailed("Unsupported DeepSeek V4.1 DSpark configuration")
-            }
+        if depth > 0 && !AFMDeepseekV41Layout.supportsDSpark(config) {
+            throw MLXServiceError.loadFailed("Unsupported DeepSeek V4.1 DSpark configuration")
         }
         let env = ProcessInfo.processInfo.environment
         var requiredGiB = depth > 0 ? 302 : 290

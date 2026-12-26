@@ -59,6 +59,68 @@ final class AFMInferenceProfileTests: XCTestCase {
         XCTAssertEqual(try input.resolve(modelID: "m", family: .muse, hardware: ultra).mtpDepth, 2)
     }
 
+    func testManualPreviewDoesNotOptIntoPresets() {
+        var raw = Profile(base: .speed)
+        raw.assistant = "/local/assistant"
+        let ordinary = raw.manualPlan(family: .muse, hardware: ultra)
+        XCTAssertEqual(ordinary.base, .balanced)
+        XCTAssertFalse(ordinary.mtp)
+        XCTAssertNil(ordinary.assistant)
+        XCTAssertTrue(ordinary.notes.contains("Using CLI defaults and manual options. No preset applied."))
+        raw.mtp = true
+        let assisted = raw.manualPlan(family: .muse, hardware: ultra)
+        XCTAssertTrue(assisted.mtp)
+        XCTAssertEqual(assisted.assistant, raw.assistant)
+        XCTAssertEqual(assisted.mtpDepth, 1)
+
+        let deepSeek = Profile(base: .speed).manualPlan(family: .deepseek1214, hardware: ultra)
+        XCTAssertTrue(deepSeek.prefixCaching)
+        XCTAssertEqual(deepSeek.concurrent, 0)
+        XCTAssertNil(deepSeek.prefillStepSize)
+        XCTAssertTrue(deepSeek.environment.isEmpty)
+        XCTAssertFalse(deepSeek.approximate)
+    }
+
+    func testExternalDFlashMustMatchRuntimeArchitectureAndDepth() throws {
+        let directory = try temporaryDirectory()
+        let config = directory.appendingPathComponent("config.json")
+        var input = Profile()
+        input.mtp = true
+        input.assistant = directory.path
+        XCTAssertThrowsError(try input.resolve(modelID: "q", family: .qwen4, hardware: ultra))
+        try Data(#"{"architectures":["DFlash2DraftModel","Other"]}"#.utf8).write(to: config)
+        for family in [Profile.Family.qwen4, .muse] {
+            XCTAssertThrowsError(try input.resolve(modelID: "id", family: family, hardware: ultra))
+        }
+        try Data(#"{"architectures":["DFlash2DraftModel"]}"#.utf8).write(to: config)
+        input.mtpDepth = 7
+        let plan = try input.resolve(modelID: "q", family: .qwen4, hardware: ultra)
+        XCTAssertEqual(plan.assistant, directory.path)
+        XCTAssertEqual(plan.mtpDepth, 7)
+        input.mtpDepth = 8
+        XCTAssertThrowsError(try input.resolve(modelID: "q", family: .qwen4, hardware: ultra))
+        XCTAssertEqual(try input.resolve(modelID: "m", family: .muse, hardware: ultra).mtpDepth, 8)
+        input.assistant = nil
+        XCTAssertEqual(try input.resolve(modelID: "q", family: .qwen4, hardware: ultra).mtpDepth, 8)
+    }
+
+    func testDSparkRequiresEveryDraftSetting() {
+        let text: [String: Any] = [
+            "num_nextn_predict_layers": 3, "dspark_block_size": 5,
+            "dspark_noise_token_id": 128799, "dspark_target_layer_ids": [37, 38, 39],
+            "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
+            "dspark_num_experts_per_tok": 3,
+        ]
+        XCTAssertTrue(AFMDeepseekV41Layout.supportsDSpark(["text_config": text]))
+        for key in text.keys {
+            var invalid = text
+            invalid.removeValue(forKey: key)
+            XCTAssertFalse(AFMDeepseekV41Layout.supportsDSpark(["text_config": invalid]), key)
+            invalid[key] = 0
+            XCTAssertFalse(AFMDeepseekV41Layout.supportsDSpark(["text_config": invalid]), key)
+        }
+    }
+
     func testCustomProfileStorageAndModelBinding() throws {
         let store = AFMInferenceProfileStore(directory: try temporaryDirectory())
         var input = Profile()
@@ -116,5 +178,10 @@ extension AFMInferenceProfileTests {
         let full = try Profile().resolve(modelID: "ds", family: .deepseek1214, hardware: ultra)
         XCTAssertThrowsError(try full.validateEnvironment(fast.environment))
         try full.validateEnvironment(["AFM_V41_STATS": "1"])
+        for base in AFMInferencePreset.allCases {
+            let unresolved = try Profile(base: base).resolve(modelID: "uncached", family: .other, hardware: ultra)
+            XCTAssertThrowsError(try unresolved.validateEnvironment(["AFM_V41_CED_PREFILL": "1"]))
+            try unresolved.validateEnvironment(["AFM_V41_STATS": "1"])
+        }
     }
 }

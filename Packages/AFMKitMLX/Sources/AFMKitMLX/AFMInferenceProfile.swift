@@ -1,4 +1,5 @@
 import Foundation
+import MLXLLM
 #if canImport(Metal)
 import Metal
 #endif
@@ -81,8 +82,7 @@ public struct AFMInferenceProfile: Codable, Sendable, Equatable {
             switch (config["model_type"] as? String, text["num_hidden_layers"] as? Int,
                     text["hidden_size"] as? Int, text["vocab_size"] as? Int) {
             case ("deepseek_v41", 40, 5120, 129280)
-                where text["num_nextn_predict_layers"] as? Int == 3 &&
-                      text["dspark_target_layer_ids"] as? [Int] == [37, 38, 39]:
+                where AFMDeepseekV41Layout.supportsDSpark(config):
                 return (try? AFMDeepseekV41Layout.flashConfiguration(config)) == nil ? .other : .deepseek1214
             case ("muse_glimmer", 52, 6656, 202048)
                 where (config["quantization"] as? [String: Any])?["bits"] as? Int == 4:
@@ -111,7 +111,9 @@ public struct AFMInferenceProfile: Codable, Sendable, Equatable {
         /// DeepSeek reads some switches at process initialization. The caller
         /// must start a dedicated worker with this plan's environment.
         public func validateEnvironment(_ actual: [String: String]) throws {
-            guard family == .deepseek1214 else { return }
+            // Before a first download the family can still resolve to DeepSeek.
+            // An inherited CED flag would silently bypass the selected policy.
+            guard family == .deepseek1214 || family == .other else { return }
             let keys = Set(actual.keys).union(environment.keys)
             let conflicts = keys.filter {
                 $0.hasPrefix("AFM_V41_") && $0 != "AFM_V41_STATS" && actual[$0] != environment[$0]
@@ -131,15 +133,36 @@ public struct AFMInferenceProfile: Codable, Sendable, Equatable {
         }
     }
 
+    private static func localDFlashAssistant(_ path: String) throws -> String {
+        let directory = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+        guard Qwen4ExpMTPGenerator.isDFlashDirectory(directory) else {
+            throw AFMProfileError("Provide a local DFlash2 assistant directory with a compatible config.json.")
+        }
+        return directory.path
+    }
+
+    private func initialPlan(base: AFMInferencePreset, family: Family, hardware: Hardware) -> Plan {
+        Plan(base: base, family: family, device: hardware.device,
+             prefillStepSize: prefillStepSize, prefixCaching: prefixCaching ?? true,
+             concurrent: concurrent ?? 0, kvBits: kvBits, mtp: mtp ?? false,
+             mtpDepth: mtpDepth ?? 1, assistant: assistant)
+    }
+
+    /// Preview unmodified CLI settings. The balanced label represents the
+    /// default UI selection only. Use resolve for a managed launch.
+    public func manualPlan(family: Family, hardware: Hardware = .current) -> Plan {
+        var plan = initialPlan(base: .balanced, family: family, hardware: hardware)
+        if !plan.mtp { plan.assistant = nil }
+        plan.notes.append("Using CLI defaults and manual options. No preset applied.")
+        return plan
+    }
+
     public func resolve(modelID: String, family: Family, hardware: Hardware = .current) throws -> Plan {
         try validate()
         guard model == nil || model == modelID else {
             throw AFMProfileError("This profile belongs to a different model")
         }
-        var plan = Plan(base: base, family: family, device: hardware.device,
-                        prefillStepSize: prefillStepSize, prefixCaching: prefixCaching ?? true,
-                        concurrent: concurrent ?? 0, kvBits: kvBits, mtp: mtp ?? false,
-                        mtpDepth: mtpDepth ?? 1, assistant: assistant)
+        var plan = initialPlan(base: base, family: family, hardware: hardware)
         let ultra = hardware.device == "Apple M3 Ultra"
         switch family {
         case .deepseek1214:
@@ -170,12 +193,7 @@ public struct AFMInferenceProfile: Codable, Sendable, Equatable {
                 throw AFMProfileError("Muse runs serially and supports draft depths 1 through 15")
             }
             if let assistant, mtp == true || (mtp == nil && ultra && base != .quality) {
-                guard let data = try? Data(contentsOf: URL(fileURLWithPath: assistant)
-                    .appendingPathComponent("config.json")),
-                      let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (config["architectures"] as? [String])?.contains("DFlash2DraftModel") == true else {
-                    throw AFMProfileError("Muse needs a local DFlash2 assistant directory. Profiles never download an assistant.")
-                }
+                plan.assistant = try Self.localDFlashAssistant(assistant)
                 plan.mtp = true
                 plan.mtpDepth = mtpDepth ?? (base == .speed && ultra ? 7 : 3)
                 plan.notes.append("Muse assistance is for greedy text only. Other requests use ordinary decoding.")
@@ -188,6 +206,12 @@ public struct AFMInferenceProfile: Codable, Sendable, Equatable {
                 plan.notes.append("Ordinary decoding. To enable assistance supply a local --mtp-model (separate 5.54 GB download).")
             }
         case .qwen4:
+            if let assistant, plan.mtp {
+                plan.assistant = try Self.localDFlashAssistant(assistant)
+                guard plan.mtpDepth <= 7 else {
+                    throw AFMProfileError("Qwen4 DFlash2 supports draft depths 1 through 7")
+                }
+            }
             if !plan.mtp { plan.notes.append("Ordinary Qwen4 decoding. Use --mtp only with a compatible checkpoint or draft model.") }
         case .other:
             if base == .speed {
