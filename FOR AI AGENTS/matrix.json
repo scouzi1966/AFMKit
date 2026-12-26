@@ -1,0 +1,933 @@
+{
+  "schema": 1,
+  "scope": "AFMKit root Swift package at b55d2f46405ef44a49fd77f883f06aa422293bda (v0.1.25). AFM 0.9.22 uses v0.1.24 by default.",
+  "platforms": {
+    "swiftTools": "6.1",
+    "macOS": "26.0",
+    "iOS16AuditedOnly": [
+      "AFMKitCore",
+      "AFMOpenAICompat",
+      "AFMKitInference"
+    ],
+    "compiler6.4Only": "Also require macOS 27 at runtime. See derived.modules.compilerGate."
+  },
+  "contract": {
+    "products": "Each start list contains entry points, not an exhaustive API. Run reference.py api for all normalized public declarations. Paths are repository relative.",
+    "architectures": "Canonical MLX loader candidates by factory. dual means both factories, visionFactory can also serve text. blocked overrides either. Check preflight and loaded capabilities for the selected snapshot.",
+    "settings": "Swift type and source default in the first initializer only. No equals sign means required. Other overloads, mutation and provider-specific policies can override these values.",
+    "testing": "testTarget = null means no dedicated root test target. A source listing is never evidence of a passing run.",
+    "capabilityMatrix": "Initial provider descriptor flags, not guaranteed runtime behavior. Missing flags are not advertised on that route. Dedicated service products are independent. Check loaded request support."
+  },
+  "products": {
+    "AFMKitCore": {
+      "task": "Define or consume a provider, inspect capabilities, submit typed requests and handle events",
+      "start": [
+        "AFMModel",
+        "AnyAFMModel",
+        "AFMProviderRegistry",
+        "AFMRequest",
+        "AFMGenerationEvent",
+        "AFMModelDescriptor"
+      ],
+      "guide": "SDK.md"
+    },
+    "AFMOpenAICompat": {
+      "task": "Decode and encode wire DTOs and validate formats in the host",
+      "start": [
+        "Message",
+        "ChatCompletionRequest",
+        "ChatCompletionResponse",
+        "RequestTool",
+        "ResponseFormat"
+      ],
+      "guide": "SDK.md"
+    },
+    "AFMKitInference": {
+      "task": "Use chat messages for buffered and streaming output",
+      "start": [
+        "AFMEngine",
+        "GenerationConfig",
+        "AFMResponse",
+        "AFMStreamEvent"
+      ],
+      "guide": "SDK.md"
+    },
+    "AFMEvalKit": {
+      "task": "Validate suites, score results and render reports without loading a provider",
+      "start": [
+        "AFMEvaluationSuite",
+        "AFMEvaluationValidator",
+        "AFMEvaluationRunPolicy",
+        "AFMEvaluationScorer",
+        "AFMEvaluationReportWriter"
+      ],
+      "guide": "VERIFICATION.md"
+    },
+    "AFMKitApple": {
+      "task": "Apple Intelligence on device or authorized Private Cloud Compute",
+      "start": [
+        "AFMFoundationProviderFactory",
+        "AFMFoundationModel",
+        "AFMFoundationGenerationOptionsPolicy"
+      ],
+      "guide": "PROVIDERS.md"
+    },
+    "AFMKitFoundationModelsMLX": {
+      "task": "Use local MLX in a Foundation Models host",
+      "start": [
+        "MLXLanguageModel",
+        "MLXLanguageModelExecutor"
+      ],
+      "guide": "PROVIDERS.md"
+    },
+    "AFMKitFoundationModelsDwarfStar": {
+      "task": "Use DwarfStar with Foundation Models and shared engine leases",
+      "start": [
+        "DwarfStarLanguageModel",
+        "DwarfStarLanguageModelExecutor"
+      ],
+      "guide": "PROVIDERS.md"
+    },
+    "AFMKitMLX": {
+      "task": "Local language and vision inference on Apple silicon",
+      "start": [
+        "AFMMLXProviderFactory",
+        "AFMMLXModel",
+        "AFMMLXModelStore",
+        "AFMMLXRuntime",
+        "AFMMLXRuntimeConfiguration",
+        "AFMMLXModelArchitecture"
+      ],
+      "guide": "PROVIDERS.md"
+    },
+    "AFMKitDwarfStar": {
+      "task": "Load compatible DeepSeek V4 weights through ds4",
+      "start": [
+        "AFMDwarfStarProviderFactory",
+        "AFMDwarfStarModel",
+        "AFMDwarfStarHubResolver",
+        "AFMDwarfStarCheckpointCatalog",
+        "AFMDwarfStarRuntimeConfiguration"
+      ],
+      "guide": "PROVIDERS.md"
+    },
+    "AFMKitEmbeddings": {
+      "task": "Map text to Apple NaturalLanguage embeddings",
+      "start": [
+        "EmbeddingModelRegistry",
+        "NLContextualEmbeddingBackend",
+        "EmbeddingMath"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitSpeech": {
+      "task": "Transcribe audio with timed segments and subtitle output",
+      "start": [
+        "SpeechService",
+        "SpeechRequestOptions",
+        "TranscriptionResult"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitSpeechSynthesis": {
+      "task": "Synthesize with Apple voices into WAV, CAF or AAC",
+      "start": [
+        "SpeechSynthesisService",
+        "TTSRequestOptions",
+        "VoiceInfo"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitVision": {
+      "task": "OCR, tables, barcodes, classification, saliency and cropping",
+      "start": [
+        "VisionService",
+        "VisionRequestOptions"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitServices": {
+      "task": "Re-export the four Apple service modules and collect telemetry",
+      "start": [
+        "InferenceTelemetryCollector",
+        "LegacyInferenceMetricsCompatibilityAdapter"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitMLXAudio": {
+      "task": "Synthesize speech or stream PCM with local MLX models",
+      "start": [
+        "AFMMLXAudioModelStore",
+        "AFMMLXAudioRuntime",
+        "AFMMLXAudioRequest",
+        "AFMMLXAudioResult"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitMLXImage": {
+      "task": "Generate or edit images with a local FLUX.2 Klein snapshot",
+      "start": [
+        "FluxKleinImageService",
+        "FluxKleinImageConfiguration",
+        "KleinLoRASwapper"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitMusic": {
+      "task": "Use the loopback ACE service or inject a renderer for songs and continuous radio",
+      "start": [
+        "MusicGenerating",
+        "ACEMusic",
+        "MusicRadio",
+        "RadioStream"
+      ],
+      "guide": "MEDIA.md"
+    },
+    "AFMKitMusicMLX": {
+      "task": "Render ACE Flash in process. Adapter and training APIs require 0.1.25 in this comparison",
+      "start": [
+        "NativeACEMusic",
+        "ACEGenerationSettings",
+        "ACEDiTAdapter",
+        "ACEDiTTrainer"
+      ],
+      "guide": "MEDIA.md"
+    }
+  },
+  "providers": {
+    "mlx": {
+      "factory": "AFMMLXProviderFactory",
+      "input": "Local path or repository ID",
+      "defaultCatalogID": "mlx-community/Qwen3-VL-4B-Instruct-5bit",
+      "features": [
+        "text",
+        "stream",
+        "tools and constraints by model",
+        "vision by assets",
+        "reasoning by template",
+        "optional MTP",
+        "optional batching"
+      ],
+      "checks": [
+        "architecture",
+        "local assets",
+        "loaded capability flags",
+        "request eligibility"
+      ]
+    },
+    "dwarfstar": {
+      "factory": "AFMDwarfStarProviderFactory",
+      "input": "modelPath or model ID as path",
+      "features": [
+        "DeepSeek V4 text",
+        "raw text",
+        "stream",
+        "tool codec",
+        "optional DSpark with support assets"
+      ],
+      "checks": [
+        "GGUF deepseek4 or compatible deepseek_v4 checkpoint layout",
+        "Metal",
+        "context and memory"
+      ]
+    },
+    "apple.foundation-models": {
+      "factory": "AFMFoundationProviderFactory",
+      "input": [
+        "apple.system.default",
+        "apple.private-cloud-compute"
+      ],
+      "features": [
+        "Foundation Models sessions",
+        "stream",
+        "structured output subject to provider limits"
+      ],
+      "settings": [
+        "systemPrompt",
+        "reasoningLevel"
+      ],
+      "checks": [
+        "macOS 27",
+        "availability",
+        "signed host and quota for PCC",
+        "consent for cloud"
+      ]
+    }
+  },
+  "checkpoints": {
+    "muse_glimmer": {
+      "route": "mlx",
+      "example": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+      "modes": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "limits": "No video. Thinking off selects low. Greedy text assistance requires separate local weights."
+    },
+    "deepseek_v41": {
+      "route": "mlx",
+      "example": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "limits": "Original 48 shards, one text sequence, 32768 total tokens, minimum 290 GiB Metal working set, no DSpark, converted quants, prefix snapshots, images or DSML tools."
+    },
+    "qwen4_moe": {
+      "route": "mlx",
+      "limits": "Check quantization, sidecars, embedded or external draft assets, and vision metadata separately. Test greedy ordinary decoding first.",
+      "example": "mlx-community/Qwen4-35B-A3B-4bit"
+    },
+    "qwen4_exp": {
+      "route": "mlx",
+      "limits": "Qwen Next policy. Automatic 4096 prefill step. Check n-gram sidecar and MTP head independently."
+    },
+    "glm5_next": {
+      "route": "mlx",
+      "limits": "Vision requires complete conversion. One qualified embedded predictor, use depth 1."
+    },
+    "apertus": {
+      "route": "mlx",
+      "limits": "Automatic 2048 prefill step. Check numerical drift at prompt boundaries."
+    }
+  },
+  "settingsSources": {
+    "AFMGenerationOptions": "AFMKitCore",
+    "AFMRequest": "AFMKitCore",
+    "AFMImageGenerationRequest": "AFMKitCore",
+    "AFMImageEditRequest": "AFMKitCore",
+    "GenerationConfig": "AFMKitInference",
+    "AFMMLXRuntimeConfiguration": "AFMKitMLX",
+    "AFMDwarfStarRuntimeConfiguration": "AFMKitDwarfStar",
+    "FluxKleinImageConfiguration": "AFMKitMLXImage",
+    "SpeechRequestOptions": "AFMKitSpeech",
+    "TTSRequestOptions": "AFMKitSpeechSynthesis",
+    "VisionRequestOptions": "AFMKitVision",
+    "AFMMLXAudioRequest": "AFMKitMLXAudio",
+    "AFMMLXAudioGenerationConfiguration": "AFMKitMLXAudio",
+    "AFMEvaluationParameters": "AFMEvalKit",
+    "AFMEvaluationExpectations": "AFMEvalKit"
+  },
+  "derived": {
+    "modules": {
+      "AFMEvalKit": {
+        "source": "Sources/AFMEvalKit",
+        "symbols": 131,
+        "compilerGate": null,
+        "testTarget": "AFMEvalKitTests"
+      },
+      "AFMKitApple": {
+        "source": "Sources/AFMKitApple",
+        "symbols": 354,
+        "compilerGate": "6.4",
+        "testTarget": "AFMKitAppleTests"
+      },
+      "AFMKitCore": {
+        "source": "Sources/AFMKitCore",
+        "symbols": 590,
+        "compilerGate": null,
+        "testTarget": "AFMKitCoreTests"
+      },
+      "AFMKitDwarfStar": {
+        "source": "Packages/AFMKitDwarfStar/Sources/AFMKitDwarfStar",
+        "symbols": 47,
+        "compilerGate": null,
+        "testTarget": "AFMKitDwarfStarTests"
+      },
+      "AFMKitEmbeddings": {
+        "source": "Sources/AFMKitEmbeddings",
+        "symbols": 74,
+        "compilerGate": null,
+        "testTarget": "AFMKitEmbeddingsTests"
+      },
+      "AFMKitFoundationModelsDwarfStar": {
+        "source": "Packages/AFMKitDwarfStar/Sources/AFMKitFoundationModelsDwarfStar",
+        "symbols": 26,
+        "compilerGate": "6.4",
+        "testTarget": "AFMKitFoundationModelsDwarfStarTests"
+      },
+      "AFMKitFoundationModelsMLX": {
+        "source": "Packages/AFMKitMLX/Sources/AFMKitFoundationModelsMLX",
+        "symbols": 45,
+        "compilerGate": "6.4",
+        "testTarget": "AFMKitFoundationModelsMLXTests"
+      },
+      "AFMKitInference": {
+        "source": "Sources/AFMKitInference",
+        "symbols": 65,
+        "compilerGate": null,
+        "testTarget": "AFMKitInferenceTests"
+      },
+      "AFMKitMLX": {
+        "source": "Packages/AFMKitMLX/Sources/AFMKitMLX",
+        "symbols": 1434,
+        "compilerGate": null,
+        "testTarget": "AFMKitMLXTests"
+      },
+      "AFMKitMLXAudio": {
+        "source": "Packages/AFMKitMLXAudio/Sources/AFMKitMLXAudio",
+        "symbols": 99,
+        "compilerGate": null,
+        "testTarget": "AFMKitMLXAudioTests"
+      },
+      "AFMKitMLXImage": {
+        "source": "Packages/AFMKitMLXImage/Sources/AFMKitMLXImage",
+        "symbols": 188,
+        "compilerGate": null,
+        "testTarget": null
+      },
+      "AFMKitMusic": {
+        "source": "Sources/AFMKitMusic",
+        "symbols": 50,
+        "compilerGate": null,
+        "testTarget": "AFMKitMusicTests"
+      },
+      "AFMKitMusicMLX": {
+        "source": "Sources/AFMKitMusicMLX",
+        "symbols": 97,
+        "compilerGate": null,
+        "testTarget": "AFMKitMusicMLXTests"
+      },
+      "AFMKitServices": {
+        "source": "Sources/AFMKitServices",
+        "symbols": 69,
+        "compilerGate": null,
+        "testTarget": "AFMKitServicesTests"
+      },
+      "AFMKitSpeech": {
+        "source": "Sources/AFMKitSpeech",
+        "symbols": 44,
+        "compilerGate": null,
+        "testTarget": "AFMKitSpeechTests"
+      },
+      "AFMKitSpeechSynthesis": {
+        "source": "Sources/AFMKitSpeechSynthesis",
+        "symbols": 35,
+        "compilerGate": null,
+        "testTarget": "AFMKitSpeechSynthesisTests"
+      },
+      "AFMKitVision": {
+        "source": "Sources/AFMKitVision",
+        "symbols": 116,
+        "compilerGate": null,
+        "testTarget": "AFMKitVisionTests"
+      },
+      "AFMOpenAICompat": {
+        "source": "Sources/AFMOpenAICompat",
+        "symbols": 799,
+        "compilerGate": null,
+        "testTarget": "AFMOpenAICompatTests"
+      }
+    },
+    "capabilityFlags": [
+      "text",
+      "vision",
+      "audioInput",
+      "audioOutput",
+      "reasoning",
+      "toolCalling",
+      "structuredOutput",
+      "streaming",
+      "embeddings",
+      "speculativeDecoding",
+      "prefixCaching"
+    ],
+    "mlxAliases": {
+      "qwen3.5": "qwen3_5",
+      "qwen3.5_moe": "qwen3_5_moe",
+      "qwen3.5_next": "qwen3_next",
+      "qwen3.5_vl": "qwen3_vl",
+      "qwen3.6": "qwen3_6",
+      "qwen3.6_moe": "qwen3_6_moe",
+      "qwen3_6_next": "qwen3_next",
+      "qwen3.6_next": "qwen3_next",
+      "qwen3_6_vl": "qwen3_vl",
+      "qwen3.6_vl": "qwen3_vl",
+      "qwen3_5_vl": "qwen3_vl",
+      "gemma_4": "gemma4",
+      "gemma-4": "gemma4",
+      "gemma_4_text": "gemma4_text",
+      "gemma-4-text": "gemma4_text"
+    },
+    "mlxArchitectures": {
+      "acereason": "textFactory",
+      "afmoe": "blocked",
+      "apertus": "textFactory",
+      "baichuan_m1": "textFactory",
+      "bailing_moe": "textFactory",
+      "bitnet": "textFactory",
+      "cohere": "textFactory",
+      "deepseek_v3": "textFactory",
+      "deepseek_v4": "textFactory",
+      "deepseek_v41": "textFactory",
+      "ernie4_5": "textFactory",
+      "exaone4": "textFactory",
+      "falcon_h1": "textFactory",
+      "fastvlm": "visionFactory",
+      "gemma": "textFactory",
+      "gemma2": "textFactory",
+      "gemma3": "dual",
+      "gemma3_text": "textFactory",
+      "gemma3n": "textFactory",
+      "gemma4": "dual",
+      "gemma4_text": "textFactory",
+      "glm4": "textFactory",
+      "glm4_moe": "textFactory",
+      "glm4_moe_lite": "textFactory",
+      "glm5_next": "dual",
+      "glm5_next_text": "textFactory",
+      "glm_moe_dsa": "textFactory",
+      "gpt_oss": "textFactory",
+      "granite": "textFactory",
+      "granitemoehybrid": "textFactory",
+      "idefics3": "visionFactory",
+      "internlm2": "textFactory",
+      "jamba_3b": "textFactory",
+      "joyai_llm_flash": "textFactory",
+      "kimi_k2": "textFactory",
+      "kimi_k25": "textFactory",
+      "lfm2": "textFactory",
+      "lfm2-vl": "visionFactory",
+      "lfm2_moe": "textFactory",
+      "lfm2_vl": "visionFactory",
+      "lille-130m": "textFactory",
+      "llama": "textFactory",
+      "llava_qwen2": "visionFactory",
+      "mimo": "textFactory",
+      "minimax_m2": "textFactory",
+      "mistral": "textFactory",
+      "mistral3": "dual",
+      "muse_glimmer": "visionFactory",
+      "nanochat": "textFactory",
+      "nemotron_h": "textFactory",
+      "olmo2": "textFactory",
+      "olmo3": "textFactory",
+      "olmoe": "textFactory",
+      "openelm": "textFactory",
+      "paligemma": "visionFactory",
+      "phi": "textFactory",
+      "phi3": "textFactory",
+      "phimoe": "textFactory",
+      "pixtral": "visionFactory",
+      "qwen2": "textFactory",
+      "qwen2_5_vl": "visionFactory",
+      "qwen2_vl": "visionFactory",
+      "qwen3": "textFactory",
+      "qwen3_5": "dual",
+      "qwen3_5_moe": "dual",
+      "qwen3_6": "dual",
+      "qwen3_6_moe": "dual",
+      "qwen3_moe": "textFactory",
+      "qwen3_next": "textFactory",
+      "qwen3_vl": "visionFactory",
+      "qwen4_exp": "dual",
+      "qwen4_moe": "dual",
+      "smollm3": "textFactory",
+      "smolvlm": "visionFactory",
+      "starcoder2": "textFactory"
+    },
+    "mlxCatalog": {
+      "textModels": [
+        "mlx-community/Qwen3-0.6B-4bit",
+        "mlx-community/Qwen3-Coder-Next-4bit",
+        "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "mlx-community/gemma-3-4b-it-8bit",
+        "mlx-community/Llama-3.2-1B-Instruct-4bit",
+        "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+        "mlx-community/gpt-oss-20b-MXFP4-Q8",
+        "mlx-community/North-Mini-Code-1.0-4bit"
+      ],
+      "visionModels": [
+        "mlx-community/gemma-4-e2b-it-4bit",
+        "mlx-community/gemma-4-e4b-it-4bit",
+        "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+        "mlx-community/Qwen3-VL-4B-Instruct-5bit",
+        "mlx-community/Qwen3-VL-4B-Instruct-8bit",
+        "mlx-community/Qwen3-VL-8B-Instruct-4bit",
+        "mlx-community/Qwen3-VL-8B-Instruct-5bit",
+        "mlx-community/Qwen3-VL-8B-Instruct-8bit",
+        "mlx-community/Qwen3-VL-8B-Instruct-bf16",
+        "mlx-community/Qwen3.6-27B-4bit",
+        "mlx-community/Qwen3.8-27B-4bit",
+        "mlx-community/Qwen3.8-27B-mxfp8",
+        "mlx-community/gemma-4-26b-a4b-it-4bit",
+        "mlx-community/gemma-4-31b-it-4bit",
+        "mlx-community/gemma-4-31b-it-8bit",
+        "mlx-community/Qwen3.6-35B-A3B-8bit"
+      ]
+    },
+    "mlxProviderKeys": {
+      "kvBits": "integer",
+      "enablePrefixCaching": "bool",
+      "mlxKernels": "string",
+      "kernelEngine": "string",
+      "qwenNGramResidency": "string",
+      "qwenNGramMmapEnabled": "bool",
+      "mtpEnabled": "bool",
+      "mtpDepth": "integer",
+      "mtpModelID": "string",
+      "eagle3DrafterPath": "string",
+      "maxConcurrent": "integer",
+      "toolCallParser": "string",
+      "enableGrammarConstraints": "bool",
+      "prefillStepSize": "integer",
+      "kvEvictionPolicy": "string",
+      "fixToolArguments": "bool",
+      "forceVLM": "bool",
+      "cacheProfilePath": "string",
+      "trace": "bool",
+      "gpuCapturePath": "string",
+      "gpuTraceDuration": "integer",
+      "gpuProfile": "bool",
+      "gpuProfileBandwidth": "bool",
+      "forceDisableThinking": "bool",
+      "noThinking": "bool"
+    },
+    "audioFamilies": [
+      "qwen3_tts",
+      "qwen3",
+      "orpheus",
+      "csm",
+      "soprano",
+      "pocket_tts"
+    ],
+    "settings": {
+      "AFMGenerationOptions": {
+        "file": "Sources/AFMKitCore/AFMCoreTypes.swift",
+        "firstInitializer": {
+          "temperature": "Double? = nil",
+          "maximumResponseTokens": "Int? = nil",
+          "reasoningEnabled": "Bool? = nil",
+          "topP": "Double? = nil",
+          "topK": "Int? = nil",
+          "minP": "Double? = nil",
+          "repetitionPenalty": "Double? = nil",
+          "presencePenalty": "Double? = nil",
+          "seed": "Int? = nil",
+          "logprobs": "Bool? = nil",
+          "topLogprobs": "Int? = nil",
+          "stopSequences": "[String] = []",
+          "responseConstraint": "AFMResponseConstraint? = nil"
+        }
+      },
+      "AFMRequest": {
+        "file": "Sources/AFMKitCore/AFMCoreTypes.swift",
+        "firstInitializer": {
+          "messages": "[AFMMessage]",
+          "tools": "[AFMToolDefinition] = []",
+          "options": "AFMGenerationOptions = .init()",
+          "metadata": "[String: AFMJSONValue] = [:]"
+        }
+      },
+      "AFMImageGenerationRequest": {
+        "file": "Sources/AFMKitCore/Providers/AFMImageGeneration.swift",
+        "firstInitializer": {
+          "prompt": "String",
+          "width": "Int",
+          "height": "Int",
+          "count": "Int = 1",
+          "seed": "UInt64? = nil"
+        }
+      },
+      "AFMImageEditRequest": {
+        "file": "Sources/AFMKitCore/Providers/AFMImageGeneration.swift",
+        "firstInitializer": {
+          "prompt": "String",
+          "images": "[Data]",
+          "width": "Int",
+          "height": "Int",
+          "count": "Int = 1",
+          "seed": "UInt64? = nil"
+        }
+      },
+      "GenerationConfig": {
+        "file": "Sources/AFMKitInference/AFMInferenceTypes.swift",
+        "firstInitializer": {
+          "temperature": "Double? = nil",
+          "maxTokens": "Int? = nil",
+          "reasoningEnabled": "Bool? = nil",
+          "topP": "Double? = nil",
+          "topK": "Int? = nil",
+          "minP": "Double? = nil",
+          "repetitionPenalty": "Double? = nil",
+          "presencePenalty": "Double? = nil",
+          "seed": "Int? = nil",
+          "logprobs": "Bool? = nil",
+          "topLogprobs": "Int? = nil",
+          "stop": "[String]? = nil",
+          "tools": "[RequestTool]? = nil",
+          "responseFormat": "ResponseFormat? = nil",
+          "metadata": "[String: AFMJSONValue] = [:]"
+        }
+      },
+      "AFMMLXRuntimeConfiguration": {
+        "file": "Packages/AFMKitMLX/Sources/AFMKitMLX/AFMMLXRuntime.swift",
+        "firstInitializer": {
+          "kvBits": "Int? = nil",
+          "enablePrefixCaching": "Bool = true",
+          "kernelEngine": "AFMMLXKernelEngine = .native",
+          "qwenNGramResidency": "AFMMLXQwenNGramResidency = .mapped",
+          "qwenNGramMmapEnabled": "Bool = false",
+          "mtpEnabled": "Bool = false",
+          "mtpDepth": "Int = 3",
+          "mtpModelID": "String? = nil",
+          "eagle3DrafterPath": "String? = nil",
+          "maxConcurrent": "Int = 0",
+          "toolCallParser": "String? = nil",
+          "enableGrammarConstraints": "Bool = false",
+          "prefillStepSize": "Int? = nil",
+          "kvEvictionPolicy": "String = \"none\"",
+          "fixToolArguments": "Bool = false",
+          "forceVLM": "Bool = false",
+          "cacheProfilePath": "String? = nil",
+          "trace": "Bool = false",
+          "gpuCapturePath": "String? = nil",
+          "gpuTraceDuration": "Int? = nil",
+          "gpuProfile": "Bool = false",
+          "gpuProfileBandwidth": "Bool = false",
+          "defaultChatTemplateKwargs": "[String: AFMJSONValue]? = nil",
+          "forceDisableThinking": "Bool = false"
+        }
+      },
+      "AFMDwarfStarRuntimeConfiguration": {
+        "file": "Packages/AFMKitDwarfStar/Sources/AFMKitDwarfStar/AFMDwarfStarProvider.swift",
+        "firstInitializer": {
+          "contextWindow": "Int = 32_768",
+          "prefillChunk": "Int = 0",
+          "powerPercent": "Int = 100",
+          "dsparkSupportPath": "String? = nil",
+          "dsparkDraftTokens": "Int = 5",
+          "dsparkConfidenceThreshold": "Double = 0.7",
+          "dsparkStrict": "Bool = false",
+          "enablePrefixCaching": "Bool = false",
+          "maxConcurrent": "Int = 1"
+        }
+      },
+      "FluxKleinImageConfiguration": {
+        "file": "Packages/AFMKitMLXImage/Sources/AFMKitMLXImage/FluxKleinImageService.swift",
+        "firstInitializer": {
+          "modelID": "String = \"mlx-community/FLUX.2-klein-4B-bf16\"",
+          "cacheDirectory": "URL",
+          "quantization": "FluxKleinQuantization = .int4",
+          "steps": "Int = 4"
+        }
+      },
+      "SpeechRequestOptions": {
+        "file": "Sources/AFMKitSpeech/SpeechService.swift",
+        "firstInitializer": {
+          "locale": "String = \"en-US\""
+        }
+      },
+      "TTSRequestOptions": {
+        "file": "Sources/AFMKitSpeechSynthesis/SpeechSynthesisService.swift",
+        "firstInitializer": {
+          "voice": "String? = \"alloy\"",
+          "appleVoice": "String? = nil",
+          "locale": "String = \"en-US\"",
+          "speed": "Float = 1.0",
+          "format": "TTSAudioFormat = .aac"
+        }
+      },
+      "VisionRequestOptions": {
+        "file": "Sources/AFMKitVision/VisionService.swift",
+        "firstInitializer": {
+          "recognitionLevel": "VisionRecognitionLevel = .accurate",
+          "usesLanguageCorrection": "Bool = true",
+          "recognitionLanguages": "[String] = []",
+          "maxPages": "Int = VisionRequestOptions.defaultMaxPages",
+          "maxImageDimension": "Int = VisionRequestOptions.defaultMaxImageDimension"
+        }
+      },
+      "AFMMLXAudioRequest": {
+        "file": "Packages/AFMKitMLXAudio/Sources/AFMKitMLXAudio/AFMMLXAudioTypes.swift",
+        "firstInitializer": {
+          "text": "String",
+          "voice": "String? = nil",
+          "referenceSamples": "[Float]? = nil",
+          "referenceText": "String? = nil",
+          "language": "String? = nil",
+          "configuration": "AFMMLXAudioGenerationConfiguration = .init()"
+        }
+      },
+      "AFMMLXAudioGenerationConfiguration": {
+        "file": "Packages/AFMKitMLXAudio/Sources/AFMKitMLXAudio/AFMMLXAudioTypes.swift",
+        "firstInitializer": {
+          "maxTokens": "Int? = nil",
+          "temperature": "Float? = nil",
+          "topP": "Float? = nil",
+          "repetitionPenalty": "Float? = nil",
+          "repetitionContextSize": "Int? = nil",
+          "streamingInterval": "TimeInterval = 2"
+        }
+      },
+      "AFMEvaluationParameters": {
+        "file": "Sources/AFMEvalKit/AFMEvaluation.swift",
+        "firstInitializer": {
+          "temperature": "Double? = nil",
+          "maxTokens": "Int? = nil",
+          "topP": "Double? = nil",
+          "topK": "Int? = nil",
+          "minP": "Double? = nil",
+          "repetitionPenalty": "Double? = nil",
+          "presencePenalty": "Double? = nil",
+          "seed": "Int? = nil",
+          "logprobs": "Bool? = nil",
+          "topLogprobs": "Int? = nil",
+          "stop": "[String]? = nil",
+          "tools": "[RequestTool]? = nil",
+          "responseFormat": "ResponseFormat? = nil",
+          "streaming": "Bool? = nil"
+        }
+      },
+      "AFMEvaluationExpectations": {
+        "file": "Sources/AFMEvalKit/AFMEvaluation.swift",
+        "firstInitializer": {
+          "exact": "String? = nil",
+          "contains": "[String]? = nil",
+          "notContains": "[String]? = nil",
+          "validJSON": "Bool? = nil",
+          "minimumCharacters": "Int? = nil",
+          "maximumCharacters": "Int? = nil",
+          "toolCallName": "String? = nil",
+          "caseSensitive": "Bool? = nil",
+          "matchesCase": "String? = nil"
+        }
+      }
+    }
+  },
+  "capabilityMatrix": {
+    "mlx": {
+      "base": [
+        "text",
+        "streaming",
+        "structuredOutput",
+        "prefixCaching"
+      ],
+      "conditional": {
+        "vision": "multimodal configuration and assets",
+        "toolCalling": "native DeepSeek V4 encoder or tool-aware template",
+        "reasoning": "model, template or generation metadata",
+        "speculativeDecoding": "compatible local assets"
+      },
+      "deepseek_v41Remove": [
+        "prefixCaching",
+        "vision",
+        "toolCalling",
+        "speculativeDecoding"
+      ]
+    },
+    "dwarfstar": {
+      "base": [
+        "text",
+        "streaming",
+        "reasoning",
+        "toolCalling",
+        "prefixCaching"
+      ],
+      "note": "Prefix caching defaults off. DSpark uses specific support assets."
+    },
+    "apple.system.default": {
+      "base": [
+        "text",
+        "vision",
+        "structuredOutput",
+        "streaming"
+      ],
+      "conditional": {
+        "toolCalling": "registered native tools"
+      }
+    },
+    "apple.private-cloud-compute": {
+      "base": [
+        "text",
+        "vision",
+        "structuredOutput",
+        "streaming",
+        "reasoning"
+      ],
+      "conditional": {
+        "toolCalling": "registered native tools"
+      }
+    }
+  },
+  "constraints": {
+    "MLX": {
+      "automaticPrefill": {
+        "default": 1024,
+        "qwen4_exp": 4096,
+        "muse_glimmer": 2048,
+        "apertus": 2048
+      },
+      "minimumSchedulerClients": 2,
+      "media": {
+        "maxItems": 8,
+        "maxItemMiB": 20,
+        "maxAggregateMiB": 40
+      }
+    },
+    "DwarfStar": {
+      "dsparkDraftTokens": [
+        1,
+        16
+      ],
+      "dsparkConfidenceThreshold": [
+        0,
+        1
+      ],
+      "minimumClients": 1
+    },
+    "AppleSpeechSynthesis": {
+      "maxCharacters": 4096,
+      "speed": [
+        0.25,
+        4.0
+      ]
+    },
+    "Vision": {
+      "defaultPages": 50,
+      "defaultMaxImageDimension": 4096,
+      "defaultMaxFileMiB": 25
+    },
+    "ACE": {
+      "languageBits": [
+        4,
+        8
+      ],
+      "defaultBits": 4,
+      "generateMaxSeconds": 180,
+      "performanceMaxSeconds": 600,
+      "fixedDuration": false,
+      "bpm": [
+        20,
+        300
+      ],
+      "meter": [
+        1,
+        16
+      ],
+      "radioBpm": [
+        70,
+        160
+      ],
+      "radioBars": [
+        16,
+        48
+      ],
+      "radioRecordingMaxSeconds": 7200,
+      "radioPromptMaxUTF8Bytes": 3800,
+      "adapterTrainingDefaults": {
+        "rank": 8,
+        "steps": 100,
+        "learningRate": 0.0003,
+        "excerptFrames": 250,
+        "seed": 42
+      }
+    },
+    "AFMEvalKit": {
+      "outputTokensPerCase": [
+        1,
+        32768
+      ],
+      "defaultPlannedPerCase": 256,
+      "maximumAggregate": 1000000
+    }
+  }
+}
