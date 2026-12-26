@@ -75,6 +75,8 @@ Consumers select runtime products from that same package dependency.
 .product(name: "AFMKitMLXAudio", package: "AFMKit")
 ```
 
+[Inference profiles](docs/INFERENCE_PROFILES.md) explain how to resolve model-specific Quality, Balanced, Speed and custom policies before loading MLX.
+
 [DeepSeek V4.1 Flash 1214](docs/DEEPSEEK_V41_FLASH.md) documents the native
 MLX text runtime, its checkpoint format, memory requirements and test fixtures.
 

@@ -502,6 +502,11 @@ final class DeepseekV41Model: Module, LanguageModel {
                                         retained: cone ? 128 + 19 * 127 : 128,
                                         joinTail: boundedPrefill && ProcessInfo.processInfo.environment["AFM_V41_JOIN_TAIL"] == "1",
                                         wide: boundedPrefill && Self.widePrefill)
+        if ProcessInfo.processInfo.environment["AFM_V41_STATS"] == "1" {
+            let largest = chunks.map { $0.range.count }.max() ?? 0
+            let skipped = chunks.reduce(0) { $0 + ($1.encoderOnly ? $1.range.count : $1.skipDecoderRows) }
+            print("[V4.1] prefill chunks=\(chunks.count) maxStep=\(largest) skippedDecoderRows=\(skipped) draftDepth=\(draftDepth)")
+        }
         var preparedReads: [Int: V41Engram.Read]?
         for (index, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
