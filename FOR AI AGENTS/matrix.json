@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "scope": "AFMKit root Swift package at b55d2f46405ef44a49fd77f883f06aa422293bda (v0.1.25). AFM 0.9.22 uses v0.1.24 by default.",
+  "scope": "AFMKit 0.1.26. AFM 0.9.22 uses 0.1.24 by default.",
   "platforms": {
     "swiftTools": "6.1",
     "macOS": "26.0",
@@ -96,7 +96,10 @@
         "AFMMLXModelStore",
         "AFMMLXRuntime",
         "AFMMLXRuntimeConfiguration",
-        "AFMMLXModelArchitecture"
+        "AFMMLXModelArchitecture",
+        "AFMInferenceProfile",
+        "AFMInferenceProfileStore",
+        "AFMInferencePreset"
       ],
       "guide": "PROVIDERS.md"
     },
@@ -358,7 +361,7 @@
       },
       "AFMKitMLX": {
         "source": "Packages/AFMKitMLX/Sources/AFMKitMLX",
-        "symbols": 1434,
+        "symbols": 1495,
         "compilerGate": null,
         "testTarget": "AFMKitMLXTests"
       },

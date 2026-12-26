@@ -40,6 +40,8 @@ func prepareInstalledOrApproved(id: String, allowDownload: Bool) async throws ->
 
 ## Configure MLX before load
 
+In 0.1.26 and later, resolve an [inference profile](../docs/INFERENCE_PROFILES.md) from checkpoint metadata and hardware before loading. Inspect `plan.approximate` and `plan.notes`. DeepSeek Speed may skip decoder work and change answers. Use full prefill unless the caller requests that tradeoff. Launch any required dedicated worker with `plan.environment` before runtime initialization. Applying a plan does not set the process environment. Muse assistance needs a compatible local assistant. Qwen4 profiles keep ordinary decode by default.
+
 [Runtime configuration](../Packages/AFMKitMLX/Sources/AFMKitMLX/AFMMLXRuntime.swift) exposes the typed initializer and the narrower dictionary adapter. See `derived.settings.AFMMLXRuntimeConfiguration` for every initializer field, and `derived.mlxProviderKeys` for recognized scalar keys. A typo or wrong value type can leave the default in effect. `defaultChatTemplateKwargs` is a typed option. The factory descriptor advertises a subset of the parser's keys.
 
 | Dial | Default and effect |
