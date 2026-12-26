@@ -9,6 +9,9 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+#if canImport(Metal)
+import Metal
+#endif
 
 private let packedGatedDeltaEnabled =
     ProcessInfo.processInfo.environment["AFM_GDN_PACKED"] != "0"
@@ -218,13 +221,20 @@ private func makeGatedDeltaKernel(
     )
 }
 
+// Keep the same reduction tree. The M3 Ultra can schedule more independent
+// work when each lane retains only sixteen FP32 state values across time.
+private let packedLanesPerRow: Int = {
+    #if canImport(Metal)
+    if MTLCreateSystemDefaultDevice()?.name == "Apple M3 Ultra" { return 8 }
+    #endif
+    return 4
+}()
+
 /// Scalar-gate Dk=128 specialization ported from the MIT-licensed
 /// ml-explore/mlx-lm packed GDN implementation (PR #1559, commit e9308d7).
-/// Eight independent value rows share one SIMD group, reducing each row with
-/// four lanes while preserving the explicitly specified butterfly order.
 private func makePackedGatedDeltaKernel(captureBoundary: Bool = false) -> MLXFast.MLXFastKernel? {
     let source = """
-        constexpr int lanes_per_row = 4;
+        constexpr int lanes_per_row = \(packedLanesPerRow);
         constexpr int rows_per_simdgroup = 32 / lanes_per_row;
         constexpr int values_per_lane = Dk / lanes_per_row;
         constexpr int partials_per_lane = values_per_lane / 4;
@@ -269,8 +279,8 @@ private func makePackedGatedDeltaKernel(captureBoundary: Bool = false) -> MLXFas
           float gt = static_cast<float>(g_[hv_idx]);
 
           // Each four-element chain matches one original lane's sequential
-          // accumulation. The final two butterfly levels stay within the
-          // four-lane row group.
+          // accumulation. The remaining butterfly levels stay within
+          // the lanes owning this row.
           float part[partials_per_lane];
           for (int pb = 0; pb < partials_per_lane; ++pb) {
             float acc = 0.0f;
@@ -281,11 +291,15 @@ private func makePackedGatedDeltaKernel(captureBoundary: Bool = false) -> MLXFas
             }
             part[pb] = acc;
           }
-          float kv_mem =
-              ((part[0] + part[1]) + (part[2] + part[3])) +
-              ((part[4] + part[5]) + (part[6] + part[7]));
+          float kv_mem = (part[0] + part[1]) + (part[2] + part[3]);
+          if constexpr (lanes_per_row == 4) {
+            kv_mem += (part[4] + part[5]) + (part[6] + part[7]);
+          }
           kv_mem += simd_shuffle_xor(kv_mem, 1);
           kv_mem += simd_shuffle_xor(kv_mem, 2);
+          if constexpr (lanes_per_row == 8) {
+            kv_mem += simd_shuffle_xor(kv_mem, 4);
+          }
 
           auto delta =
               (static_cast<float>(v_[dv_idx]) - kv_mem) *
@@ -300,11 +314,15 @@ private func makePackedGatedDeltaKernel(captureBoundary: Bool = false) -> MLXFas
             }
             part[pb] = acc;
           }
-          float out =
-              ((part[0] + part[1]) + (part[2] + part[3])) +
-              ((part[4] + part[5]) + (part[6] + part[7]));
+          float out = (part[0] + part[1]) + (part[2] + part[3]);
+          if constexpr (lanes_per_row == 4) {
+            out += (part[4] + part[5]) + (part[6] + part[7]);
+          }
           out += simd_shuffle_xor(out, 1);
           out += simd_shuffle_xor(out, 2);
+          if constexpr (lanes_per_row == 8) {
+            out += simd_shuffle_xor(out, 4);
+          }
           if (lane_in_row == 0) {
             y[dv_idx] = static_cast<InT>(out);
           }
@@ -371,7 +389,7 @@ func gatedDeltaKernelWithBoundary(
     let result = kernel([q, k, v, g, beta, state, MLXArray(width), MLXArray(boundary)],
         template: [("InT", q.dtype), ("StT", state.dtype), ("Dk", keyDimension),
                    ("Dv", valueDimension), ("Hk", keyHeads), ("Hv", valueHeads)],
-        grid: (32, valueDimension / 8, batch * valueHeads), threadGroup: (32, 2, 1),
+        grid: (32, valueDimension / (32 / packedLanesPerRow), batch * valueHeads), threadGroup: (32, 2, 1),
         outputShapes: [[batch, width, valueHeads, valueDimension], state.shape, state.shape],
         outputDTypes: [q.dtype, state.dtype, state.dtype])
     return (result[0], result[1], result[2])
@@ -567,7 +585,7 @@ func gatedDeltaKernel(
     if packedEligible {
         inputs = [q, k, v, g, beta, state, MLXArray(T)]
         kernel = GatedDeltaKernelManager.shared.kernelPacked
-        grid = (32, Dv / 8, B * Hv)
+        grid = (32, Dv / (32 / packedLanesPerRow), B * Hv)
         threadGroup = (32, 2, 1)
     } else if g.ndim == 4 {
         // Vectorized gating

@@ -44,6 +44,62 @@ enum Qwen4ExpQKNormRoPEFusion {
             && sequenceLength <= maximumSequenceLength
     }
 
+    static let fusedIndexEnabled = enabled &&
+        ProcessInfo.processInfo.environment["AFM_QWEN4_QSA_QUERY"] != "0"
+
+    // A QSA index head fits in one SIMD group. Four consecutive values
+    // per lane preserve MLX RMSNorm's partials. For the first 64 values,
+    // the other half of each rotary pair lives eight lanes away.
+    private static let indexQueryKernel = MLXFast.metalKernel(
+        name: "qwen4_qsa_query_rope",
+        inputNames: ["x", "weight", "cosine", "sine", "eps"],
+        outputNames: ["output"],
+        source: """
+            constexpr uint width = 128;
+            const uint lane = thread_index_in_simdgroup;
+            const uint col = lane * 4;
+            const uint base = threadgroup_position_in_grid.x * width + col;
+            float sum = 0.0f;
+            float v[4];
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                v[j] = float(x[base + j]);
+                sum += v[j] * v[j];
+            }
+            const float inv = precise::rsqrt(simd_sum(sum) / float(width) + eps);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const T normalized = T(v[j] * inv) * T(float(weight[col + j]) + 1.0f);
+                const T other = as_type<T>(simd_shuffle_xor(as_type<ushort>(normalized), 8));
+                if (col < 64) {
+                    const uint a = (col % 32) + j;
+                    const T c = normalized * cosine[a];
+                    const T s = other * sine[a];
+                    output[base + j] = col < 32 ? c - s : c + s;
+                } else {
+                    output[base + j] = normalized;
+                }
+            }
+        """)
+
+    static func indexQueries(
+        _ rows: MLXArray, weight: MLXArray, eps: Float,
+        cosine: MLXArray, sine: MLXArray
+    ) -> MLXArray? {
+        guard fusedIndexEnabled, Device.defaultDevice().deviceType == .gpu,
+              rows.shape == [1, 1, 512], rows.dtype == .bfloat16,
+              weight.shape == [128], weight.dtype == rows.dtype,
+              cosine.shape == [32], sine.shape == [32],
+              cosine.dtype == rows.dtype, sine.dtype == rows.dtype
+        else { return nil }
+        return indexQueryKernel(
+            [rows, weight, cosine, sine, MLXArray(eps)],
+            template: [("T", rows.dtype)],
+            grid: (128, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 4, 1, 128]], outputDTypes: [rows.dtype],
+            cacheConfiguration: true)[0]
+    }
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen_qk_norm_rope_256",
         inputNames: ["q", "k", "q_weight", "k_weight", "angles", "eps"],

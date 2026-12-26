@@ -54,6 +54,7 @@ final class QwenIndependentRowProjectionTests: XCTestCase {
     }
 
     func testIndependentRowsFailClosedAndPreserveBias() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
         let weights = MLXRandom.normal([1024, 512]).asType(.bfloat16)
         let head = QuantizedLinear(weight: weights,
             bias: MLXArray.ones([1024], dtype: .bfloat16), groupSize: 32, bits: 4)
