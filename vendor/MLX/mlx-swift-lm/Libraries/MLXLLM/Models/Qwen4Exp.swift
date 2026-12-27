@@ -936,7 +936,28 @@ final class Qwen4ExpAttentionCache: KVCache, UniformBatchKVCache, CopyOnWriteKVC
         self.usesCapacityStorage = usesCapacityStorage
     }
 
-    private func nextCapacity(current: Int, needed: Int) -> Int {
+    var canDecodeSingleRow: Bool {
+        guard mtpVerificationWidth == nil, offset > 0, let keys, let values else { return false }
+        return keys.ndim == 4 && values.ndim == 4 && keys.dim(0) == 1 && values.dim(0) == 1
+    }
+
+    // Reserve space for a short continuation without doubling every bank
+    // just after the prompt. Logical sizes still come from the live offsets.
+    private var plannedTokens = 0
+
+    func planInitialPrompt(tokens: Int) {
+        guard usesCapacityStorage, offset == 0, (2048...262144).contains(tokens) else { return }
+        plannedTokens = tokens + 1024
+    }
+
+    func nextCapacity(current: Int, needed: Int, pooled: Bool = false) -> Int {
+        if plannedTokens > 0 {
+            let divisor = pooled ? indexerCompressRatio : 1
+            let target = (plannedTokens + divisor - 1) / divisor
+            let growth = max(1, min(max(1024 / divisor, current / 4), 8192 / divisor))
+            let requested = max(target, max(needed, current + growth))
+            return ((requested + storageStep - 1) / storageStep) * storageStep
+        }
         if current == 0 {
             return ((needed + storageStep - 1) / storageStep) * storageStep
         }
@@ -948,7 +969,7 @@ final class Qwen4ExpAttentionCache: KVCache, UniformBatchKVCache, CopyOnWriteKVC
     private func appendingRows3D(
         _ rows: MLXArray,
         to storage: MLXArray?,
-        count: Int
+        count: Int, pooled: Bool = false
     ) -> (storage: MLXArray, count: Int, visible: MLXArray) {
         let previous = count
         let needed = previous + rows.dim(1)
@@ -956,7 +977,7 @@ final class Qwen4ExpAttentionCache: KVCache, UniformBatchKVCache, CopyOnWriteKVC
         let expanded: MLXArray
         if storage == nil || needed > currentCapacity {
             let capacity = nextCapacity(
-                current: currentCapacity, needed: needed)
+                current: currentCapacity, needed: needed, pooled: pooled)
             let padding = MLXArray.zeros(
                 [rows.dim(0), capacity - previous, rows.dim(2)],
                 dtype: rows.dtype)
@@ -982,7 +1003,7 @@ final class Qwen4ExpAttentionCache: KVCache, UniformBatchKVCache, CopyOnWriteKVC
         let expanded: MLXArray
         if storage == nil || needed > currentCapacity {
             let capacity = nextCapacity(
-                current: currentCapacity, needed: needed)
+                current: currentCapacity, needed: needed, pooled: true)
             let padding = MLXArray.zeros(
                 [columns.dim(0), columns.dim(1), capacity - previous],
                 dtype: columns.dtype)
@@ -1187,7 +1208,7 @@ final class Qwen4ExpAttentionCache: KVCache, UniformBatchKVCache, CopyOnWriteKVC
     func appendPooledIndexKeys(_ newKeys: MLXArray) -> MLXArray {
         if usesCapacityStorage {
             let result = appendingRows3D(
-                newKeys, to: pooledIndexKeys, count: pooledIndexKeyCount)
+                newKeys, to: pooledIndexKeys, count: pooledIndexKeyCount, pooled: true)
             pooledIndexKeys = result.storage
             pooledIndexKeyCount = result.count
             return result.visible
@@ -6885,6 +6906,74 @@ private final class Qwen4ExpModelInner: Module {
         return hidden
     }
 
+    /// Submit independent rows together every two layers. Unlike a dense
+    /// forward, each projection, recurrent state and QSA selection still has
+    /// batch size one. In particular, do not substitute wide QMV for the
+    /// single-row vocabulary projection, which can change greedy choices.
+    func interleavedDecode(_ tokens: [Int], caches: [[KVCache]]) -> [MLXArray]? {
+        guard Self.deferInterLayerHyperConnectionWriteDecode, (2...8).contains(tokens.count),
+              let attentionIndex = layers.firstIndex(where: { !$0.isLinear }),
+              caches.count == tokens.count, caches.allSatisfy({ $0.count == layers.count })
+        else { return nil }
+
+        // Reject invalid/aliased rows before advancing any cache. Inspect
+        // metadata directly to avoid creating snapshot slices on every token.
+        var owners = Set<ObjectIdentifier>()
+        owners.reserveCapacity(tokens.count * layers.count)
+        for bank in caches {
+            for (index, layer) in layers.enumerated() {
+                if layer.isLinear {
+                    guard let cache = bank[index] as? Qwen4ExpLayerCache,
+                          owners.insert(ObjectIdentifier(cache)).inserted,
+                          cache.mtpVerificationWidth == nil,
+                          let conv = cache[0], let recurrent = cache[1],
+                          conv.ndim > 0, conv.dim(0) == 1,
+                          recurrent.ndim > 0, recurrent.dim(0) == 1
+                    else { return nil }
+                } else {
+                    guard let cache = bank[index] as? Qwen4ExpAttentionCache,
+                          owners.insert(ObjectIdentifier(cache)).inserted,
+                          cache.canDecodeSingleRow else { return nil }
+                }
+            }
+        }
+        let ids = tokens.map { MLXArray(Int32($0)).reshaped(1, 1) }
+        var hidden = ids.map {
+            tiled(embedTokens($0), repetitions: [1, 1, hyperConnectionMixer.hcCount])
+        }
+        let sharedAngles = Qwen4ExpQKNormRoPEFusion.shouldPrepareSharedAngles(
+            batchSize: 1, sequenceLength: 1, dtype: hidden[0].dtype)
+        let angles = caches.map { row in
+            sharedAngles ? fusedQKRoPE.fusedAngleRows(
+                offset: row[attentionIndex].offset, sequenceLength: 1) : nil
+        }
+        let positions = ids.map { _ in
+            Self.shareDecodeQSAPositions ? Qwen4ExpQSAPositionTables(rope: fusedQKRoPE) : nil
+        }
+        var pending = [Qwen4ExpPendingHyperConnectionWrite]()
+        for (index, layer) in layers.enumerated() {
+            var next = [Qwen4ExpPendingHyperConnectionWrite]()
+            next.reserveCapacity(tokens.count)
+            for row in tokens.indices {
+                let step = layer.callDeferringFinalInjection(
+                    hidden[row], precedingPending: pending.isEmpty ? nil : pending[row],
+                    inputIDs: ids[row], hostTokenIDs: nil, attentionMask: .none, positionIDs: nil,
+                    cache: caches[row][index], fusedQKAngles: angles[row],
+                    qsaPositionTables: positions[row])
+                hidden[row] = step.stream
+                next.append(step.pending)
+            }
+            pending = next
+            if index + 1 < layers.count && (index + 1).isMultiple(of: 2) {
+                asyncEval(pending.flatMap { [$0.output, $0.residual, $0.weights] })
+            }
+        }
+        return pending.map {
+            hyperConnectionMixer.combineAfterInjection(
+                output: $0.output, residual: $0.residual, weights: $0.weights)
+        }
+    }
+
     /// Mixed-position AR adapter. Like mlx-serve's MIT-licensed
     /// forwardMoeBatchedDecode, share fixed-size state/math while retaining each
     /// request's attention history. Projection sharing is separately opt-in;
@@ -7453,6 +7542,10 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
     }
 
     private static let defaultPrefillWindowSize = 512
+    private static let leanExperts =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_LEAN_EXPERTS"] == "1"
+    private static let planCache =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PLAN_CACHE"] == "1"
     private static let overlapPrefill =
         ProcessInfo.processInfo.environment["AFM_QWEN4_PIPELINE"] == "1"
 
@@ -7505,7 +7598,15 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
         ngramTableConfiguration = wrapper.ngramTable
         vocabularySize = config.vocabularySize
         kvHeads = config.layerTypes.map { $0 == "linear_attention" ? 0 : config.kvHeads }
-        _model.wrappedValue = Qwen4ExpModelInner(config)
+        let inner = Qwen4ExpModelInner(config)
+        // The community layout may never visit the sharded oQ loader.
+        // Apply the opt-out to both at construction, before any short warmup
+        // can materialize forty extra gate/up projection pairs.
+        if config.modelType == "qwen4_moe_text", config.hiddenSize == 2048,
+           config.hiddenLayers == 40, Self.leanExperts {
+            for layer in inner.layers { layer.mlp.switchMLP.allowsFusedGateUpCache = false }
+        }
+        _model.wrappedValue = inner
         if !config.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabularySize, bias: false)
         }
@@ -7557,6 +7658,12 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
         // Preserve LLMModel.prepare's chunk widths, full trunk, host-token
         // behavior and cache materialization. Earlier unused chunk logits stay
         // lazy; only the final remainder needs a vocabulary projection.
+        if Self.planCache, supportsQwen4ChunkReplay, input.image == nil, input.video == nil,
+           input.text.mask == nil, remaining.tokens.ndim == 1 {
+            for case let bank as Qwen4ExpAttentionCache in cache {
+                bank.planInitialPrompt(tokens: remaining.tokens.size)
+            }
+        }
         let pipeline = Self.overlapPrefill && supportsQwen4ChunkReplay
             && input.image == nil && input.video == nil && input.text.mask == nil
             && step >= 128 && cache.count == configuration.hiddenLayers
@@ -7724,6 +7831,17 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
         }
         asyncEval(states.flatMap { $0 })
         return .init(output: output, states: states, metadata: metadata)
+    }
+
+    package var supportsInterleavedRows: Bool {
+        supportsQwen4ChunkReplay && !consumesHostTokenIDs && !usesMappedNGramTable
+            && lmHead != nil && Device.defaultDevice().deviceType == .gpu
+    }
+
+    package func decodeInterleavedRows(tokens: [Int], caches: [[KVCache]]) -> [MLXArray]? {
+        guard supportsInterleavedRows, let lmHead,
+              let hidden = model.interleavedDecode(tokens, caches: caches) else { return nil }
+        return hidden.map { lmHead($0)[0, -1, 0...] }
     }
 
     public func decodeRequestBatch(tokens: [Int], caches: [[KVCache]]) -> LMOutput? {
@@ -8275,7 +8393,8 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
                     projections += UInt64(value.nbytes)
                 }
             }
-            let cache = Self.canCacheExpertProjections(modelBytes: total, projectionBytes: projections)
+            let cache = !(Self.leanExperts && supportsQwen4ChunkReplay)
+                && Self.canCacheExpertProjections(modelBytes: total, projectionBytes: projections)
             for layer in model.layers { layer.mlp.switchMLP.allowsFusedGateUpCache = cache }
         }
     }

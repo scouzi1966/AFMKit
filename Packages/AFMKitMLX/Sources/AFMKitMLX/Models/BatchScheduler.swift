@@ -173,6 +173,7 @@ actor BatchScheduler {
     /// staggered arrivals retain the same path as serial generation.
     private let requiresFixedDecodeCohorts: Bool
     private let collectQwen4TextBurst: Bool
+    private let interleaveQwenDecodeRows: Bool
     /// Experimental text-only Qwen adapter; no other architecture or default
     /// execution path changes until its state contract is qualified.
     private let enablesUniformDecodeGroups: Bool
@@ -344,14 +345,9 @@ actor BatchScheduler {
             self.cachedTokens = cachedTokens
             self.prefillCaches = prefillCaches
             self.prefixCacheTokens = prefixCacheTokens ?? inputTokens
-            // Snapshot prefill KV state for radix cache save.
-            // Must contiguous-copy the arrays — MLX sliced views share the underlying
-            // buffer with batchCaches, so batched decode mutations would corrupt the snapshot.
-            self.prefillStates = prefixCacheStates ?? prefillCaches.map { cache in
-                cache.state.map { MLX.contiguous($0) }
-            }
-            self.prefillMetaStates = prefixCacheMetaStates
-                ?? prefillCaches.map { $0.metaState }
+            (self.prefillStates, self.prefillMetaStates) = BatchScheduler.radixSnapshot(
+                caches: prefillCaches, tokens: self.prefixCacheTokens,
+                states: prefixCacheStates, metadata: prefixCacheMetaStates)
             self.modelState = modelState
             self.lastTokenId = lastTokenId
             self.lastTokenArray = lastTokenArray
@@ -474,6 +470,19 @@ actor BatchScheduler {
             remaining -= cost
         }
         return estimatedTokenCounts.count
+    }
+
+    /// Only a nonempty save key can be consumed by finishSlot. Even a lazy
+    /// contiguous slice would otherwise keep the old prompt banks alive when
+    /// the first decode token updates the active request's cache.
+    nonisolated static func radixSnapshot(
+        caches: [KVCache], tokens: [Int], states: [[MLXArray]]?, metadata: [[String]]?
+    ) -> ([[MLXArray]], [[String]]) {
+        guard !tokens.isEmpty else { return ([], []) }
+        let arrays = states ?? caches.map { cache in
+            cache.state.map { MLX.contiguous($0) }
+        }
+        return (arrays, metadata ?? caches.map { $0.metaState })
     }
 
     /// Collect a partial first MTP or opt-in Qwen4 text burst until one quiet window has
@@ -969,6 +978,9 @@ actor BatchScheduler {
         self.continuousYieldInterval = min(64, max(1,
             Int(ProcessInfo.processInfo.environment[
                 "AFM_QWEN_BATCH_YIELD_INTERVAL"] ?? "64") ?? 64))
+        self.interleaveQwenDecodeRows = !ownsQwenMTP && !uniformGroups
+            && ProcessInfo.processInfo.environment["AFM_QWEN4_INTERLEAVED_DECODE"] == "1"
+            && (model as? Qwen4ExpModel)?.supportsInterleavedRows == true
         self.collectQwen4TextBurst = !ownsQwenMTP
             && (model as? Qwen4ExpModel)?.supportsQwen4ChunkReplay == true
             && ProcessInfo.processInfo.environment["AFM_QWEN4_BURST"] == "1"
@@ -1424,7 +1436,8 @@ actor BatchScheduler {
                             $0.input.image != nil || $0.input.video != nil
                         }
                         let useIndependentCaches =
-                            enablesContinuousIndependentAdmission || Self.requiresIndependentUniformCacheCohort(
+                            interleaveQwenDecodeRows || enablesContinuousIndependentAdmission
+                            || Self.requiresIndependentUniformCacheCohort(
                                 promptTokenCounts: accepted.map {
                                     $0.input.text.tokens.size
                                 },
@@ -2474,7 +2487,7 @@ actor BatchScheduler {
             prefillCaches: cache,
             // Media-conditioned state must never be restored from a text-only
             // radix key. An empty key also prevents finishSlot from storing it.
-            prefixCacheTokens: isMultimodal ? [] : prefixCacheTokens,
+            prefixCacheTokens: isMultimodal || radixCache == nil ? [] : prefixCacheTokens,
             prefixCacheStates: prefixCacheStates,
             prefixCacheMetaStates: prefixCacheMetaStates,
             modelState: result.state,
@@ -2639,6 +2652,13 @@ actor BatchScheduler {
         prepareUniformDecodeGroups()
 
         var groupedLogits: [UUID: MLXArray] = [:]
+        if interleaveQwenDecodeRows, slots.count > 1, let qwen = model as? Qwen4ExpModel,
+           slots.allSatisfy({ $0.modelState == nil && $0.speculativeSession == nil }),
+           let logits = qwen.decodeInterleavedRows(
+               tokens: slots.map(\.lastTokenId), caches: slots.map(\.prefillCaches))
+        {
+            for (slot, row) in zip(slots, logits) { groupedLogits[slot.id] = row }
+        }
         var heldDeepseek = Set<UUID>()
         if let deepseek = model as? DeepseekV41Model, slots.count > 1 {
             let sequences = slots.compactMap { $0.prefillCaches.first as? V41Sequence }
@@ -3146,6 +3166,7 @@ actor BatchScheduler {
                 inputTokens: allInputTokens[i],
                 cachedTokens: 0,
                 prefillCaches: perRequestCaches[i],
+                prefixCacheTokens: radixCache == nil ? [] : nil,
                 lastTokenId: firstToken,
                 lastTokenArray: tokenArrays[i],
                 sampler: logitSamplers[i],

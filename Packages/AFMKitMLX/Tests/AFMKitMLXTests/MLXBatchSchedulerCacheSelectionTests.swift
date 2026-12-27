@@ -266,6 +266,26 @@ final class MLXBatchSchedulerCacheSelectionTests: XCTestCase {
             maxConcurrent: 15, activeCount: 15, enabled: true, tokenBudget: 1024), 0)
     }
 
+    func testRadixSnapshotSkipsEmptyKeyAndPreservesExplicitSnapshots() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let cache = TestUniformDecodeCache(offset: 7, value: 3)
+        let supplied = [[MLXArray([Float(4)])]]
+        let empty = BatchScheduler.radixSnapshot(
+            caches: [cache], tokens: [], states: nil, metadata: nil)
+        XCTAssertTrue(empty.0.isEmpty)
+        XCTAssertTrue(empty.1.isEmpty)
+        // Suppressing a snapshot must not discard the live decode state.
+        XCTAssertEqual(cache[0]?.asArray(Float.self), [3, 3])
+        let enabled = BatchScheduler.radixSnapshot(
+            caches: [cache], tokens: [1], states: nil, metadata: nil)
+        XCTAssertEqual(enabled.0[0][0].asArray(Float.self), [3, 3])
+        XCTAssertEqual(enabled.1, [cache.metaState])
+        let captured = BatchScheduler.radixSnapshot(
+            caches: [cache], tokens: [1], states: supplied, metadata: [["saved"]])
+        XCTAssertEqual(captured.0[0][0].asArray(Float.self), [4])
+        XCTAssertEqual(captured.1, [["saved"]])
+    }
+
     func testInitialTextBurstWaitIsBoundedByCapacityAndWindow() {
         for limit in [1, 2, 4, 8] {
             for count in 0...(limit + 1) {

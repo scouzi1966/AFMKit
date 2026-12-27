@@ -6,6 +6,43 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testPlannedCapacityKeepsContinuationAndCompressedBanksBounded() {
+        let bank = Qwen4ExpAttentionCache(indexerCompressRatio: 4)
+        XCTAssertEqual(bank.nextCapacity(current: 131072, needed: 131073), 262144)
+        for shortOrInvalid in [0, 2047, 262145, Int.max] {
+            bank.planInitialPrompt(tokens: shortOrInvalid)
+            XCTAssertEqual(bank.nextCapacity(current: 0, needed: 512), 512)
+        }
+        bank.planInitialPrompt(tokens: 131069)
+        XCTAssertEqual(bank.nextCapacity(current: 0, needed: 512), 132096)
+        XCTAssertEqual(bank.nextCapacity(current: 0, needed: 128, pooled: true), 33024)
+        XCTAssertEqual(bank.nextCapacity(current: 132096, needed: 132097), 140288)
+        XCTAssertEqual(bank.nextCapacity(current: 33024, needed: 33025, pooled: true), 35072)
+        XCTAssertEqual(bank.nextCapacity(current: 132096, needed: 150001), 150016)
+    }
+
+    func testPlannedBankPreservesLogicalRowsAcrossGrowthAndTrim() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let bank = Qwen4ExpAttentionCache(indexerCompressRatio: 4)
+        bank.planInitialPrompt(tokens: 2048)
+        XCTAssertFalse(bank.canDecodeSingleRow)
+        let prefix = MLXArray.zeros([1, 2, 2048, 8])
+        _ = bank.update(keys: prefix, values: prefix)
+        XCTAssertTrue(bank.canDecodeSingleRow)
+        XCTAssertEqual(bank.state.map { $0.dim(2) }, [2048, 2048])
+        let suffix = MLXArray.ones([1, 2, 1025, 8])
+        let (keys, values) = bank.update(keys: suffix, values: suffix)
+        let expected = concatenated([prefix, suffix], axis: 2)
+        XCTAssertTrue(arrayEqual(keys, expected).item(Bool.self))
+        XCTAssertTrue(arrayEqual(values, expected).item(Bool.self))
+        XCTAssertEqual(bank.trim(1025), 1025)
+        XCTAssertTrue(arrayEqual(bank.state[0], prefix).item(Bool.self))
+        let dense = Qwen4ExpAttentionCache(indexerCompressRatio: 4)
+        let pair = MLXArray.zeros([2, 2, 32, 8])
+        _ = dense.update(keys: pair, values: pair)
+        XCTAssertFalse(dense.canDecodeSingleRow)
+    }
+
     func testTiledGreedySelectionPreservesMLXWinner() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let size = 248320

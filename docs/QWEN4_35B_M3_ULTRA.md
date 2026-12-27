@@ -1,5 +1,45 @@
 # Qwen4-35B-A3B community MLX decode on M3 Ultra
 
+## Concurrent decode and cache allocation on M3 Ultra
+
+The second December 27 sweep used the same 4-bit checkpoint and the four
+prefill and selection switches below. It added the following three optional
+SDK switches. Each defaults to off. Restart the server to change settings.
+
+| Variable | Behavior with value `1` |
+| --- | --- |
+| `AFM_QWEN4_INTERLEAVED_DECODE` | For two to eight eligible ordinary text requests, submit two layers at a time across rows. Keep the vocabulary projection, sparse selection and mutable cache separate for every request. Check row ownership before updating any layer. |
+| `AFM_QWEN4_LEAN_EXPERTS` | Skip the extra concatenated gate/up weight cache. The model still uses its quantized expert weights. A short warmup can otherwise materialize an additional 11.25 GiB on the tested checkpoint. |
+| `AFM_QWEN4_PLAN_CACHE` | For eligible fresh prompts of 2,048 to 262,144 tokens, allocate for the prompt plus 1,024 continuation tokens. Round compressed banks in block units. Bound later growth instead of doubling large banks. Visible lengths and selection budgets stay unchanged. |
+
+The independent-row path bypasses dense merging of equal-length requests.
+This matters when a server admits only three of four simultaneous prompts
+before decode. Changing which rows use dense matrix multiplication can
+change greedy answers. Compare with serial generation on identical prompts.
+The new path does not handle MTP sessions or the vision wrapper. Keep the
+experimental mixed-position grouping and initial burst switches unset.
+
+The scheduler now skips retaining prompt snapshots when there is no prefix
+cache save key. This applies automatically to requests with caching disabled.
+The live decode cache is still updated. Replaying a saved prefix with caching
+enabled is a separate validation case.
+
+To reproduce the concurrent sweep, set these variables **in addition** to
+the four flags in the next section. `MLX_BFS_MAX_WIDTH` controls scheduling
+in the process-wide MLX runtime. Use a dedicated server process.
+
+```sh
+export AFM_QWEN4_INTERLEAVED_DECODE=1 AFM_QWEN4_LEAN_EXPERTS=1
+export AFM_QWEN4_PLAN_CACHE=1 MLX_BFS_MAX_WIDTH=128
+```
+
+On this workload the sampled peak process footprint at 128K and eight
+clients dropped from 112.4 GiB to 73.8 GiB. At 4K, the three-run medians
+for two, four and eight clients reached 95.0, 96.0 and 101.5 aggregate
+output tokens/s including prompt processing. The concurrent 4K cases
+still trail oMLX. Measure the full cohort, the per-request stream and
+the first visible text separately.
+
 ## Experimental exact Qwen4 path on M3 Ultra
 
 Use these process settings together to reproduce the December 27 test on
