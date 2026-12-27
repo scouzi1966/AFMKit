@@ -277,9 +277,48 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
         }
     }
 
+    func testTailProjectionPreservesQuantizedMatrixReduction() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        // 32768 columns keep both calls above the split-K threshold.
+        let weights = MLXRandom.normal([32768, 2048]).asType(.bfloat16)
+        let head = QuantizedLinear(weight: weights, bias: nil, groupSize: 64, bits: 4)
+        for rows in [128, 131, 1023, 1024] {
+            let input = MLXRandom.normal([1, rows, 2048]).asType(.bfloat16)
+            let start = Qwen4ExpModel.prefillHeadStart(rows: rows)
+            XCTAssertTrue(start.isMultiple(of: 32))
+            XCTAssertTrue((32...63).contains(rows - start))
+            let expected = head(input)[0..., -1, 0...]
+            let actual = head(input[0..., start..., 0...])[0..., -1, 0...]
+            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "rows \(rows)")
+        }
+    }
+
+    func testDirectPrefillMatchesSharedTileWithStridedCacheAndPartialBlocks() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for length in [8192, 8195, 16385] {
+            let rows = 17
+            let q = MLXRandom.normal([1, rows, 16, 256]).asType(.bfloat16).transposed(0, 2, 1, 3)
+            func bank() -> MLXArray {
+                MLXRandom.normal([1, 2, length + 17, 256]).asType(.bfloat16)[0..., 0..., ..<length, 0...]
+            }
+            let k = bank(), v = bank()
+            v[0..., 0..., 0, 0...] = MLXArray(Float.nan).asType(.bfloat16)
+            let ids = MLXArray((0..<(rows * 512)).map { Int32(1 + ($0 % 512) * 3 + $0 / 512) })
+                .reshaped(1, rows, 512)
+            func run(_ direct: Bool) throws -> MLXArray {
+                try XCTUnwrap(Qwen4ExpQSAGather.call(
+                    queries: q, keys: k, values: v, scale: 1.0 / 16,
+                    selectedBlocks: ids, compressionRatio: 4, direct: direct))
+            }
+            let actual = try run(true), expected = try run(false)
+            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "tokens \(length)")
+        }
+    }
+
     func testCommunityCompactSelectionMatchesBiasedRadix() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
-        for count in [513, 1024, 1025, 1113, 2048, 2049, 2212, 3073, 4096] {
+        for count in [513, 1024, 1025, 1113, 2048, 2049, 2212, 3073, 4096,
+                      4097, 4128, 6144, 8192, 8193, 12340, 16384] {
             let offsets = MLX.arange(count, dtype: .int32).asType(.float32) * Float(1e-7)
             var mixed = (0..<count).map { Float(($0 * 17) % 73 - 16) }
             mixed[0] = .nan
@@ -296,13 +335,14 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
                 let expected = try XCTUnwrap(Qwen4ExpQSAVerifyRadixSelection.call(
                     scores: (scores - offsets).reshaped(1, 1, count),
                     visibleBlockCounts: [count], topK: 512, decodeByteDigits: count <= 2048))
-                let actual = try XCTUnwrap(Qwen4CompactSelection.call(scores))
+                let actual = try XCTUnwrap(Qwen4CompactSelection.call(scores, wide: true))
                 XCTAssertEqual(actual.shape, expected.shape)
                 XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "blocks \(count)")
             }
         }
+        XCTAssertNil(Qwen4CompactSelection.call(MLXArray.zeros([1, 16385], dtype: .float32), wide: true))
         for shape in [[1, 512], [1, 4097], [2, 1113]] {
-            XCTAssertNil(Qwen4CompactSelection.call(MLXArray.zeros(shape, dtype: .float32)))
+            XCTAssertNil(Qwen4CompactSelection.call(MLXArray.zeros(shape, dtype: .float32), wide: false))
         }
     }
 

@@ -3431,7 +3431,8 @@ private final class Qwen4ExpAttention: Module {
                 values: cached.1,
                 scale: scale,
                 selectedBlocks: selectedBlocks,
-                compressionRatio: indexer.compressRatio)
+                compressionRatio: indexer.compressRatio,
+                direct: communityDecode && verificationPolicy == nil && Qwen4ExpQSAGather.directPrefill)
             {
                 outputHeads = gathered
             } else {
@@ -7441,7 +7442,19 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
     /// Captured once per model. Narrowing the final projection changes the
     /// GEMM/GEMV rounding path, so ordinary preparation remains opt-in.
     let prefillLastLogits: Bool
+    private static let tilePrefillHead =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PREFILL_HEAD_TILE"] == "1"
+
+    // Preserve the final 32-row QMM tile and keep at least one full tile
+    // before a partial tail. A single row would switch to a different QMV
+    // reduction. At 248,320 columns MLX never needs split-K for either size.
+    static func prefillHeadStart(rows: Int) -> Int {
+        max(0, (rows / 32 - 1) * 32)
+    }
+
     private static let defaultPrefillWindowSize = 512
+    private static let overlapPrefill =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_PIPELINE"] == "1"
 
     enum PrefillPreparationError: Error, Equatable {
         case invalidWindowSize(Int)
@@ -7544,14 +7557,36 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
         // Preserve LLMModel.prepare's chunk widths, full trunk, host-token
         // behavior and cache materialization. Earlier unused chunk logits stay
         // lazy; only the final remainder needs a vocabulary projection.
+        let pipeline = Self.overlapPrefill && supportsQwen4ChunkReplay
+            && input.image == nil && input.video == nil && input.text.mask == nil
+            && step >= 128 && cache.count == configuration.hiddenLayers
+            && cache[cache.count - 2] is Qwen4ExpLayerCache
+        var pending: MLXArray?
         while remaining.tokens.size > step {
             let chunk = remaining[.newAxis, ..<step]
             _ = self(chunk, cache: cache.isEmpty ? nil : cache, state: nil)
-            eval(cache)
+            if pipeline, remaining.tokens.size - step > step,
+               let fence = cache[cache.count - 2].state.last {
+                // Keep at most two cache-only forwards in flight. A recurrent
+                // state near the end of the trunk bounds submission without
+                // holding another reference to the growing attention banks.
+                asyncEval(cache)
+                if let pending { eval(pending) }
+                pending = fence
+            } else {
+                eval(cache)
+            }
             remaining = remaining[step...]
         }
 
-        guard prefillLastLogits,
+        let tileHead = Self.tilePrefillHead && !prefillLastLogits
+            && supportsQwen4ChunkReplay && vocabularySize == 248_320
+            && remaining.tokens.size >= 128
+            && (lmHead as? QuantizedLinear).map {
+                $0.bits == 4 && $0.groupSize == 64 && $0.mode == .affine
+                    && $0.scales.dtype == .bfloat16
+            } == true
+        guard prefillLastLogits || tileHead,
               input.image == nil, input.video == nil,
               remaining.mask == nil, remaining.tokens.ndim == 1,
               remaining.tokens.size > 0
@@ -7563,6 +7598,11 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
         // forwardStreamState would materialize/combine that stream differently.
         let hidden = model(remaining.tokens[.newAxis],
                            cache: cache.isEmpty ? nil : cache, hostTokenIDs: hostTokenIDs)
+        if tileHead, let lmHead {
+            let start = Self.prefillHeadStart(rows: hidden.dim(1))
+            let logits = lmHead(hidden[0..., start..., 0...])
+            return .logits(LMOutput(logits: logits[0..., (logits.dim(1) - 1)..., 0...]))
+        }
         let last = hidden[0..., (hidden.dim(1) - 1)..., 0...]
         return .logits(LMOutput(logits: projectLMHead(last)))
     }

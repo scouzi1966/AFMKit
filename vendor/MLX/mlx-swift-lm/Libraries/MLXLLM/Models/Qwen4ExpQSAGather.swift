@@ -365,6 +365,8 @@ enum Qwen4ExpQSAGather {
     private static let minimumQueryLength = 16
     private static let minimumKeyLength = 8_192
     private static let maximumGQAHeads = 64
+    static let directPrefill =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_DIRECT_PREFILL"] == "1"
     private static let profileQSA =
         ProcessInfo.processInfo.environment["AFM_QWEN_PROFILE_QSA"] == "1"
 
@@ -479,7 +481,7 @@ enum Qwen4ExpQSAGather {
                 + (long)batch * values_strides[0]
                 + (long)keyHead * values_strides[1];
 
-            threadgroup T sharedStorage[keyStride * dimension];
+            threadgroup T sharedStorage[DIRECT ? 1 : keyStride * dimension];
             threadgroup T* sharedKeys = sharedStorage;
             threadgroup T* sharedValues = sharedStorage;
 
@@ -523,29 +525,48 @@ enum Qwen4ExpQSAGather {
                 const int rowsInTile = metal::min(
                     keyTile, visibleLength - tileStart);
 
-                threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                for (int index = threadIndex;
-                     index < keyTile * (dimension / 8);
-                     index += threads) {
-                    const int row = index >> 5;
-                    const int packedColumn = index & 31;
-                    uint4 packed = uint4(0);
-                    if (row < rowsInTile) {
-                        const int position = qsa_cache_position(
-                            selected, tileStart + row, selectedTokenCount,
-                            tailStart, COMPRESSION_RATIO);
-                        packed = *((const device uint4*)
-                            (keyBase + (long)position * keys_strides[2])
-                            + packedColumn);
+                // Eight query heads fit in a single SIMD group. The group's
+                // fragment rows then cover eight KV positions. Load their
+                // packed pairs directly and transpose K in registers.
+                long keyRows[fragmentsPerTile];
+                long valueRows[fragmentsPerTile];
+                if (DIRECT) {
+                    for (int f = 0; f < fragmentsPerTile; ++f) {
+                        const int row = f * 8 + fragmentRow;
+                        // Padded lanes are masked to -inf below. Reuse a
+                        // visible row in this tile so we never read outside
+                        // the selection, even before the first complete block.
+                        const int pos = qsa_cache_position(
+                            selected, tileStart + (row < rowsInTile ? row : 0),
+                            selectedTokenCount, tailStart, COMPRESSION_RATIO);
+                        keyRows[f] = long(pos) * keys_strides[2] + fragmentColumn;
+                        valueRows[f] = long(pos) * values_strides[2] + fragmentColumn;
                     }
-                    thread T* unpacked = (thread T*)&packed;
-                    const int column = packedColumn * 8;
-                    for (int element = 0; element < 8; ++element) {
-                        sharedKeys[(column + element) * keyStride + row]
-                            = unpacked[element];
+                } else {
+                    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    for (int index = threadIndex;
+                         index < keyTile * (dimension / 8);
+                         index += threads) {
+                        const int row = index >> 5;
+                        const int packedColumn = index & 31;
+                        uint4 packed = uint4(0);
+                        if (row < rowsInTile) {
+                            const int position = qsa_cache_position(
+                                selected, tileStart + row, selectedTokenCount,
+                                tailStart, COMPRESSION_RATIO);
+                            packed = *((const device uint4*)
+                                (keyBase + (long)position * keys_strides[2])
+                                + packedColumn);
+                        }
+                        thread T* unpacked = (thread T*)&packed;
+                        const int column = packedColumn * 8;
+                        for (int element = 0; element < 8; ++element) {
+                            sharedKeys[(column + element) * keyStride + row]
+                                = unpacked[element];
+                        }
                     }
+                    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
                 }
-                threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
                 float2 scores[fragmentsPerTile];
                 for (int tileFragment = 0;
@@ -557,9 +578,26 @@ enum Qwen4ExpQSAGather {
                     const int base = keyOffset + depth * 8 * keyStride;
                     for (int tileFragment = 0;
                          tileFragment < fragmentsPerTile; ++tileFragment) {
-                        const float2 keyValue = float2(
-                            float(sharedKeys[base + tileFragment * 8]),
-                            float(sharedKeys[base + tileFragment * 8 + 1]));
+                        float2 keyValue;
+                        if (DIRECT) {
+                            // Invert qsa_fragment_coordinate for (row=column,
+                            // column=row rounded down to a pair). Adjacent
+                            // rows of the transposed fragment are two lanes apart.
+                            const ushort src = (fragmentColumn / 4) * 16
+                                + (fragmentColumn % 4) * 2
+                                + (fragmentRow / 4) * 8 + ((fragmentRow / 2) % 2);
+                            const uint pair = *((const device uint*)
+                                (keyBase + keyRows[tileFragment] + depth * 8));
+                            const uint lo = metal::simd_shuffle(pair, src);
+                            const uint hi = metal::simd_shuffle(pair, ushort(src + 2));
+                            keyValue = float2(
+                                float(as_type<vec<T, 2>>(lo)[fragmentRow % 2]),
+                                float(as_type<vec<T, 2>>(hi)[fragmentRow % 2]));
+                        } else {
+                            keyValue = float2(
+                                float(sharedKeys[base + tileFragment * 8]),
+                                float(sharedKeys[base + tileFragment * 8 + 1]));
+                        }
                         qsa_matrix_accumulate(
                             scores[tileFragment], queryValue, keyValue);
                     }
@@ -575,23 +613,25 @@ enum Qwen4ExpQSAGather {
                     }
                 }
 
-                threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                for (int index = threadIndex;
-                     index < keyTile * (dimension / 8);
-                     index += threads) {
-                    const int row = index >> 5;
-                    const int packedColumn = index & 31;
-                    uint4 packed = uint4(0);
-                    if (row < rowsInTile) {
-                        const int position = qsa_cache_position(
-                            selected, tileStart + row, selectedTokenCount,
-                            tailStart, COMPRESSION_RATIO);
-                        packed = *((const device uint4*)
-                            (valueBase + (long)position * values_strides[2])
-                            + packedColumn);
+                if (!DIRECT) {
+                    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    for (int index = threadIndex;
+                         index < keyTile * (dimension / 8);
+                         index += threads) {
+                        const int row = index >> 5;
+                        const int packedColumn = index & 31;
+                        uint4 packed = uint4(0);
+                        if (row < rowsInTile) {
+                            const int position = qsa_cache_position(
+                                selected, tileStart + row, selectedTokenCount,
+                                tailStart, COMPRESSION_RATIO);
+                            packed = *((const device uint4*)
+                                (valueBase + (long)position * values_strides[2])
+                                + packedColumn);
+                        }
+                        *((threadgroup uint4*)
+                            (sharedValues + row * valueStride) + packedColumn) = packed;
                     }
-                    *((threadgroup uint4*)
-                        (sharedValues + row * valueStride) + packedColumn) = packed;
                 }
 
                 float newMaximum = runningMaximum;
@@ -615,17 +655,21 @@ enum Qwen4ExpQSAGather {
                     outputFragment[element] *= previousScale;
                 }
 
-                threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                if (!DIRECT) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
                 for (int outputElement = 0;
                      outputElement < dimension / 8; ++outputElement) {
                     const int base = valueOffset + outputElement * 8;
                     for (int tileFragment = 0;
                          tileFragment < fragmentsPerTile; ++tileFragment) {
-                        const float2 value = float2(
-                            float(sharedValues[
-                                base + tileFragment * 8 * valueStride]),
-                            float(sharedValues[
-                                base + tileFragment * 8 * valueStride + 1]));
+                        float2 value;
+                        if (DIRECT) {
+                            value = float2(*((const device vec<T, 2>*)
+                                (valueBase + valueRows[tileFragment] + outputElement * 8)));
+                        } else {
+                            value = float2(
+                                float(sharedValues[base + tileFragment * 8 * valueStride]),
+                                float(sharedValues[base + tileFragment * 8 * valueStride + 1]));
+                        }
                         qsa_matrix_accumulate(
                             outputFragment[outputElement],
                             scores[tileFragment], value);
@@ -706,7 +750,7 @@ enum Qwen4ExpQSAGather {
         values: MLXArray,
         scale: Float,
         selectedBlocks: MLXArray,
-        compressionRatio: Int
+        compressionRatio: Int, direct: Bool = false
     ) -> MLXArray? {
         if profileQSA {
             print(
@@ -752,6 +796,7 @@ enum Qwen4ExpQSAGather {
                 ("T", queries.dtype),
                 ("SIMD_GROUPS", simdGroups),
                 ("KEY_TILE", blockTile),
+                ("DIRECT", direct && groupedQueryHeads == 8 && compressionRatio == 4),
                 ("COMPRESSION_RATIO", compressionRatio),
             ],
             grid: (
@@ -1345,6 +1390,8 @@ enum Qwen4ExpQSAFusedDecodeAttention {
 /// One row of complete four-token blocks. Keep contiguous keys in each
 /// thread so a single prefix scan emits the picks in ascending cache order.
 enum Qwen4CompactSelection {
+    private static let wideRows =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_WIDE_SELECTION"] == "1"
     private static let enabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_COMPACT_QSA"] != "0"
     private static let threads = 1024
@@ -1417,7 +1464,7 @@ enum Qwen4CompactSelection {
                 need = p.y;
             }
             // The low half counts keys above the cutoff, the high half
-            // counts ties. At most 4096 keys means no carry between halves.
+            // counts ties. At most 16384 keys means no carry between halves.
             uint packed = 0;
             #pragma unroll
             for (uint j = 0; j < ITEMS; ++j)
@@ -1439,9 +1486,12 @@ enum Qwen4CompactSelection {
             }
         """)
 
-    static func call(_ scores: MLXArray) -> MLXArray? {
+    static func call(_ scores: MLXArray, wide: Bool = wideRows) -> MLXArray? {
+        // Bound register use to 16 keys per lane. Larger histories retain
+        // the general radix fallback. Keep the input width a runtime value.
+        let limit = wide ? 16 * threads : 4 * threads
         guard enabled, Qwen4ExpQSAVerifyRadixSelection.byteDigitsEnabled,
-              scores.ndim == 2, scores.dim(0) == 1, (513...4096).contains(scores.dim(1)),
+              scores.ndim == 2, scores.dim(0) == 1, (513...limit).contains(scores.dim(1)),
               scores.dtype == .float32, Device.defaultDevice().deviceType == .gpu
         else { return nil }
         let items = (scores.dim(1) + threads - 1) / threads
