@@ -266,6 +266,19 @@ final class MLXBatchSchedulerCacheSelectionTests: XCTestCase {
             maxConcurrent: 15, activeCount: 15, enabled: true, tokenBudget: 1024), 0)
     }
 
+    func testInitialTextBurstWaitIsBoundedByCapacityAndWindow() {
+        for limit in [1, 2, 4, 8] {
+            for count in 0...(limit + 1) {
+                for window: UInt64 in [0, 8_000_000] {
+                    XCTAssertEqual(BatchScheduler.shouldCollectInitialBurst(
+                        requestCount: count, maxConcurrent: limit, allRequestsUseQwenMTP: false,
+                        admissionWindowNanoseconds: window, collectTextBurst: true),
+                        window > 0 && count > 0 && count < limit)
+                }
+            }
+        }
+    }
+
     func testInitialQwenMTPBurstCollectsPartialPeerCohortsOnly() {
         for count in 0...5 {
             XCTAssertEqual(BatchScheduler.shouldCollectInitialBurst(

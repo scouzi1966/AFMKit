@@ -172,6 +172,7 @@ actor BatchScheduler {
     /// left-padded into an active batch. Keep their decode cohorts fixed so
     /// staggered arrivals retain the same path as serial generation.
     private let requiresFixedDecodeCohorts: Bool
+    private let collectQwen4TextBurst: Bool
     /// Experimental text-only Qwen adapter; no other architecture or default
     /// execution path changes until its state contract is qualified.
     private let enablesUniformDecodeGroups: Bool
@@ -475,18 +476,19 @@ actor BatchScheduler {
         return estimatedTokenCounts.count
     }
 
-    /// Collect a partial first MTP burst until one quiet admission window has
+    /// Collect a partial first MTP or opt-in Qwen4 text burst until one quiet window has
     /// passed. Otherwise a 3+1 or 7+1 arrival split can remain out of phase
     /// for the entire speculative decode, preventing shared verification.
     /// Other models retain the existing singleton-only admission wait.
     nonisolated static func shouldCollectInitialBurst(
         requestCount: Int, maxConcurrent: Int, allRequestsUseQwenMTP: Bool,
-        admissionWindowNanoseconds: UInt64
+        admissionWindowNanoseconds: UInt64, collectTextBurst: Bool = false
     ) -> Bool {
         guard requestCount > 0, maxConcurrent > 1, admissionWindowNanoseconds > 0 else {
             return false
         }
-        return requestCount == 1 || (allRequestsUseQwenMTP && requestCount < maxConcurrent)
+        return requestCount == 1
+            || ((allRequestsUseQwenMTP || collectTextBurst) && requestCount < maxConcurrent)
     }
 
     /// Input preparation shares this actor. Shorter yield intervals improve
@@ -967,6 +969,9 @@ actor BatchScheduler {
         self.continuousYieldInterval = min(64, max(1,
             Int(ProcessInfo.processInfo.environment[
                 "AFM_QWEN_BATCH_YIELD_INTERVAL"] ?? "64") ?? 64))
+        self.collectQwen4TextBurst = !ownsQwenMTP
+            && (model as? Qwen4ExpModel)?.supportsQwen4ChunkReplay == true
+            && ProcessInfo.processInfo.environment["AFM_QWEN4_BURST"] == "1"
         self.requiresFixedDecodeCohorts = Self.requiresFixedDecodeCohorts(
             for: type(of: model), continuousUniformGroups: continuousGroups || ownsQwenMTP)
 
@@ -1139,7 +1144,10 @@ actor BatchScheduler {
                   requestCount: requests.count, maxConcurrent: maxConcurrent,
                   allRequestsUseQwenMTP: ownsQwenMTPSessions
                       && requests.allSatisfy(\.usesQwenMTP),
-                  admissionWindowNanoseconds: admissionWindowNanoseconds)
+                  admissionWindowNanoseconds: admissionWindowNanoseconds,
+                  collectTextBurst: collectQwen4TextBurst && requests.allSatisfy {
+                      !$0.usesSpeculativeSession && $0.input.image == nil && $0.input.video == nil
+                  })
         else {
             return requests
         }

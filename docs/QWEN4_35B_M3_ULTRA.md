@@ -1,5 +1,52 @@
 # Qwen4-35B-A3B community MLX decode on M3 Ultra
 
+## Experimental exact Qwen4 path on M3 Ultra
+
+Use these process settings together to reproduce the December 27 test on
+`mlx-community/Qwen4-35B-A3B-4bit` at revision
+`8f55c0174eea7d6ee46ccaefdc1b59b219800209`. Use an AFM binary built with
+this SDK checkout. The published AFM 0.9.23 binary is the control.
+Leave the variables unset for the normal path. Restart the process between
+runs because several settings are read once.
+
+```sh
+AFM_QWEN4_DIRECT_PREFILL=1 AFM_QWEN4_PIPELINE=1 \
+AFM_QWEN4_PREFILL_HEAD_TILE=1 \
+AFM_QWEN4_WIDE_SELECTION=1 /path/to/afm mlx -m /Volumes/models/Qwen4-35B-A3B-4bit \
+  --hostname 127.0.0.1 --port 9999 --no-think --disable-prefix-caching --concurrent 4
+```
+
+Prefix caching is disabled for the cold-prompt comparison only.
+Recheck warm prefix hits separately. Use the concurrent matrix in
+`maclocal-api/Scripts/benchmarks/QWEN4_PLAIN.md` and compare deterministic
+responses with an unmodified server on identical prompts and client counts.
+
+| Variable | What changes when enabled |
+| --- | --- |
+| `AFM_QWEN4_DIRECT_PREFILL` | For supported BF16 gathers with at least 8,192 keys, eight query heads per KV head and compression ratio four, load selected K/V pairs directly into SIMD registers. Keep causal boundaries, tile order and partial tails. |
+| `AFM_QWEN4_PIPELINE` | Overlap cache-only text chunks in model preparation. The penultimate recurrent layer bounds submissions and the last cache-only chunk synchronizes before the remainder. |
+| `AFM_QWEN4_PREFILL_HEAD_TILE` | For a compatible 4-bit affine head and at least 128 remaining rows, project only the final 32 to 63 rows. Keeping a complete tile avoids a switch to the single-row reduction. Only the final logits are returned. |
+| `AFM_QWEN4_WIDE_SELECTION` | Allow the compact single-row Metal selector to handle up to 16,384 score entries. Larger rows keep the general selection path. |
+
+The selector still runs at every retrieval step. No step reuses a stale
+selection. The experiment preserves the attention budget and request-owned
+cache state. It does not change the CLI, the model weights or any profile.
+
+### Separate scheduling experiment
+
+Leave `AFM_QWEN4_BURST` unset for the comparison above. Set it to `1`
+only to investigate time until the **last** request receives first text.
+For a partially filled initial batch of ordinary Qwen4 text requests, the
+scheduler collects arrivals until full, after a quiet window or after four
+windows. Active cohorts keep their existing admission rules.
+
+At 128K and four clients on the M3 Ultra, this reduced the time until all
+four clients saw text from about 190 to 185 seconds. Median streaming
+throughput fell from 24.9 to 3.7 tokens/s because early clients waited
+through later prefills. The two settings both produced 5.32 aggregate
+output tokens/s including prefill. Do not enable this setting for interactive
+traffic on the strength of the first-token metric alone.
+
 ## December 21, 2026 M3 Ultra retest with AFMKit `3991962`
 
 For the MLX Community 4-bit model, ordinary decode exceeded the 10%
