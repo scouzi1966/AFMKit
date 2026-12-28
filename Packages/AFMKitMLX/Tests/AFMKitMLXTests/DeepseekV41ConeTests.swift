@@ -2,6 +2,40 @@ import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41ConeTests: XCTestCase {
+    func testAlignedConeOnlyForFreshOrdinaryPrefill() {
+        for enabled in [false, true] {
+            for offset in [0, 47] {
+                for bounded in [false, true] {
+                    for depth in [0, 3, 5] {
+                        XCTAssertEqual(DeepseekV41Model.useAlignedCone(
+                            enabled: enabled, offset: offset, bounded: bounded, draftDepth: depth),
+                            enabled && offset == 0 && !bounded && depth == 0)
+                    }
+                }
+            }
+        }
+    }
+
+    func testAlignedChunksRetainEveryLocalDependencyWithoutSplitting() {
+        for length in [1, 127, 128, 129, 511, 512, 513, 2541, 2542, 4096, 4097, 32256, 32768] {
+            for step in [63, 128, 512, 4096] {
+                let chunks = DeepseekV41Model.prefillChunks(
+                    count: length, offset: 0, step: step, bounded: false)
+                let width = min(step, 512)
+                XCTAssertEqual(chunks.map { $0.range.lowerBound }, Array(stride(from: 0, to: length, by: width)))
+                XCTAssertEqual(chunks.last?.range.upperBound, length)
+                XCTAssertTrue(chunks.allSatisfy { !$0.encoderOnly && $0.skipDecoderRows == 0 })
+                for layer in 20..<40 {
+                    let firstNeeded = max(0, length - (128 + (39 - layer) * 127))
+                    let actual = chunks.first {
+                        DeepseekV41Model.decoderEnd(trailing: length - $0.range.upperBound) > layer
+                    }
+                    XCTAssertEqual(actual?.range.lowerBound, firstNeeded / width * width)
+                }
+            }
+        }
+    }
+
     func testExhaustedRequestDoesNotMutateHealthyPeer() {
         let a = V41Sequence(), b = V41Sequence()
         a.offset = DeepseekV41Model.contextLimit

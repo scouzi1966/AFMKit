@@ -39,6 +39,25 @@ With the default settings the entire prompt goes through the encoder and
 decoder, with up to 512 tokens per chunk. AFM preserves explicit system
 messages and leaves a user-only prompt unchanged.
 
+For a fresh sequence without a draft model, try the experimental
+`AFM_V41_ALIGNED_CONE=1` setting in a dedicated process. Use the same
+512-token step as the control. Omit `--profile`, since DeepSeek profiles
+manage their own environment.
+
+```sh
+AFM_V41_ALIGNED_CONE=1 afm mlx -m "$MODEL_DIR" --hostname 127.0.0.1 --port 19998 \
+    --no-think --disable-prefix-caching --concurrent 1 --prefill-step-size 512
+```
+
+This preserves the original prompt chunks and builds the global keys and
+index from every position. For each decoder layer it keeps every chunk
+that can affect the final 128 states, allowing 127 additional positions
+per layer of lookback. At layer 20 this covers at least the last 2,541
+tokens, or the entire prompt if shorter. Resumed sequences, draft decoding
+and bounded replay do not use this setting. Leave the other experimental
+prefill switches unset when comparing against the default. Matching outputs
+on the test prompts do not guarantee identical answers for every prompt.
+
 For faster long prompts, set `AFM_V41_CED_PREFILL=1` before starting the
 server and use `--prefill-step-size 1024`. This option retains the global
 keys and index for every position at layer 20. Layers 20 through 39 run

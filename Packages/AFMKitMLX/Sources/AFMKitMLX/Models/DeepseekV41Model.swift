@@ -467,6 +467,12 @@ final class DeepseekV41Model: Module, LanguageModel {
         return chunks
     }
 
+    // Keep the original encoder chunk boundaries. The draft head needs
+    // intermediate hidden states that a pruned decoder may not produce.
+    static func useAlignedCone(enabled: Bool, offset: Int, bounded: Bool, draftDepth: Int) -> Bool {
+        enabled && offset == 0 && !bounded && draftDepth == 0
+    }
+
     // Layer 20 publishes global KV for all higher layers. Beyond that,
     // each layer extends the dependency of the final 128 states by at
     // most 127 positions. Skip only whole chunks outside that dependency.
@@ -486,17 +492,26 @@ final class DeepseekV41Model: Module, LanguageModel {
         sequence.commitVerifiedPrefix()
         sequence.warmupProfile = V41WarmupProfile.claim(count: ids.count)
         if useLookup { sequence.lookup.append(ids) }
-        let cone = !boundedPrefill && sequence.offset == 0 &&
+        let aligned = Self.useAlignedCone(
+            enabled: ProcessInfo.processInfo.environment["AFM_V41_ALIGNED_CONE"] == "1",
+            offset: sequence.offset, bounded: boundedPrefill, draftDepth: draftDepth)
+        let cone = !aligned && !boundedPrefill && sequence.offset == 0 &&
             ProcessInfo.processInfo.environment["AFM_V41_CONE"] == "1"
         let chunks = Self.prefillChunks(count: ids.count, offset: sequence.offset,
                                         step: windowSize, bounded: boundedPrefill || cone,
                                         retained: cone ? 128 + 19 * 127 : 128,
                                         joinTail: boundedPrefill && ProcessInfo.processInfo.environment["AFM_V41_JOIN_TAIL"] == "1",
                                         wide: boundedPrefill && Self.widePrefill)
+        func decoderEnd(_ chunk: PrefillChunk) -> Int {
+            guard aligned || cone else { return 40 }
+            return Self.decoderEnd(trailing: ids.count - chunk.range.upperBound)
+        }
         if ProcessInfo.processInfo.environment["AFM_V41_STATS"] == "1" {
             let largest = chunks.map { $0.range.count }.max() ?? 0
-            let skipped = chunks.reduce(0) { $0 + ($1.encoderOnly ? $1.range.count : $1.skipDecoderRows) }
-            print("[V4.1] prefill chunks=\(chunks.count) maxStep=\(largest) skippedDecoderRows=\(skipped) draftDepth=\(draftDepth)")
+            let skipped = chunks.reduce(0) { total, chunk in
+                total + (chunk.encoderOnly || decoderEnd(chunk) == 20 ? chunk.range.count : chunk.skipDecoderRows)
+            }
+            print("[V4.1] prefill chunks=\(chunks.count) maxStep=\(largest) skippedDecoderRows=\(skipped) draftDepth=\(draftDepth) alignedCone=\(aligned)")
         }
         var preparedReads: [Int: V41Engram.Read]?
         for (index, chunk) in chunks.enumerated() {
@@ -505,7 +520,7 @@ final class DeepseekV41Model: Module, LanguageModel {
             let last = chunk.range.upperBound == ids.count
             let output = try forward(Array(ids[chunk.range]), sequence: sequence, logits: last,
                                      encoderOnly: chunk.encoderOnly,
-                                     decoderEnd: cone ? Self.decoderEnd(trailing: ids.count - chunk.range.upperBound) : 40,
+                                     decoderEnd: decoderEnd(chunk),
                                      preparedReads: preparedReads, skipDecoderRows: chunk.skipDecoderRows)
             if last { return .logits(LMOutput(logits: output)) }
             // At most one future chunk. Use the committed three-token history
