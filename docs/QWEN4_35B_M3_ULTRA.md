@@ -36,6 +36,32 @@ aggregate output at 4K from 95.01 to 98.74, 102.73 to 111.21 and 105.55 to
 three-trial medians on the same M3 Ultra binary with 256 output tokens
 per request, including prefill and queueing.
 
+### Additional M3 Ultra experiments
+
+Add either of these optional switches to the grouped configuration above.
+Both default to off.
+
+- `AFM_QWEN4_SUBMIT_EACH=1` submits each completed layer during grouped
+  decode. This lets Metal start while Swift builds the next layer.
+- `AFM_QWEN4_BATCH_POSITIONS=1` reuses rotary position calculations
+  within a single grouped step when position sharing is available. Each
+  request supplies its own absolute offset. Keys, values, recurrent state
+  and expert choices remain private to each request.
+
+With both switches and burst collection enabled, the eight-client 4K
+median rose from 117.52 to 118.43 aggregate output tokens/s in three
+trials per setting. The difference is small. Position sharing alone
+showed no consistent speed benefit.
+
+To reduce queued prefill memory, also set `AFM_QWEN4_COMPACT_PREFILL=1`
+with `AFM_QWEN4_BOUND_PREFILL=1`. This submits two layers at a time and
+waits for the oldest of four groups. In the same eight-client test, adding
+this option reduced sampled peak process footprint from 39.63 to 35.57
+GiB. Effective prefill fell from 2,922 to 2,886 tokens/s. Leave it off
+when prefill speed matters most.
+
+### Unbounded prefill
+
 Setting `AFM_QWEN4_BOUND_PREFILL=0` with burst collection enabled let the
 eight-client 4K batch reach 119.34 tokens/s. It also raised peak measured
 server footprint at 128K and eight clients from 70.0 to 76.1 GiB. Earlier

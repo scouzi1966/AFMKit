@@ -6,6 +6,19 @@ import XCTest
 @testable import MLXLLM
 
 final class QwenQSAPreparationTests: XCTestCase {
+    func testSingleTokenAnglesReuseOnlyMatchingPositions() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let rope = Qwen4ExpMultimodalRoPE(dimensions: 64, base: 10_000_000,
+                                         mropeSection: [11, 11, 10])
+        let tables = Qwen4ExpQSAPositionTables(rope: rope)
+        let first = tables.singleTokenAngles(offset: 4_095)
+        for offset in [4_095, 4_096, 0, 131_071, 4_095] {
+            let angles = tables.singleTokenAngles(offset: offset)
+            XCTAssertEqual(first === angles, offset == 4_095)
+            exact(angles, rope.fusedAngleRows(offset: offset, sequenceLength: 1))
+        }
+    }
+
     func testSingletonIndexQueryMatchesCompiledRMSAndRotation() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         try XCTSkipUnless(Qwen4ExpQKNormRoPEFusion.fusedIndexEnabled)

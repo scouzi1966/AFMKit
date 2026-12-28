@@ -877,6 +877,16 @@ final class Qwen4ExpQSAPositionTables {
     private var tables: [Key: (MLXArray, MLXArray)] = [:]
 
     private var indexAngles: [Int: (MLXArray, MLXArray)] = [:]
+    private var decodeAngles: [Int: MLXArray] = [:]
+
+    // Single-token RoPE is a pure function of this geometry and position.
+    // Tables live for one forward pass. No KV or router state is shared.
+    func singleTokenAngles(offset: Int) -> MLXArray {
+        if let angles = decodeAngles[offset] { return angles }
+        let angles = rope.fusedAngleRows(offset: offset, sequenceLength: 1)
+        decodeAngles[offset] = angles
+        return angles
+    }
 
     init(rope: Qwen4ExpMultimodalRoPE) { self.rope = rope }
 
@@ -6865,6 +6875,8 @@ private final class Qwen4ExpModelInner: Module {
 
     // Hold one small completion dependency rather than retaining the hidden
     // stream. Limit queued prefill work without changing the chunk shapes.
+    private static let compactPrefill =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_COMPACT_PREFILL"] == "1"
     private static let boundPrefill =
         ProcessInfo.processInfo.environment["AFM_QWEN4_BOUND_PREFILL"] == "1"
 
@@ -7007,6 +7019,11 @@ private final class Qwen4ExpModelInner: Module {
             shape: hidden.shape, layerCount: layers.count, policy: verificationPolicy,
             enabled: Self.prefillAsyncLadderEnabled && hidden.dtype == .bfloat16
                 && !CompiledDecodeTrace.isActive) : 0
+        // In compact mode submit every two layers. Hold three small
+        // completion dependencies so the first wait happens at layer 8,
+        // then advance the window by two layers at a time.
+        let compact = prefillStride > 0 && Self.boundPrefill && Self.compactPrefill
+        var prefillFences: [MLXArray] = []
         var lastPrefillFence: MLXArray?
         let verifyStride = qwen4ExpVerificationDispatchStride(
             batchSize: hidden.dim(0), width: hidden.dim(1), policy: verificationPolicy,
@@ -7073,7 +7090,7 @@ private final class Qwen4ExpModelInner: Module {
                 && (index + 1).isMultiple(of: decodeAsyncLadderStride)
             let dispatchVerify = useVerifyAsyncLadder
                 && (index + 1).isMultiple(of: verifyStride)
-            let dispatchPrefill = prefillStride > 0 && (index + 1).isMultiple(of: prefillStride)
+            let dispatchPrefill = prefillStride > 0 && (index + 1).isMultiple(of: compact ? 2 : prefillStride)
             if index + 1 < layers.count, dispatchDecode || dispatchVerify || dispatchPrefill {
                 if dispatchVerify {
                     deferredPLE?.flush()
@@ -7088,7 +7105,10 @@ private final class Qwen4ExpModelInner: Module {
                 } else {
                     asyncEval(hidden)
                 }
-                if dispatchPrefill, Self.boundPrefill, (index + 1).isMultiple(of: 8),
+                if dispatchPrefill, compact, let pending {
+                    if prefillFences.count == 3 { eval(prefillFences.removeFirst()) }
+                    prefillFences.append(pending.weights)
+                } else if dispatchPrefill, Self.boundPrefill, (index + 1).isMultiple(of: 8),
                    let pending {
                     if let lastPrefillFence { eval(lastPrefillFence) }
                     lastPrefillFence = pending.weights
@@ -7121,10 +7141,15 @@ private final class Qwen4ExpModelInner: Module {
         return hidden
     }
 
+    private static let submitEachGroupedLayer =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SUBMIT_EACH"] == "1"
     private static let groupRows =
         ProcessInfo.processInfo.environment["AFM_QWEN4_GROUPED_ROWS"] == "1"
 
-    /// Submit every two layers. The optional packed path carries the pending
+    private static let batchPositions =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_BATCH_POSITIONS"] == "1"
+
+    /// The optional packed path carries the pending
     /// stream between compatible layers, retaining singleton reduction order.
     /// Recurrent updates, sparse selection and attention histories stay local.
     func interleavedDecode(_ tokens: [Int], caches: [[KVCache]]) -> [MLXArray]? {
@@ -7160,12 +7185,19 @@ private final class Qwen4ExpModelInner: Module {
         }
         let sharedAngles = Qwen4ExpQKNormRoPEFusion.shouldPrepareSharedAngles(
             batchSize: 1, sequenceLength: 1, dtype: hidden[0].dtype)
-        let angles = caches.map { row in
-            sharedAngles ? fusedQKRoPE.fusedAngleRows(
-                offset: row[attentionIndex].offset, sequenceLength: 1) : nil
+        // All rows run serially through the same layer geometry. Reuse only
+        // position-dependent values, keyed by each row's own absolute offset.
+        let batchTables = Self.groupRows && Self.batchPositions && Self.shareDecodeQSAPositions
+            ? Qwen4ExpQSAPositionTables(rope: fusedQKRoPE) : nil
+        let angles = caches.map { row -> MLXArray? in
+            guard sharedAngles else { return nil }
+            let offset = row[attentionIndex].offset
+            return batchTables?.singleTokenAngles(offset: offset)
+                ?? fusedQKRoPE.fusedAngleRows(offset: offset, sequenceLength: 1)
         }
-        let positions = ids.map { _ in
-            Self.shareDecodeQSAPositions ? Qwen4ExpQSAPositionTables(rope: fusedQKRoPE) : nil
+        let positions = ids.map { _ -> Qwen4ExpQSAPositionTables? in
+            guard Self.shareDecodeQSAPositions else { return nil }
+            return batchTables ?? Qwen4ExpQSAPositionTables(rope: fusedQKRoPE)
         }
         var pending = [Qwen4ExpPendingHyperConnectionWrite]()
         var grouped: [MLXArray]?
@@ -7177,7 +7209,8 @@ private final class Qwen4ExpModelInner: Module {
             }
         }
         for (index, layer) in layers.enumerated() {
-            let submit = index + 1 < layers.count && (index + 1).isMultiple(of: 2)
+            let submit = index + 1 < layers.count
+                && ((Self.groupRows && Self.submitEachGroupedLayer) || (index + 1).isMultiple(of: 2))
             if Self.groupRows, index > 0, layer.supportsGroupedRows {
                 let inputs = grouped ?? [concatenated(pending.map { $0.output }, axis: 1),
                     concatenated(pending.map { $0.residual }, axis: 1),
