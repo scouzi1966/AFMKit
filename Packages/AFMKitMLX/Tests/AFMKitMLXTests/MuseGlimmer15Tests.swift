@@ -7,6 +7,22 @@ import XCTest
 @testable import AFMKitMLX
 
 final class MuseGlimmer15Tests: XCTestCase {
+    func testPipelineLimitedToQualifiedAssistantVerification() {
+        for width in 1...16 {
+            let shape = [1, width, 6656]
+            XCTAssertEqual(museGlimmerPipelineVerification(
+                enabled: true, verifying: true, shape: shape, layerCount: 52), width == 4 || width == 8)
+        }
+        for shape in [[], [4, 6656], [2, 4, 6656], [1, 4, 2048], [1, 32, 6656]] {
+            XCTAssertFalse(museGlimmerPipelineVerification(
+                enabled: true, verifying: true, shape: shape, layerCount: 52))
+        }
+        for (enabled, verifying, count) in [(false, true, 52), (true, false, 52), (true, true, 51)] {
+            XCTAssertFalse(museGlimmerPipelineVerification(
+                enabled: enabled, verifying: verifying, shape: [1, 8, 6656], layerCount: count))
+        }
+    }
+
     private let effortTemplate = "{{ reasoning_effort_map[reasoning_effort] }}"
 
     // Frozen BF16 samples from MLX 0.33 on M3 Ultra. Use integer inputs with

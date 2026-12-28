@@ -574,7 +574,21 @@ private class MuseGlimmerDecoderLayer: Module {
     }
 }
 
+// Only the depth-3 and depth-7 assistant verification passes have been
+// qualified. The first token, ordinary decode, vision and prefill stay lazy.
+func museGlimmerPipelineVerification(
+    enabled: Bool, verifying: Bool, shape: @autoclosure () -> [Int], layerCount: Int
+) -> Bool {
+    guard enabled && verifying && layerCount == 52 else { return false }
+    let shape = shape()
+    return shape.count == 3 && shape[0] == 1
+        && (shape[1] == 4 || shape[1] == 8) && shape[2] == 6656
+}
+
 private class MuseGlimmerTextModel: Module {
+    private static let pipelineVerification =
+        ProcessInfo.processInfo.environment["AFM_MUSE_PIPELINE"] == "1"
+
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
 
     /// Applied to the token embeddings before layer 0. Parameterless.
@@ -622,6 +636,11 @@ private class MuseGlimmerTextModel: Module {
 
         let layerCache = cache ?? Array(repeating: nil, count: layers.count)
 
+        let submit = museGlimmerPipelineVerification(
+            enabled: Self.pipelineVerification, verifying: verifying, shape: h.shape, layerCount: layers.count)
+            && cache != nil && draft != nil
+            && h.dtype == .bfloat16 && MuseGlimmerKernels.supported
+            && !CompiledDecodeTrace.isActive && Device.defaultDevice().deviceType == .gpu
         // Two masks only: one for the full-attention layers and one for the
         // sliding layers, each derived from the first cache of its own kind so
         // the offsets are right.
@@ -641,6 +660,11 @@ private class MuseGlimmerTextModel: Module {
             h = layer(h, mask: layer.isSliding ? slidingMask : fullMask,
                       cache: layerCache[i], tailOnly: tailOnly, verifying: verifying)
             draft?.record(h, at: i)
+            // Submit a prefix while Swift constructs the remaining layers.
+            // No cache commits or acceptance decisions occur here.
+            if submit && i + 1 < layers.count && (i + 1).isMultiple(of: 4) {
+                asyncEval(h)
+            }
         }
         return norm(h)
     }

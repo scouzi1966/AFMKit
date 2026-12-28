@@ -351,6 +351,12 @@ verification can round differently from single-token generation, so greedy
 answers can differ. Sampling, tools, media, stop sequences and constrained
 output use the ordinary generation path.
 
+On M3 Ultra, set `AFM_MUSE_PIPELINE=1` before launch to try overlapping
+Metal execution with Swift graph construction during assistant verification.
+This opt-in targets the 52-layer model with BF16 activations, one text
+request and a draft depth of 3 or 7. It leaves ordinary decoding, prompt
+processing and the draft acceptance rule unchanged.
+
 ### GLM-5.3-Flash checkpoint note
 
 The vendored MLX Swift runtime includes text-generation support for
