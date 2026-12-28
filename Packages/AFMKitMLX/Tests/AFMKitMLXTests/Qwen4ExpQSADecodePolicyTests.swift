@@ -314,6 +314,26 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
         }
     }
 
+    func testSharedHeadMatchesIndividualQuantizedProjections() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let head = QuantizedLinear(
+            weight: MLXRandom.normal([248320, 2048]).asType(.bfloat16),
+            bias: nil, groupSize: 64, bits: 4)
+        let inputs = (0..<9).map { _ in MLXRandom.normal([1, 1, 2048]).asType(.bfloat16) }
+        let expected = inputs.map { head($0)[0, -1, 0...] }
+        eval(expected)
+        for count in 2...8 {
+            let rows = try XCTUnwrap(Qwen4ExpModel.projectRows(Array(inputs.prefix(count)), head: head))
+            XCTAssertEqual(rows.count, count)
+            for (i, row) in rows.enumerated() {
+                XCTAssertTrue(arrayEqual(row, expected[i]).item(Bool.self), "width \(count), row \(i)")
+            }
+        }
+        XCTAssertNil(Qwen4ExpModel.projectRows([inputs[0]], head: head))
+        XCTAssertNil(Qwen4ExpModel.projectRows(inputs, head: head))
+        XCTAssertNil(Qwen4ExpModel.projectRows([inputs[0], inputs[1].asType(.float32)], head: head))
+    }
+
     func testTailProjectionPreservesQuantizedMatrixReduction() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         // 32768 columns keep both calls above the split-K threshold.

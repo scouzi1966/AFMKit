@@ -6659,6 +6659,11 @@ private final class Qwen4ExpModelInner: Module {
     private static let deferInterLayerHyperConnectionWritePrefill =
         ProcessInfo.processInfo.environment["AFM_QWEN_PREFILL_DEFER_HC"] != "0"
 
+    // Hold one small completion dependency rather than retaining the hidden
+    // stream. Limit queued prefill work without changing the chunk shapes.
+    private static let boundPrefill =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_BOUND_PREFILL"] == "1"
+
     private static let prefillAsyncLadderEnabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_PREFILL_ASYNC_LADDER"] != "0"
 
@@ -6798,6 +6803,7 @@ private final class Qwen4ExpModelInner: Module {
             shape: hidden.shape, layerCount: layers.count, policy: verificationPolicy,
             enabled: Self.prefillAsyncLadderEnabled && hidden.dtype == .bfloat16
                 && !CompiledDecodeTrace.isActive) : 0
+        var lastPrefillFence: MLXArray?
         let verifyStride = qwen4ExpVerificationDispatchStride(
             batchSize: hidden.dim(0), width: hidden.dim(1), policy: verificationPolicy,
             singletonStride: verificationLadderOverride ?? Self.verificationAsyncLadderStride,
@@ -6878,6 +6884,11 @@ private final class Qwen4ExpModelInner: Module {
                 } else {
                     asyncEval(hidden)
                 }
+                if dispatchPrefill, Self.boundPrefill, (index + 1).isMultiple(of: 8),
+                   let pending {
+                    if let lastPrefillFence { eval(lastPrefillFence) }
+                    lastPrefillFence = pending.weights
+                }
                 hostProfiler?.lap(.submission)
             }
         }
@@ -6908,8 +6919,8 @@ private final class Qwen4ExpModelInner: Module {
 
     /// Submit independent rows together every two layers. Unlike a dense
     /// forward, each projection, recurrent state and QSA selection still has
-    /// batch size one. In particular, do not substitute wide QMV for the
-    /// single-row vocabulary projection, which can change greedy choices.
+    /// batch size one. In particular, wide QMV can change the
+    /// single-row vocabulary reduction order and greedy choices.
     func interleavedDecode(_ tokens: [Int], caches: [[KVCache]]) -> [MLXArray]? {
         guard Self.deferInterLayerHyperConnectionWriteDecode, (2...8).contains(tokens.count),
               let attentionIndex = layers.firstIndex(where: { !$0.isLinear }),
@@ -7833,6 +7844,66 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
         return .init(output: output, states: states, metadata: metadata)
     }
 
+    // Share packed weights while preserving the single-vector affine qmv_fast
+    // lane mapping and reduction order from MLX quantized.h (MIT).
+    private static let shareHead =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_SHARE_HEAD"] == "1"
+    private static let groupedHead = MLXFast.metalKernel(
+        name: "q4_grouped_head",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["out"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = (thread_position_in_grid.x / 32) * 2;
+            const device ushort* packed = (const device ushort*)w;
+            float acc[2][B] = {};
+            for (uint k = lane * 16; k < 2048; k += 512) {
+                #pragma unroll
+                for (uint v = 0; v < B; v++) {
+                    float sum = 0, dot[2] = {};
+                    #pragma unroll
+                    for (uint j = 0; j < 16; j += 4) {
+                        uint p = 2048*v+k+j;
+                        sum += x[p]+x[p+1]+x[p+2]+x[p+3];
+                        #pragma unroll
+                        for (uint r = 0; r < 2; r++) {
+                            ushort a = packed[(row+r)*512 + (k+j)/4];
+                            dot[r] += float(x[p]) * (a & 15) + (float(x[p+1])/16.0f) * (a & 240)
+                                + (float(x[p+2])/256.0f) * (a & 3840) + (float(x[p+3])/4096.0f) * (a & 61440);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint r = 0; r < 2; r++) {
+                        uint g = (row+r)*32+k/64;
+                        acc[r][v] += float(scales[g])*dot[r] + sum*float(biases[g]);
+                    }
+                }
+            }
+            for (uint r = 0; r < 2; r++) {
+                for (uint v = 0; v < B; v++) {
+                    float value = simd_sum(acc[r][v]);
+                    if (lane == 0) out[v*248320+row+r] = T(value);
+                }
+            }
+        """)
+
+    static func projectRows(_ hidden: [MLXArray], head: Linear) -> [MLXArray]? {
+        guard (2...8).contains(hidden.count),
+              hidden.allSatisfy({ $0.shape == [1, 1, 2048] && $0.dtype == .bfloat16 }),
+              let layer = head as? QuantizedLinear,
+              type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
+              layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
+              layer.weight.dtype == .uint32, layer.weight.shape == [248320, 256],
+              layer.scales.dtype == .bfloat16, layer.scales.shape == [248320, 32],
+              let biases = layer.biases, biases.dtype == .bfloat16, biases.shape == layer.scales.shape
+        else { return nil }
+        let x = concatenated(hidden, axis: 0)
+        let y = groupedHead([x, layer.weight, layer.scales, biases],
+            template: [("T", x.dtype), ("B", hidden.count)],
+            grid: (248320 * 16, 1, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[hidden.count, 248320]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        return hidden.indices.map { y[$0, 0...] }
+    }
+
     package var supportsInterleavedRows: Bool {
         supportsQwen4ChunkReplay && !consumesHostTokenIDs && !usesMappedNGramTable
             && lmHead != nil && Device.defaultDevice().deviceType == .gpu
@@ -7841,6 +7912,9 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
     package func decodeInterleavedRows(tokens: [Int], caches: [[KVCache]]) -> [MLXArray]? {
         guard supportsInterleavedRows, let lmHead,
               let hidden = model.interleavedDecode(tokens, caches: caches) else { return nil }
+        if Self.shareHead, let grouped = Self.projectRows(hidden, head: lmHead) {
+            return grouped
+        }
         return hidden.map { lmHead($0)[0, -1, 0...] }
     }
 

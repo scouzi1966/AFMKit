@@ -1,5 +1,41 @@
 # Qwen4-35B-A3B community MLX decode on M3 Ultra
 
+## Bounding queued work and sharing vocabulary weight reads
+
+The latest M3 Ultra experiment adds two independent opt-ins to the settings
+in the next two sections. Both are disabled by default. Set these before
+launching the dedicated server and restart to change them.
+
+```sh
+export AFM_QWEN4_BOUND_PREFILL=1 AFM_QWEN4_SHARE_HEAD=1
+unset AFM_QWEN4_BURST
+```
+
+* The prefill option retains a small dependency every eight layers of the
+  existing asynchronous prefill path. At the next boundary it waits on that
+  dependency to limit the number of queued operations. It keeps the existing
+  prompt chunk size. On the 4-bit 35B model, changing chunk sizes changed
+  greedy responses. Leave the step size at its normal value.
+* The head option requires interleaved independent decode. On the tested
+  248,320 by 2,048 affine 4-bit vocabulary projection it shares packed
+  weight reads across two to eight bfloat16 rows, preserving the individual
+  vector reduction order. Other shapes use the original projections.
+  The M3 test compares every logit with separate projections at each width.
+
+The above settings preserve ordinary admission. On the M3 at 4K and four
+clients, median streaming after first text rose from 60.1 to 64.0 tokens/s
+and peak process footprint fell from 40.8 to 38.8 GiB over three trials.
+At 128K and eight clients, one sweep peaked at 66.8 GiB versus 73.8 GiB
+previously. At short lengths the prefill limit can reduce prompt throughput.
+
+For workloads prioritizing the last waiting client's first text, separately
+test `AFM_QWEN4_BURST=1`. This existing switch lets the idle scheduler
+collect more requests within its bounded admission window. At 4K and four
+clients this reduced the last wait from 9.0 to 5.6 seconds on the same
+candidate. Median stream rate fell to 40.4 tokens/s because early clients
+waited for more prompt processing. The effect can be larger at long context.
+Leave burst collection off for interactive streaming.
+
 ## Concurrent decode and cache allocation on M3 Ultra
 
 The second December 27 sweep used the same 4-bit checkpoint and the four
