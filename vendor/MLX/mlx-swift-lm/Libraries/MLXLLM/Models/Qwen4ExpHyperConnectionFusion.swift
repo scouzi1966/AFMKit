@@ -268,14 +268,14 @@ enum Qwen4ExpHyperConnectionFusion {
         ProcessInfo.processInfo.environment["AFM_QWEN4_PENDING_HC_NORM"] != "0"
 
     private static func supportsPendingDecode(
-        input: MLXArray, normWeight: MLXArray, output: MLXArray, weights: MLXArray,
+        input: MLXArray, normWeight: MLXArray, output: MLXArray, weights: MLXArray, rows: Int = 1,
         epsilon: Float, compiled: Bool
     ) -> Bool {
-        return enabled && pendingDecodeEnabled
+        return (1...8).contains(rows) && enabled && pendingDecodeEnabled
             && compiled == CompiledDecodeTrace.isActive
             && (compiled ? compiledNormEnabled : prefillNormalizationEnabled)
-            && input.shape == [1, 1, 8192] && output.shape == [1, 1, 2048]
-            && weights.shape == [1, 1, 4] && normWeight.shape == [8192]
+            && input.shape == [1, rows, 8192] && output.shape == [1, rows, 2048]
+            && weights.shape == [1, rows, 4] && normWeight.shape == [8192]
             && input.dtype == .bfloat16 && output.dtype == input.dtype
             && normWeight.dtype == input.dtype && weights.dtype == input.dtype
             && epsilon == 1e-6 && Device.defaultDevice().deviceType == .gpu
@@ -615,6 +615,11 @@ enum Qwen4ExpHyperConnectionFusion {
         inputNames: ["x", "active", "uw", "us", "ub", "table"],
         outputNames: ["mixed"],
         source: """
+            if (GROUPED) {
+                x += thread_position_in_grid.y * 8192;
+                active += thread_position_in_grid.y * 256;
+                mixed += thread_position_in_grid.y * 2048;
+            }
             const uint col = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
             const uint k = lane * 8;
@@ -694,10 +699,10 @@ enum Qwen4ExpHyperConnectionFusion {
     // Use the original packed tensors and keep the two QMV lane widths distinct.
     // The BF16 sums must round before accumulating into float, as in MLX.
     private static func decodeWeights(
-        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?
+        _ x: MLXArray, down: Linear, up: Linear, inject: Linear?, rows: Int = 1
     ) -> (QuantizedLinear, QuantizedLinear, QuantizedLinear)? {
         guard enabled, prefillMixEnabled, decodeProjectionEnabled,
-              x.ndim == 3, x.dim(1) == 1, x.dim(0) == 1, x.dim(2) == 8192,
+              x.ndim == 3, x.dim(1) == rows, x.dim(0) == 1, x.dim(2) == 8192,
               x.dtype == .bfloat16,
               Device.defaultDevice().deviceType == .gpu,
               let d = down as? QuantizedLinear, let u = up as? QuantizedLinear,
@@ -735,7 +740,7 @@ enum Qwen4ExpHyperConnectionFusion {
             outputDTypes: [x.dtype, x.dtype], cacheConfiguration: true)
         let mixed = (byteWeights ? vectorUp8 : (useVector ? vectorUp : decodeUpMix))(
             [x, banks[0], u.weight, u.scales, u.biases!, sigmoidTableBF16],
-            template: [("T", x.dtype)], grid: (2048 * 32, 1, 1), threadGroup: (128, 1, 1),
+            template: [("T", x.dtype), ("GROUPED", false)], grid: (2048 * 32, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[1, 1, 2048]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
         return (mixed, banks[1])
     }
@@ -761,6 +766,16 @@ enum Qwen4ExpHyperConnectionFusion {
                      "dw", "ds", "db", "iw", "isc", "ib", "table"],
         outputNames: ["normalized", "next_stream", "activated", "gates"],
         source: """
+            if (GROUPED) {
+                const uint batch = thread_position_in_grid.y;
+                x_in += batch * 8192;
+                pending_output += batch * 2048;
+                pending_weights += batch * 4;
+                normalized += batch * 8192;
+                next_stream += batch * 8192;
+                activated += batch * 256;
+                gates += batch * 4;
+            }
             const uint block = threadgroup_position_in_grid.x;
             const uint tid = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
@@ -840,24 +855,24 @@ enum Qwen4ExpHyperConnectionFusion {
     static func mixPendingDecode(
         input: MLXArray, normWeight: MLXArray, output: MLXArray, weights: MLXArray,
         epsilon: Float, compiled: Bool, down: Linear, up: Linear, inject: Linear?,
-        enabledForTesting: Bool? = nil
+        enabledForTesting: Bool? = nil, rows: Int = 1
     ) -> Qwen4ExpHyperConnectionFusionOutput? {
         guard enabledForTesting ?? pendingBanksEnabled, parallelBanksEnabled, vectorUpEnabled,
               supportsPendingDecode(input: input, normWeight: normWeight, output: output,
-                                    weights: weights, epsilon: epsilon, compiled: compiled),
-              let (d, u, i) = decodeWeights(input, down: down, up: up, inject: inject), d.bits == 4
+                                    weights: weights, rows: rows, epsilon: epsilon, compiled: compiled),
+              let (d, u, i) = decodeWeights(input, down: down, up: up, inject: inject, rows: rows), d.bits == 4
         else { return nil }
         let banks = pendingBanks(
             [input, normWeight, MLXArray(epsilon), output, weights, d.weight, d.scales,
              d.biases!, i.weight, i.scales, i.biases!, sigmoidTableBF16],
-            template: [("T", input.dtype), ("COMPILED_MEAN", compiled)],
-            grid: (68 * 1024, 1, 1), threadGroup: (1024, 1, 1),
-            outputShapes: [input.shape, input.shape, [1, 1, 256], [1, 1, 4]],
+            template: [("T", input.dtype), ("COMPILED_MEAN", compiled), ("GROUPED", rows > 1)],
+            grid: (68 * 1024, rows, 1), threadGroup: (1024, 1, 1),
+            outputShapes: [input.shape, input.shape, [1, rows, 256], [1, rows, 4]],
             outputDTypes: Array(repeating: input.dtype, count: 4), cacheConfiguration: true)
         let mixed = vectorUp(
             [banks[0], banks[2], u.weight, u.scales, u.biases!, sigmoidTableBF16],
-            template: [("T", input.dtype)], grid: (2048 * 32, 1, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[1, 1, 2048]], outputDTypes: [input.dtype], cacheConfiguration: true)[0]
+            template: [("T", input.dtype), ("GROUPED", rows > 1)], grid: (2048 * 32, rows, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[1, rows, 2048]], outputDTypes: [input.dtype], cacheConfiguration: true)[0]
         return Qwen4ExpHyperConnectionFusionOutput(mixed: mixed, injection: banks[3], stream: banks[1])
     }
 

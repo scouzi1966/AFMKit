@@ -165,6 +165,7 @@ enum QwenAffineMoEKernels {
             const uint lane = thread_index_in_simdgroup;
             const uint row = thread_position_in_grid.y;
             const uint slot = thread_position_in_grid.z;
+            if (GROUPED) x += (slot / 8) * 2048;
             const uint base = (ids[slot] * 512 + row) * 256;
             float4 g = 0.0f, u = 0.0f;
             #pragma unroll
@@ -231,6 +232,7 @@ enum QwenAffineMoEKernels {
         let compute: String
         if includeShared {
             compute = """
+                if (GROUPED) shared += thread_position_in_grid.y * 513;
                 if (slot == 8) {
                     #pragma unroll
                     for (uint j = 0; j < ROWS; ++j) {
@@ -252,6 +254,13 @@ enum QwenAffineMoEKernels {
                 const uint lane = thread_index_in_simdgroup;
                 const uint slot = simdgroup_index_in_threadgroup;
                 const uint row = threadgroup_position_in_grid.x * ROWS;
+                if (GROUPED) {
+                    const uint batch = thread_position_in_grid.y;
+                    active += batch * 4096;
+                    ids += batch * 8;
+                    scores += batch * 8;
+                    result += batch * 2048;
+                }
                 threadgroup T values[ROWS * \(includeShared ? 9 : 8)];
                 \(compute)
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -267,13 +276,13 @@ enum QwenAffineMoEKernels {
                 """, header: includeShared ? dotHeader + "\n" + Qwen4SharedDown.projectionHeader : dotHeader)
     }
 
-    static func communityGateUp(_ inputs: [MLXArray]) -> MLXArray {
-        expertGate(inputs, template: [("T", DType.bfloat16)],
-            grid: (32, 512, 8), threadGroup: (32, 2, 1),
-            outputShapes: [[8, 512]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    static func communityGateUp(_ inputs: [MLXArray], count: Int = 1) -> MLXArray {
+        expertGate(inputs, template: [("T", DType.bfloat16), ("GROUPED", count > 1)],
+            grid: (32, 512, 8 * count), threadGroup: (32, 2, 1),
+            outputShapes: [[8 * count, 512]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
-    static func communityDown(_ inputs: [MLXArray], shared: Qwen4SharedDown? = nil) -> MLXArray {
+    static func communityDown(_ inputs: [MLXArray], shared: Qwen4SharedDown? = nil, count: Int = 1) -> MLXArray {
         let threads = shared == nil ? 256 : 288
         var operands = inputs
         if let shared {
@@ -281,9 +290,9 @@ enum QwenAffineMoEKernels {
             operands += [shared.activation, projection.weight, projection.scales, projection.biases!]
         }
         return (shared == nil ? expertDown : combinedDown)(operands,
-            template: [("T", DType.bfloat16), ("SHARED_BITS", shared?.projection.bits ?? 4)],
-            grid: (1024 * threads, 1, 1),
-            threadGroup: (threads, 1, 1), outputShapes: [[1, 1, 2048]],
+            template: [("T", DType.bfloat16), ("SHARED_BITS", shared?.projection.bits ?? 4), ("GROUPED", count > 1)],
+            grid: (1024 * threads, count, 1),
+            threadGroup: (threads, 1, 1), outputShapes: [[1, count, 2048]],
             outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
@@ -802,7 +811,7 @@ enum QwenAffineMoEKernels {
               input.ndim == 3, input.dim(0) == 1, input.dim(2) == gate.inputDims,
               independentRows
                 ? (2...VerifyWidthLinear.maximumAcceleratedWidth).contains(input.dim(1))
-                : input.dim(1) == 1,
+                : input.dim(1) == 1 || (communityDecode && communityShared != nil && (2...8).contains(input.dim(1))),
               !independentRows || gate.groupSize == 32
                   || (allowGroup64Independent && gate.groupSize == 64),
               indices.shape == scores.shape,
@@ -924,13 +933,14 @@ enum QwenAffineMoEKernels {
            gate.scales.dtype == .bfloat16, up.scales.dtype == .bfloat16,
            down.scales.dtype == .bfloat16, gateBiases.dtype == .bfloat16,
            upBiases.dtype == .bfloat16, downBiases.dtype == .bfloat16 {
+            guard communityShared == nil || communityShared?.activation.size == tokenRows * 513 else { return nil }
             let active = communityGateUp([
                 flatInput, gate.weight, gate.scales, gateBiases,
                 up.weight, up.scales, upBiases, flatIndices, sigmoidTableBF16,
-            ])
+            ], count: tokenRows)
             return communityDown([
                 active, down.weight, down.scales, downBiases, flatIndices, flatScores,
-            ], shared: communityShared)
+            ], shared: communityShared, count: tokenRows)
         }
         guard communityShared == nil else { return nil }
 

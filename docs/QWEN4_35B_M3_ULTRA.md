@@ -1,8 +1,53 @@
 # Qwen4-35B-A3B community MLX decode on M3 Ultra
 
+## Sharing work across requests during decode
+
+`AFM_QWEN4_GROUPED_ROWS=1` is an experimental opt-in for the interleaved
+decoder. With two to eight compatible text requests, each Metal projection
+can read a tile of quantized weights once for several independent input
+vectors. Compatible blocks keep those rows together for residual mixing,
+routing and expert execution. Each request still chooses its own experts
+and retains its own convolution, recurrent state, positions, sparse selection
+and attention cache. The first layer, PLE and unsupported blocks keep the
+per-request path. The single-row kernels specialize away the row offsets.
+
+Use a dedicated server process with the community 4-bit checkpoint. These
+are the complete settings used for the standard streaming test. Restart
+the server to change settings. Leave `AFM_QWEN4_GROUPED_ROWS` unset to
+disable the new path. There is no change to CLI defaults.
+
+```sh
+export AFM_QWEN4_DIRECT_PREFILL=1 AFM_QWEN4_PIPELINE=1
+export AFM_QWEN4_PREFILL_HEAD_TILE=1 AFM_QWEN4_WIDE_SELECTION=1
+export AFM_QWEN4_INTERLEAVED_DECODE=1 AFM_QWEN4_LEAN_EXPERTS=1
+export AFM_QWEN4_PLAN_CACHE=1 MLX_BFS_MAX_WIDTH=128
+export AFM_QWEN4_BOUND_PREFILL=1 AFM_QWEN4_SHARE_HEAD=1
+export AFM_QWEN4_GROUPED_ROWS=1
+unset AFM_QWEN4_BURST
+afm mlx -m "$MODEL_PATH" --no-think --disable-prefix-caching --concurrent 8
+```
+
+Set `MODEL_PATH` to the local snapshot before running the example. Keep
+the standard scheduling policy for interactive streams. To prioritize
+whole-batch completion, set `AFM_QWEN4_BURST=1` before launch. With burst
+collection enabled and prefill bounded, turning grouping on raised median
+aggregate output at 4K from 95.01 to 98.74, 102.73 to 111.21 and 105.55 to
+117.75 tokens/s for two, four and eight clients respectively. These are
+three-trial medians on the same M3 Ultra binary with 256 output tokens
+per request, including prefill and queueing.
+
+Setting `AFM_QWEN4_BOUND_PREFILL=0` with burst collection enabled let the
+eight-client 4K batch reach 119.34 tokens/s. It also raised peak measured
+server footprint at 128K and eight clients from 70.0 to 76.1 GiB. Earlier
+clients can wait a long time between their first and second tokens while
+later prompts run. For example, at 4K and four clients the median stream
+rate was 72.33 tokens/s with standard scheduling and 46.01 with unbounded
+burst collection. These results apply to the tested request pattern and
+checkpoint. They do not establish speedups for MTP, vision or other quants.
+
 ## Bounding queued work and sharing vocabulary weight reads
 
-The latest M3 Ultra experiment adds two independent opt-ins to the settings
+The preceding M3 Ultra experiment added two independent opt-ins to the settings
 in the next two sections. Both are disabled by default. Set these before
 launching the dedicated server and restart to change them.
 

@@ -239,6 +239,25 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             let composed = expected + factor * sharedDown(sharedX.reshaped(1, 1, 512))
             XCTAssertTrue(arrayEqual(fused, composed).item(Bool.self), "combined down at frequency \(f)")
         }
+        // Deliberately route the same experts in a different order for each request.
+        let x = MLXRandom.normal([8, 2048]).asType(.bfloat16)
+        let routes = MLXArray((0..<64).map { UInt32(($0 + $0 / 8) % 8) })
+        let rowScores = MLXRandom.uniform(0..<1, [64]).asType(.bfloat16)
+        let extra = MLXRandom.normal([8, 513]).asType(.bfloat16)
+        func experts(_ range: Range<Int>) -> MLXArray {
+            let slots = (range.lowerBound * 8)..<(range.upperBound * 8)
+            let inputs = [x[range].reshaped(-1)] + gate + up
+                + [routes[slots], QwenAffineMoEKernels.sigmoidTableBF16]
+            let active = QwenAffineMoEKernels.communityGateUp(inputs, count: range.count)
+            let shared = Qwen4SharedDown(activation: extra[range].reshaped(-1), projection: sharedDown)
+            return QwenAffineMoEKernels.communityDown(
+                [active] + down + [routes[slots], rowScores[slots]], shared: shared, count: range.count)
+        }
+        let isolated = (0..<8).map { experts($0..<($0 + 1)) }
+        for count in 2...8 {
+            let reference = concatenated(Array(isolated.prefix(count)), axis: 1)
+            XCTAssertTrue(arrayEqual(experts(0..<count), reference).item(Bool.self))
+        }
     }
 
     func testCommunitySharedExpertMatchesComposedMLX() throws {
@@ -311,6 +330,65 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             let actual = try XCTUnwrap(Qwen4RegisterRouter.call(logits: logits, topK: 8))
             XCTAssertTrue(arrayEqual(actual.indices, expected.indices).item(Bool.self), "seed \(seed)")
             XCTAssertTrue(arrayEqual(actual.scores, expected.scores).item(Bool.self), "seed \(seed)")
+        }
+    }
+
+    func testGroupedDeltaProjectionsPreserveEverySingletonValue() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for (n, k) in [(32, 2048), (512, 2048), (640, 2048), (8192, 2048), (4096, 2048), (2048, 4096)] {
+            let layer = QuantizedLinear(weight: MLXRandom.normal([n, k]).asType(.bfloat16),
+                                        bias: nil, groupSize: 64, bits: 4)
+            let inputs = (0..<8).map { _ in MLXRandom.normal([1, 1, k]).asType(.bfloat16) }
+            let isolated = inputs.map { layer($0) }
+            eval(isolated)
+            for count in 2...8 {
+                let x = concatenated(Array(inputs.prefix(count)), axis: 1)
+                let actual = try XCTUnwrap(Qwen4ExpModel.projectColumns(x, layer: layer, columns: n))
+                let expected = concatenated(Array(isolated.prefix(count)), axis: 1)
+                XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "width \(count), shape \(n)x\(k)")
+            }
+            XCTAssertNil(Qwen4ExpModel.projectColumns(inputs[0], layer: layer, columns: n))
+            let pair = concatenated(Array(inputs.prefix(2)), axis: 1)
+            XCTAssertNil(Qwen4ExpModel.projectColumns(pair, layer: layer, columns: n + 1))
+            XCTAssertNil(Qwen4ExpModel.projectColumns(pair.asType(.float32), layer: layer, columns: n))
+        }
+    }
+
+    func testGroupedResidualAndExpertRowsMatchSeparateDispatches() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        func projection(_ n: Int, _ k: Int) -> QuantizedLinear {
+            QuantizedLinear(weight: (MLXRandom.normal([n, k]) / Float(64)).asType(.bfloat16),
+                            bias: nil, groupSize: 64, bits: 4)
+        }
+        let down = projection(256, 8192), up = projection(8192, 256), inject = projection(4, 8192)
+        let norm = MLXRandom.normal([8192]).asType(.bfloat16)
+        let input = MLXRandom.normal([1, 8, 8192]).asType(.bfloat16)
+        let output = MLXRandom.normal([1, 8, 2048]).asType(.bfloat16)
+        let weights = MLXRandom.normal([1, 8, 4]).asType(.bfloat16)
+        let router = Linear(weight: MLXRandom.normal([256, 2048]).asType(.bfloat16))
+        let g = projection(512, 2048), u = projection(512, 2048)
+        let d = projection(2048, 512), score = projection(1, 2048)
+        func run(_ range: Range<Int>) throws -> [MLXArray] {
+            let count = range.count
+            let result = try XCTUnwrap(Qwen4ExpHyperConnectionFusion.mixPendingDecode(
+                input: input[0..., range], normWeight: norm, output: output[0..., range],
+                weights: weights[0..., range], epsilon: 1e-6, compiled: false, down: down, up: up,
+                inject: inject, enabledForTesting: true, rows: count))
+            let logits = try XCTUnwrap(Qwen4RouterProjection.call(result.mixed, router, rows: count))
+            let route = try XCTUnwrap(Qwen4RegisterRouter.call(logits: logits, topK: 8, rows: count))
+            let shared = try XCTUnwrap(Qwen4SharedDecode.prepare(
+                result.mixed, gate: g, up: u, down: d, score: score, rows: count))
+            return [result.mixed, result.injection, result.stream, logits, route.indices,
+                    route.scores, shared.activation.reshaped(1, count, 513)]
+        }
+        let isolated = try (0..<8).map { try run($0..<($0 + 1)) }
+        for count in 2...8 {
+            let actual = try run(0..<count)
+            for stage in actual.indices {
+                let expected = concatenated(isolated.prefix(count).map { $0[stage] }, axis: 1)
+                XCTAssertTrue(arrayEqual(actual[stage], expected).item(Bool.self),
+                              "stage \(stage), width \(count)")
+            }
         }
     }
 

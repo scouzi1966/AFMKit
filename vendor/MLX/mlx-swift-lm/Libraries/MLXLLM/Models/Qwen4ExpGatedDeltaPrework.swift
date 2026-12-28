@@ -312,7 +312,7 @@ enum Qwen4ExpGatedDeltaPrework {
 }
 
 extension Qwen4ExpGatedDeltaPrework {
-    private static let fusedStepEnabled =
+    static let fusedStepEnabled =
         ProcessInfo.processInfo.environment["AFM_QWEN4_FUSED_RECURRENCE"] != "0"
 
     // Decode scheduling inspired by ddalcu/mlx-serve (MIT), decode_k1.metal.

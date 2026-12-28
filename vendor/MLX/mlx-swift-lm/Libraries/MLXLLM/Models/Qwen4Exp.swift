@@ -3627,6 +3627,54 @@ private final class Qwen4ExpGatedDeltaNet: Module {
     // bounded model-owned table retains functions, not request cache objects.
     private var compiledBatchDecodes: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
 
+    // Check immutable checkpoint geometry once, after model loading. Every
+    // mutable state is still supplied separately for the current set of rows.
+    lazy var supportsGroupedDecode: Bool = {
+        guard Self.compileDecode, communityDecode, Qwen4ExpGatedDeltaPrework.enabled,
+              Qwen4ExpGatedDeltaPrework.fusedStepEnabled, Qwen4ExpGatedNormFusion.enabled,
+              keyHeads == 16, valueHeads == 32, keyHeadDim == 128, valueHeadDim == 128,
+              convKernel == 4, conv1d.weight.shape == [8192, 4, 1],
+              aLog.shape == [32], dtBias.shape == [32], norm.weight.shape == [128],
+              [aLog, dtBias, norm.weight, conv1d.weight].allSatisfy({ $0.dtype == .bfloat16 })
+        else { return false }
+        return Qwen4ExpModel.supportsColumns(inProjQKV, 2048, 8192)
+            && Qwen4ExpModel.supportsColumns(inProjZ, 2048, 4096)
+            && Qwen4ExpModel.supportsColumns(inProjA, 2048, 32)
+            && Qwen4ExpModel.supportsColumns(inProjB, 2048, 32)
+            && Qwen4ExpModel.supportsColumns(outProj, 4096, 2048)
+    }()
+
+    // The middle dimension holds independent requests, never a time axis.
+    // Only the projections and normalization consume the packed tensor.
+    func groupedDecode(_ x: MLXArray, args: [MLXArray]) -> (MLXArray, [MLXArray])? {
+        let count = x.dim(1)
+        guard let qkv = Qwen4ExpModel.projectColumns(x, layer: inProjQKV, columns: 8192),
+              let z = Qwen4ExpModel.projectColumns(x, layer: inProjZ, columns: 4096),
+              let a = Qwen4ExpModel.projectColumns(x, layer: inProjA, columns: 32),
+              let b = Qwen4ExpModel.projectColumns(x, layer: inProjB, columns: 32)
+        else { return nil }
+        var updates = [MLXArray]()
+        var outputs = [MLXArray]()
+        for i in 0..<count {
+            let range = i..<(i + 1)
+            guard let step = Qwen4ExpGatedDeltaPrework.decodeStep(
+                projected: qkv[0..., range], prior: args[2 * i + 3],
+                convolutionWeight: conv1d.weight,
+                projectedA: a[0..., range], projectedB: b[0..., range],
+                aLog: aLog, dtBias: dtBias, state: args[2 * i + 4])
+            else { return nil }
+            updates.append(step.convolution)
+            updates.append(step.state)
+            outputs.append(step.output)
+        }
+        let gate = z.reshaped(1, count, 32, 128)
+        let normalized = norm(concatenated(outputs, axis: 1), gate: gate)
+        guard let result = Qwen4ExpModel.projectColumns(
+            normalized.reshaped(1, count, 4096), layer: outProj, columns: 2048)
+        else { return nil }
+        return (result, updates)
+    }
+
     private func makeCompiledDecode() -> @Sendable ([MLXArray]) -> [MLXArray] {
         let body: ([MLXArray]) -> [MLXArray] = { [unowned self] arguments in
             CompiledDecodeTrace.withActive {
@@ -4246,6 +4294,10 @@ enum Qwen4SharedDecode {
         outputNames: ["active"],
         source: """
             const uint lane = thread_index_in_simdgroup;
+            if (GROUPED) {
+                x += thread_position_in_grid.y * 2048;
+                active += thread_position_in_grid.y * 513;
+            }
             const uint sg = simdgroup_index_in_threadgroup;
             const uint row = threadgroup_position_in_grid.x;
             threadgroup T pair[2];
@@ -4292,8 +4344,8 @@ enum Qwen4SharedDecode {
     }
 
     static func prepare(_ x: MLXArray, gate: Linear, up: Linear, down: Linear, score: Linear,
-                        parallelForTesting: Bool? = nil) -> Qwen4SharedDown? {
-        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+                        parallelForTesting: Bool? = nil, rows: Int = 1) -> Qwen4SharedDown? {
+        guard enabled, (1...8).contains(rows), x.shape == [1, rows, 2048], x.dtype == .bfloat16,
               Device.defaultDevice().deviceType == .gpu,
               let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
               let d = down as? QuantizedLinear, let s = score as? QuantizedLinear
@@ -4312,13 +4364,14 @@ enum Qwen4SharedDecode {
         // The last element holds the scalar sigmoid gate. Leave the
         // routed sum independent until both branches have finished.
         let parallel = parallelForTesting ?? parallelEnabled
+        guard parallel || rows == 1 else { return nil }
         let threads = parallel ? 64 : 32
         let a = (parallel ? parallelGateUp : gateUp)(
             [x, g.weight, g.scales, g.biases!, u.weight, u.scales, u.biases!,
              s.weight, s.scales, s.biases!, Qwen4ExpHyperConnectionFusion.sigmoidTableBF16],
-            template: [("T", x.dtype), ("SHARED_BITS", d.bits)],
-            grid: (513 * threads, 1, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [[513]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+            template: [("T", x.dtype), ("SHARED_BITS", d.bits), ("GROUPED", rows > 1)],
+            grid: (513 * threads, rows, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[513 * rows]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
         return Qwen4SharedDown(activation: a, projection: d)
     }
 }
@@ -4399,6 +4452,10 @@ enum Qwen4RouterProjection {
         source: """
             const uint lane = thread_index_in_simdgroup;
             const uint row = thread_position_in_grid.x / 32;
+            if (GROUPED) {
+                input += thread_position_in_grid.y * 2048;
+                result += thread_position_in_grid.y * 256;
+            }
             using Vec = metal::vec<T, 4>;
             const device Vec* x = (const device Vec*)input;
             const device Vec* w = (const device Vec*)matrix + 512 * row;
@@ -4416,16 +4473,17 @@ enum Qwen4RouterProjection {
         """)
 
     static func call(
-        _ x: MLXArray, _ gate: Linear, vectorForTesting: Bool? = nil
+        _ x: MLXArray, _ gate: Linear, vectorForTesting: Bool? = nil, rows: Int = 1
     ) -> MLXArray? {
-        guard enabled, x.shape == [1, 1, 2048], x.dtype == .bfloat16,
+        guard enabled, (1...8).contains(rows), rows == 1 || (vectorForTesting ?? vectorEnabled),
+              x.shape == [1, rows, 2048], x.dtype == .bfloat16,
               type(of: gate) == Linear.self, gate.bias == nil,
               gate.weight.dtype == .bfloat16, gate.weight.shape == [256, 2048],
               Device.defaultDevice().deviceType == .gpu else { return nil }
         let kernel = (vectorForTesting ?? vectorEnabled) ? vectorProjection : projection
-        return kernel([x, gate.weight], template: [("T", x.dtype)],
-            grid: (256 * 32, 1, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[1, 1, 256]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+        return kernel([x, gate.weight], template: [("T", x.dtype), ("GROUPED", rows > 1)],
+            grid: (256 * 32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 256]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
     }
 }
 
@@ -4438,6 +4496,11 @@ enum Qwen4RegisterRouter {
         name: "qwen4_register_router", inputNames: ["logits"], outputNames: ["indices", "scores"],
         source: """
             const uint lane = thread_index_in_simdgroup;
+            if (GROUPED) {
+                logits += thread_position_in_grid.y * 256;
+                indices += thread_position_in_grid.y * 8;
+                scores += thread_position_in_grid.y * 8;
+            }
             float values[8];
             uint keys[8];
             float best = -INFINITY;
@@ -4488,13 +4551,13 @@ enum Qwen4RegisterRouter {
             }
         """)
 
-    static func call(logits: MLXArray, topK: Int) -> (indices: MLXArray, scores: MLXArray)? {
-        guard enabled, topK == 8, logits.shape == [1, 1, 256],
+    static func call(logits: MLXArray, topK: Int, rows: Int = 1) -> (indices: MLXArray, scores: MLXArray)? {
+        guard enabled, topK == 8, (1...8).contains(rows), logits.shape == [1, rows, 256],
               logits.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu
         else { return nil }
-        let out = registerRouter([logits], template: [("T", logits.dtype)],
-            grid: (32, 1, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[1, 1, 8], [1, 1, 8]], outputDTypes: [.uint32, logits.dtype],
+        let out = registerRouter([logits], template: [("T", logits.dtype), ("GROUPED", rows > 1)],
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 8], [1, rows, 8]], outputDTypes: [.uint32, logits.dtype],
             cacheConfiguration: true)
         return (out[0], out[1])
     }
@@ -4590,6 +4653,18 @@ private final class Qwen4ExpSparseMoE: Module, UnaryLayer {
             ("route_scores", scores), ("routed_output", routed),
             ("shared_gate", sharedGate), ("shared_body", sharedBody),
             ("shared_output", shared), ("moe_output", routed + shared)]
+    }
+
+    func groupedExperts(_ x: MLXArray) -> MLXArray? {
+        let rows = x.dim(1)
+        guard normalize, Self.combinedDownEnabled,
+              let logits = Qwen4RouterProjection.call(x, gate, rows: rows),
+              let route = Qwen4RegisterRouter.call(logits: logits, topK: topK, rows: rows),
+              let shared = Qwen4SharedDecode.prepare(x, gate: sharedExpert.gateProj,
+                up: sharedExpert.upProj, down: sharedExpert.downProj, score: sharedExpertGate, rows: rows)
+        else { return nil }
+        return switchMLP.qwenAffineDecode(x, indices: route.indices, scores: route.scores,
+            communityDecode: true, communityShared: shared)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -6617,6 +6692,135 @@ final class Qwen4ExpDecoderLayer: Module {
         )
     }
 
+    // The first layer and PLE run independently. Only ordinary community
+    // Q4 blocks with the measured shapes may enter a shared trace.
+    fileprivate lazy var supportsGroupedRows: Bool = {
+        guard Self.compileLayerTailDecode, ple == nil else { return false }
+        if let linearAttention { return linearAttention.supportsGroupedDecode }
+        guard let a = selfAttention, a.heads == 16, a.kvHeads == 2, a.headDim == 256
+        else { return false }
+        return Qwen4ExpModel.supportsColumns(a.qProj, 2048, 8192)
+            && Qwen4ExpModel.supportsColumns(a.kProj, 2048, 512)
+            && Qwen4ExpModel.supportsColumns(a.vProj, 2048, 512)
+            && Qwen4ExpModel.supportsColumns(a.indexer.indexQKProj, 2048, 640)
+            && Qwen4ExpModel.supportsColumns(a.oProj, 4096, 2048)
+    }()
+
+    private func mixRows(_ block: Qwen4ExpGatedResidual, _ output: MLXArray, _ residual: MLXArray,
+                         _ weights: MLXArray, compiled: Bool) -> [MLXArray] {
+        let count = output.dim(1)
+        if let fused = Qwen4ExpHyperConnectionFusion.mixPendingDecode(
+            input: residual, normWeight: block.hcNorm.weight, output: output, weights: weights,
+            epsilon: block.hcNorm.eps, compiled: compiled, down: block.inputMixWeightDown,
+            up: block.inputMixWeightUp, inject: block.blockInjectWeight, rows: count) {
+            return [fused.mixed, fused.stream, fused.injection]
+        }
+        let reads = (0..<count).map { i in
+            let range = i..<(i + 1)
+            return block.mixAfterInjection(output: output[0..., range],
+                residual: residual[0..., range], weights: weights[0..., range], compiledDecode: compiled)
+        }
+        return [concatenated(reads.map { $0.0 }, axis: 1), concatenated(reads.map { $0.1 }, axis: 1),
+                concatenated(reads.map { $0.2 }, axis: 1)]
+    }
+
+    private func sharedTail(_ attended: MLXArray, _ residual: MLXArray, _ weights: MLXArray) -> [MLXArray] {
+        let mixed = mixRows(mlpHyperConnection, attended, residual, weights, compiled: true)
+        let experts = mlp.groupedExperts(mixed[0]) ?? concatenated((0..<attended.dim(1)).map { i in
+            mlp(mixed[0][0..., i..<(i + 1)], verificationPolicy: nil)
+        }, axis: 1)
+        return [experts, mixed[1], mixed[2]]
+    }
+
+    // Trace inputs and results use the same order. The first three arrays
+    // contain the pending output, residual and injection for all rows. The
+    // remaining pairs contain one convolution and one recurrent state per row.
+    // Returning just the input signals an unsupported graph before any cache
+    // has changed. Neither compiled function captures a request or a cache.
+    private lazy var sharedTrace: @Sendable ([MLXArray]) -> [MLXArray] = {
+        mlp.switchMLP.prepareQwenAffineDecode()
+        _ = Qwen4ExpHyperConnectionFusion.sigmoidTableBF16
+        let body: ([MLXArray]) -> [MLXArray] = { [unowned self] args in
+            let reads = self.mixRows(self.attentionHyperConnection, args[0], args[1], args[2], compiled: false)
+            return CompiledDecodeTrace.withActive {
+                guard let (output, updates) = self.linearAttention?.groupedDecode(reads[0], args: args)
+                else { return [args[0]] }
+                return self.sharedTail(output, reads[1], reads[2]) + updates
+            }
+        }
+        return compile(shapeless: false, body)
+    }()
+
+    private lazy var sharedAttentionStart: @Sendable ([MLXArray]) -> [MLXArray] = {
+        _ = Qwen4ExpHyperConnectionFusion.sigmoidTableBF16
+        let body: ([MLXArray]) -> [MLXArray] = { [unowned self] args in
+            let reads = self.mixRows(self.attentionHyperConnection, args[0], args[1], args[2], compiled: false)
+            let x = reads[0]
+            guard let a = self.selfAttention,
+                  let q = Qwen4ExpModel.projectColumns(x, layer: a.qProj, columns: 8192),
+                  let k = Qwen4ExpModel.projectColumns(x, layer: a.kProj, columns: 512),
+                  let v = Qwen4ExpModel.projectColumns(x, layer: a.vProj, columns: 512),
+                  let index = Qwen4ExpModel.projectColumns(x, layer: a.indexer.indexQKProj, columns: 640)
+            else { return [args[0]] }
+            return reads + [q, k, v, index]
+        }
+        return compile(shapeless: false, body)
+    }()
+
+    private lazy var sharedAttentionEnd: @Sendable ([MLXArray]) -> [MLXArray] = {
+        mlp.switchMLP.prepareQwenAffineDecode()
+        let body: ([MLXArray]) -> [MLXArray] = { [unowned self] args in
+            CompiledDecodeTrace.withActive {
+                // Attention has already updated each row's KV. A fallback here
+                // must finish the projection without running attention again.
+                let layer = self.selfAttention!.oProj
+                let projected = Qwen4ExpModel.projectColumns(args[0], layer: layer, columns: 2048)
+                    ?? concatenated((0..<args[0].dim(1)).map { i in
+                        layer(args[0][0..., i..<(i + 1)])
+                    }, axis: 1)
+                return self.sharedTail(projected, args[1], args[2])
+            }
+        }
+        return compile(shapeless: false, body)
+    }()
+
+    fileprivate func sharedRows(_ args: [MLXArray], caches: [KVCache], angles: [MLXArray?],
+                    positions: [Qwen4ExpQSAPositionTables?]) -> [MLXArray]? {
+        guard args[0].dtype == .bfloat16, args[0].shape == [1, caches.count, 2048],
+              args[1].shape == [1, caches.count, 8192], args[2].shape == [1, caches.count, 4],
+              args[1].dtype == .bfloat16, args[2].dtype == .bfloat16 else { return nil }
+        if let attention = selfAttention {
+            let v = sharedAttentionStart(args)
+            guard v.count == 7 else { return nil }
+            let attended = caches.indices.map { i in
+                let range = i..<(i + 1)
+                let projections = Qwen4ExpAttention.ProjectionRows(
+                    query: v[3][0..., range], key: v[4][0..., range],
+                    value: v[5][0..., range], index: v[6][0..., range],
+                    normalizedQuery: nil, normalizedKey: nil)
+                return attention(v[0][0..., range], mask: .none, positionIDs: nil, cache: caches[i],
+                    fusedQKAngles: angles[i], projected: projections, deferOutputProjection: true,
+                    qsaPositionTables: positions[i])
+            }
+            return sharedAttentionEnd([concatenated(attended, axis: 1), v[1], v[2]])
+        }
+        var inputs = args
+        let rows = caches.compactMap { $0 as? Qwen4ExpLayerCache }
+        guard rows.count == caches.count else { return nil }
+        for row in rows {
+            guard let c = row[0], let h = row[1], c.shape == [1, 3, 8192], c.dtype == .bfloat16,
+                  h.shape == [1, 32, 128, 128], h.dtype == .float32 else { return nil }
+            inputs += [c, h]
+        }
+        let outputs = sharedTrace(inputs)
+        guard outputs.count == inputs.count else { return nil }
+        for i in rows.indices {
+            rows[i][0] = outputs[2 * i + 3]
+            rows[i][1] = outputs[2 * i + 4]
+        }
+        return Array(outputs.prefix(3))
+    }
+
     func materializeFinalInjection(
         _ pending: Qwen4ExpPendingHyperConnectionWrite,
         verificationPolicy: MTPVerificationPolicy? = nil
@@ -6917,10 +7121,12 @@ private final class Qwen4ExpModelInner: Module {
         return hidden
     }
 
-    /// Submit independent rows together every two layers. Unlike a dense
-    /// forward, each projection, recurrent state and QSA selection still has
-    /// batch size one. In particular, wide QMV can change the
-    /// single-row vocabulary reduction order and greedy choices.
+    private static let groupRows =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_GROUPED_ROWS"] == "1"
+
+    /// Submit every two layers. The optional packed path carries the pending
+    /// stream between compatible layers, retaining singleton reduction order.
+    /// Recurrent updates, sparse selection and attention histories stay local.
     func interleavedDecode(_ tokens: [Int], caches: [[KVCache]]) -> [MLXArray]? {
         guard Self.deferInterLayerHyperConnectionWriteDecode, (2...8).contains(tokens.count),
               let attentionIndex = layers.firstIndex(where: { !$0.isLinear }),
@@ -6962,7 +7168,32 @@ private final class Qwen4ExpModelInner: Module {
             Self.shareDecodeQSAPositions ? Qwen4ExpQSAPositionTables(rope: fusedQKRoPE) : nil
         }
         var pending = [Qwen4ExpPendingHyperConnectionWrite]()
+        var grouped: [MLXArray]?
+        func unpack(_ values: [MLXArray]) -> [Qwen4ExpPendingHyperConnectionWrite] {
+            tokens.indices.map { row in
+                let range = row..<(row + 1)
+                return .init(output: values[0][0..., range], residual: values[1][0..., range],
+                             weights: values[2][0..., range])
+            }
+        }
         for (index, layer) in layers.enumerated() {
+            let submit = index + 1 < layers.count && (index + 1).isMultiple(of: 2)
+            if Self.groupRows, index > 0, layer.supportsGroupedRows {
+                let inputs = grouped ?? [concatenated(pending.map { $0.output }, axis: 1),
+                    concatenated(pending.map { $0.residual }, axis: 1),
+                    concatenated(pending.map { $0.weights }, axis: 1)]
+                if let next = layer.sharedRows(inputs, caches: caches.map({ $0[index] }),
+                                               angles: angles, positions: positions) {
+                    grouped = next
+                    if submit { asyncEval(next) }
+                    continue
+                }
+            }
+            if let values = grouped {
+                pending = unpack(values)
+                hidden = pending.map { $0.residual }
+                grouped = nil
+            }
             var next = [Qwen4ExpPendingHyperConnectionWrite]()
             next.reserveCapacity(tokens.count)
             for row in tokens.indices {
@@ -6975,10 +7206,9 @@ private final class Qwen4ExpModelInner: Module {
                 next.append(step.pending)
             }
             pending = next
-            if index + 1 < layers.count && (index + 1).isMultiple(of: 2) {
-                asyncEval(pending.flatMap { [$0.output, $0.residual, $0.weights] })
-            }
+            if submit { asyncEval(pending.flatMap { [$0.output, $0.residual, $0.weights] }) }
         }
+        if let grouped { pending = unpack(grouped) }
         return pending.map {
             hyperConnectionMixer.combineAfterInjection(
                 output: $0.output, residual: $0.residual, weights: $0.weights)
@@ -7848,32 +8078,32 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
     // lane mapping and reduction order from MLX quantized.h (MIT).
     private static let shareHead =
         ProcessInfo.processInfo.environment["AFM_QWEN4_SHARE_HEAD"] == "1"
-    private static let groupedHead = MLXFast.metalKernel(
-        name: "q4_grouped_head",
+    private static let groupedProjection = MLXFast.metalKernel(
+        name: "q4_grouped_projection",
         inputNames: ["x", "w", "scales", "biases"], outputNames: ["out"],
         source: """
             const uint lane = thread_index_in_simdgroup;
             const uint row = (thread_position_in_grid.x / 32) * 2;
             const device ushort* packed = (const device ushort*)w;
             float acc[2][B] = {};
-            for (uint k = lane * 16; k < 2048; k += 512) {
+            for (uint k = lane * 16; k < K; k += 512) {
                 #pragma unroll
                 for (uint v = 0; v < B; v++) {
                     float sum = 0, dot[2] = {};
                     #pragma unroll
                     for (uint j = 0; j < 16; j += 4) {
-                        uint p = 2048*v+k+j;
+                        uint p = K*v+k+j;
                         sum += x[p]+x[p+1]+x[p+2]+x[p+3];
                         #pragma unroll
                         for (uint r = 0; r < 2; r++) {
-                            ushort a = packed[(row+r)*512 + (k+j)/4];
+                            ushort a = packed[(row+r)*(K/4) + (k+j)/4];
                             dot[r] += float(x[p]) * (a & 15) + (float(x[p+1])/16.0f) * (a & 240)
                                 + (float(x[p+2])/256.0f) * (a & 3840) + (float(x[p+3])/4096.0f) * (a & 61440);
                         }
                     }
                     #pragma unroll
                     for (uint r = 0; r < 2; r++) {
-                        uint g = (row+r)*32+k/64;
+                        uint g = (row+r)*(K/64)+k/64;
                         acc[r][v] += float(scales[g])*dot[r] + sum*float(biases[g]);
                     }
                 }
@@ -7881,27 +8111,40 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
             for (uint r = 0; r < 2; r++) {
                 for (uint v = 0; v < B; v++) {
                     float value = simd_sum(acc[r][v]);
-                    if (lane == 0) out[v*248320+row+r] = T(value);
+                    if (lane == 0) out[v*N+row+r] = T(value);
                 }
             }
         """)
 
+    fileprivate static func supportsColumns(_ layer: Linear, _ k: Int, _ n: Int) -> Bool {
+        guard (k == 2048 && [32, 512, 640, 4096, 8192, 248320].contains(n))
+                || (k == 4096 && n == 2048),
+              let q = layer as? QuantizedLinear, type(of: q) == QuantizedLinear.self,
+              q.mode == .affine, q.bits == 4, q.groupSize == 64, q.bias == nil,
+              q.weight.dtype == .uint32, q.weight.shape == [n, k / 8],
+              q.scales.dtype == .bfloat16, q.scales.shape == [n, k / 64],
+              let biases = q.biases, biases.dtype == .bfloat16, biases.shape == q.scales.shape
+        else { return false }
+        return true
+    }
+
+    static func projectColumns(_ x: MLXArray, layer: Linear, columns n: Int) -> MLXArray? {
+        guard x.ndim == 3, x.dim(0) == 1, (2...8).contains(x.dim(1)), x.dtype == .bfloat16,
+              supportsColumns(layer, x.dim(2), n),
+              let layer = layer as? QuantizedLinear, let biases = layer.biases
+        else { return nil }
+        return groupedProjection([x, layer.weight, layer.scales, biases],
+            template: [("T", x.dtype), ("B", x.dim(1)), ("K", x.dim(2)), ("N", n)],
+            grid: (n * 16, 1, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[1, x.dim(1), n]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
+    }
+
     static func projectRows(_ hidden: [MLXArray], head: Linear) -> [MLXArray]? {
         guard (2...8).contains(hidden.count),
               hidden.allSatisfy({ $0.shape == [1, 1, 2048] && $0.dtype == .bfloat16 }),
-              let layer = head as? QuantizedLinear,
-              type(of: layer) == QuantizedLinear.self, layer.mode == .affine,
-              layer.bits == 4, layer.groupSize == 64, layer.bias == nil,
-              layer.weight.dtype == .uint32, layer.weight.shape == [248320, 256],
-              layer.scales.dtype == .bfloat16, layer.scales.shape == [248320, 32],
-              let biases = layer.biases, biases.dtype == .bfloat16, biases.shape == layer.scales.shape
+              let y = projectColumns(concatenated(hidden, axis: 1), layer: head, columns: 248320)
         else { return nil }
-        let x = concatenated(hidden, axis: 0)
-        let y = groupedHead([x, layer.weight, layer.scales, biases],
-            template: [("T", x.dtype), ("B", hidden.count)],
-            grid: (248320 * 16, 1, 1), threadGroup: (64, 1, 1),
-            outputShapes: [[hidden.count, 248320]], outputDTypes: [x.dtype], cacheConfiguration: true)[0]
-        return hidden.indices.map { y[$0, 0...] }
+        return hidden.indices.map { y[0, $0, 0...] }
     }
 
     package var supportsInterleavedRows: Bool {
