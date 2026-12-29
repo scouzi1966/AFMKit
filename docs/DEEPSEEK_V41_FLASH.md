@@ -151,6 +151,30 @@ greedy trials at 4K rose from 32.46 to 33.13 tokens/s. All nine response
 hashes including warmups matched the control. Check output equality again
 when changing the checkpoint, hardware or MLX revision.
 
+### Paired expert projections on Flash 1214
+
+Set `AFM_V41_PAIRED_DECODE=1` before launching a dedicated server to
+test the gate and up projections in one Metal dispatch. Each SIMD group
+reuses a single activation for four channels in both MXFP4 banks. The
+kernel follows MLX's 16-input lane reduction and rounds each result to
+BF16 before the existing routed activation. The option is off by default.
+It requires one BF16 row, six routed experts and a target loaded without
+a draft. The existing multi-token, draft and CPU paths are unchanged.
+
+On a 512 GiB M3 Ultra with the 1214 weights, the grouped-output setting
+above and 512 generated tokens per timed request, toggling the new switch
+in the same binary gave these medians.
+
+| Input and sampling | Trials | Off, decode tokens/s | On, decode tokens/s |
+| --- | ---: | ---: | ---: |
+| 4,096 mixed | 3 | 32.95 | 33.26 |
+| 4,096 greedy | 2 | 33.09 | 33.32 |
+| 32,256 mixed | 2 | 31.89 | 32.12 |
+
+All seven timed responses and three warmups matched the control by hash.
+Both runs passed 19 answer and retrieval checks. These small gains apply
+to this configuration. Test other checkpoints before enabling it.
+
 ### M3 Ultra throughput experiment
 
 Use a development binary built against this checkout. This configuration

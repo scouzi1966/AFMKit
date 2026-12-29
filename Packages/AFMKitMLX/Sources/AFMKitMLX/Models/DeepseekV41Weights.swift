@@ -295,6 +295,7 @@ final class V41Weights {
     private let tiled: [String: V41DenseTile]
     private let experts: [[Projection]]
     private let groupedOutput: Bool
+    private let pairedDecode: Bool
 
     struct Projection {
         let weight: MLXArray
@@ -312,6 +313,7 @@ final class V41Weights {
 
     init(directory: URL, layout: AFMDeepseekV41Layout, draft: Bool = false) throws {
         self.layout = layout
+        self.pairedDecode = !draft && ProcessInfo.processInfo.environment["AFM_V41_PAIRED_DECODE"] == "1"
         self.groupedOutput = !draft && ProcessInfo.processInfo.environment["AFM_V41_GROUPED_OUTPUT"] == "1"
         let index = try V41ShardIndex(directory: directory, draft: draft)
         let denseNames = try index.validate(layout: layout, draft: draft)
@@ -694,6 +696,13 @@ final class V41Weights {
             let gate = projections[0], up = projections[2]
             let pair = small(inputs, weight: gate.weight, scales: gate.scales,
                              up: up.weight, upScales: up.scales)
+            hidden = Self.expertHidden(pair, scores: factors)
+        } else if pairedDecode, routes == 6, inputs.shape == [1, 1, 1, 5120],
+                  inputs.dtype == .bfloat16, selected.dtype == .uint32, Device.defaultDevice().deviceType == .gpu {
+            let gate = projections[0], up = projections[2]
+            let pair = V41DecodeMetal.routedPair(
+                inputs, ids: selected, gate: gate.weight, gateScale: gate.scales,
+                up: up.weight, upScale: up.scales)
             hidden = Self.expertHidden(pair, scores: factors)
         } else if Self.usePairedExperts, !sorted, inputs.dtype == .bfloat16 {
             let gate = projections[0], up = projections[2]

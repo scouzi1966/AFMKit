@@ -1706,6 +1706,13 @@ void gather_qmm_rhs(
 
   if (expert_tiles) {
     kname += "_expert_tiles";
+    static const bool packed_prefill = [] {
+      const char* setting = std::getenv("AFM_QWEN4_PACKED_PREFILL");
+      return setting && std::string(setting) == "1";
+    }();
+    if (packed_prefill) {
+      kname += "_packed";
+    }
   }
 
   metal::MTLFCList func_consts = {

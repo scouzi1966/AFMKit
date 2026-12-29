@@ -2,6 +2,22 @@ import XCTest
 @testable import AFMKitMLX
 
 final class AFMMLXRuntimeMemoryControllerTests: XCTestCase {
+    func testBufferPoolCanOnlyLowerTheDeviceDefault() {
+        let unit = AFMMLXRuntimeMemoryController.bytesPerMB
+        func limit(_ setting: String?, defaultMB: Int = 8192) -> Int {
+            AFMMLXRuntimeMemoryController.bufferPoolBytes(
+                defaultBytes: defaultMB * unit,
+                environment: setting.map { ["AFM_MLX_BUFFER_POOL_MB": $0] } ?? [:])
+        }
+        XCTAssertEqual(limit("4096"), 4096 * unit)
+        XCTAssertEqual(limit("3072"), 3072 * unit)
+        XCTAssertEqual(limit("4096", defaultMB: 512), 512 * unit)
+        XCTAssertEqual(limit(nil), 8192 * unit)
+        for value in ["", "0", "-1", "4GB", "8193", String(Int.max)] {
+            XCTAssertEqual(limit(value), 8192 * unit)
+        }
+    }
+
     func testGPUCacheLimitScalesWithUnifiedMemory() {
         let gib = UInt64(AFMMLXRuntimeMemoryController.bytesPerGB)
 

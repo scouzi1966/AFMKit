@@ -88,6 +88,18 @@ public enum AFMMLXRuntimeMemoryController {
         Int(Double(maxRecommendedWorkingSetSize) * Double(percent) / 100.0)
     }
 
+    /// MLX has one process-wide pool for unused buffers. Allow dedicated
+    /// servers to lower its ceiling without raising the device default.
+    static func bufferPoolBytes(
+        defaultBytes: Int, environment: [String: String]
+    ) -> Int {
+        guard let value = environment["AFM_MLX_BUFFER_POOL_MB"],
+              let mb = Int(value), mb > 0, mb <= defaultBytes / bytesPerMB else {
+            return defaultBytes
+        }
+        return mb * bytesPerMB
+    }
+
     public static func applyDefaults(
         compileEnabled: Bool?,
         cacheLimitBytes: Int? = nil,
@@ -97,7 +109,8 @@ public enum AFMMLXRuntimeMemoryController {
             MLX.compile(enable: compileEnabled)
         }
 
-        let resolvedCacheLimitBytes = cacheLimitBytes ?? optimalGPUCacheLimitBytes()
+        let resolvedCacheLimitBytes = cacheLimitBytes ?? bufferPoolBytes(
+            defaultBytes: optimalGPUCacheLimitBytes(), environment: ProcessInfo.processInfo.environment)
         MLX.Memory.cacheLimit = resolvedCacheLimitBytes
 
         let maxWorkingSet = Int(GPU.deviceInfo().maxRecommendedWorkingSetSize)

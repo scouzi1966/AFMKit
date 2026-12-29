@@ -640,6 +640,22 @@ struct QuantizedBlockLoader {
 
     T scale = *scales;
     T bias = *biases;
+#ifdef AFM_PACKED_PREFILL
+    // For aligned expert tiles each lane reads two packed words. Preserve
+    // the affine FP32 calculation, BF16 conversion and tile reduction order.
+    if constexpr (bits == 4 && n_reads == 8) {
+      const float s = float(scale), b = float(bias);
+      #pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint q = reinterpret_cast<const device uint*>(src)[i];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          dst[8 * i + j] = T(float((q >> (4 * j)) & 15u) * s + b);
+        }
+      }
+      return;
+    }
+#endif
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, pack_factor, bits>(
           src + i * bytes_per_pack, scale, bias, dst + i * pack_factor);

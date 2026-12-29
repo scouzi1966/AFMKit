@@ -121,6 +121,73 @@ enum V41DecodeMetal {
                      cacheConfiguration: true)[0]
     }
 
+    // Flash 1214 target, one token. Unlike the multi-token kernel below,
+    // match the fast MXFP4 gather. A lane consumes sixteen inputs,
+    // accumulating four groups of four products before scaling.
+    private static let routed = MLXFast.metalKernel(
+        name: "afm_v41_routed_pair",
+        inputNames: ["x", "gate", "gs", "up", "us", "ids"], outputNames: ["y"],
+        source: """
+            const uint tid = thread_position_in_grid.x;
+            const uint lane = tid & 31;
+            const uint row = (tid / 32) * Columns;
+            const uint route = row / N;
+            const uint channel = row % N;
+            const uint index = uint(ids[route]) * N + channel;
+            auto v = reinterpret_cast<const device bfloat4*>(x);
+            float sums[2][Columns] = {};
+            for (uint i = lane; i < 320; i += 32) {
+                float4 val[4];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) val[j] = float4(v[i * 4 + j]);
+                #pragma unroll
+                for (uint bank = 0; bank < 2; ++bank) {
+                    auto w = reinterpret_cast<const device uint2*>(bank == 0 ? gate : up);
+                    auto scales = bank == 0 ? gs : us;
+                    #pragma unroll
+                    for (uint col = 0; col < Columns; ++col) {
+                        uint2 p = w[(index + col) * 320 + i];
+                        uint e = uint(scales[(index + col) * 160 + i / 2]);
+                        float scale = as_type<float>(e == 0 ? 0x00400000u : e << 23);
+                        float4 products = 0;
+                        #pragma unroll
+                        for (uint k = 0; k < 4; ++k) {
+                            uint2 q = p >> (4 * k);
+                            uint2 h = ((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12);
+                            float4 packed = float4(as_type<half4>(h) * half(16384));
+                            products += float4(val[0][k], val[1][k], val[2][k], val[3][k]) * packed;
+                        }
+                        float partial = ((products.x + products.y) + products.z) + products.w;
+                        sums[bank][col] += partial * scale;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint bank = 0; bank < 2; ++bank) {
+                #pragma unroll
+                for (uint col = 0; col < Columns; ++col) {
+                    float result = simd_sum(sums[bank][col]);
+                    if (lane == 0) y[(route * 2 + bank) * N + channel + col] = bfloat(result);
+                }
+            }
+            """)
+
+    static func routedPair(_ x: MLXArray, ids: MLXArray, gate: MLXArray, gateScale: MLXArray,
+                           up: MLXArray, upScale: MLXArray) -> MLXArray {
+        let n = 2304, columns = 4
+        precondition(x.dtype == .bfloat16 && x.shape == [1, 1, 1, 5120])
+        precondition(ids.shape == [1, 6] && ids.dtype == .uint32)
+        precondition(gate.shape == [gate.dim(0), n, 640] && gate.shape == up.shape)
+        precondition(gate.dtype == .uint32 && up.dtype == .uint32)
+        precondition(gateScale.shape == [gate.dim(0), n, 160] && upScale.shape == gateScale.shape)
+        precondition(gateScale.dtype == .uint8 && upScale.dtype == .uint8)
+        return routed([x, gate, gateScale, up, upScale, ids],
+                      template: [("N", n), ("Columns", columns)],
+                      grid: (ids.size * n * 32 / columns, 1, 1), threadGroup: (128, 1, 1),
+                      outputShapes: [[1, 6, 1, 2 * n]], outputDTypes: [.bfloat16],
+                      cacheConfiguration: true)[0]
+    }
+
     // Gate and up are separate checkpoint banks. Compute their output
     // channels together so each route reads a single activation vector.
     private static let paired = MLXFast.metalKernel(

@@ -156,6 +156,51 @@ the full rotation for long interactive streams. All 90 timed responses
 per configuration matched the full-rotation control across 4K, 16K,
 64K and 128K at one, two, four and eight clients.
 
+### Limiting unused buffers and testing packed expert reads
+
+Both options below are off by default. Set either or both before launching
+a dedicated AFM server. Restart the process after changing them.
+
+* `AFM_MLX_BUFFER_POOL_MB=4096` lowers the process-wide limit on unused
+  MLX buffers to 4 GiB. The value is in MiB. AFM ignores non-positive,
+  invalid or above-default values. An explicit SDK `cacheLimitBytes`
+  takes precedence. This does not limit live weights, KV state or overall
+  process memory. Other models in the process share the limit.
+* `AFM_QWEN4_PACKED_PREFILL=1` reads two 32-bit words per lane in the
+  Metal JIT expert tile loader. It preserves the FP32 affine calculation,
+  BF16 conversion and reduction order. The existing tile selection limits
+  this path to aligned 4-bit, group-64 projections with 256 experts and
+  2,048 by 512 or 512 by 2,048 geometry. Disabling expert tiles disables
+  this option too.
+
+These are measurements from the same M3 Ultra binary using the bounded
+full rotation and trimming settings above. Each of eight clients generated
+256 tokens from a separate 4K prompt. Values are medians of three bursts.
+Effective prefill includes the wait for the last client to receive text.
+Peak memory is sampled process footprint.
+
+| Options | Effective prefill, tokens/s | Total output, tokens/s including prefill | Median first text, s | Peak GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Neither | 2,973.64 | 119.57 | 9.58 | 39.83 |
+| 4 GiB pool | 2,962.36 | 119.17 | 9.99 | 38.95 |
+| Packed reads | 2,992.55 | 120.07 | 10.29 | 39.96 |
+| Both | 2,967.25 | 119.47 | 10.35 | 38.97 |
+
+Across 4K, 16K, 64K and 128K with one, two, four and eight clients,
+the pool alone lowered measured peaks by 0.87 to 2.68 GiB and reduced
+median effective prefill by 0.25% across the 16 paired comparisons.
+Packed reads alone improved median effective prefill by 0.18%. Most
+differences were small and the longer prompts had one burst per setting.
+Each configuration matched all 90 control output hashes. These results
+do not establish a general latency improvement.
+
+A separate single-client check ran each setting in forward and reverse
+order with 14 timed 4K prompts per setting. The 4 GiB pool alone lowered
+median sampled peak footprint from 39.04 to 36.88 GiB. Median stream
+rate was 168.32 tokens/s with neither option, 168.97 with the pool only
+and 167.83 with both. With both options, effective prefill fell from
+2,899.61 to 2,892.76 tokens/s. Leave both unset for the previous behavior.
+
 ## Bounding queued work and sharing vocabulary weight reads
 
 The preceding M3 Ultra experiment added two independent opt-ins to the settings

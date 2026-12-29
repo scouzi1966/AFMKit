@@ -3,6 +3,30 @@ import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41DecodeMetalTests: XCTestCase {
+    func testRoutedPairMatchesMLXFastGather() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let k = 5120, n = 2304, experts = 7
+        let ids = MLXArray([UInt32(6), 4, 0, 1, 5, 2]).reshaped(1, 6)
+        let raw = arange(experts * n * k / 8).asType(.uint32).reshaped(experts, n, k / 8)
+        let gate = raw * MLXArray(UInt32(1597334677))
+        let up = raw * MLXArray(UInt32(2654435761))
+        let base = arange(experts * n * k / 32).reshaped(experts, n, k / 32)
+        let gs = (base % 17 + 110).asType(.uint8), us = (base % 13 + 115).asType(.uint8)
+        eval(gate, up, gs, us, ids)
+        for period in [37, 113, 197] {
+            let input = (arange(k).asType(.float32) % period - 17) / 17
+            let x = V41Weights.fp8(input.reshaped(1, 1, 1, k).asType(.bfloat16))
+            let expectedGate = V41Weights.Projection(weight: gate, scales: gs)(x, ids, sorted: false)
+            let expectedUp = V41Weights.Projection(weight: up, scales: us)(x, ids, sorted: false)
+            let expected = concatenated([expectedGate, expectedUp], axis: -1)
+            let actual = V41DecodeMetal.routedPair(
+                x, ids: ids, gate: gate, gateScale: gs, up: up, upScale: us)
+            XCTAssertEqual(actual.shape, expected.shape)
+            XCTAssertEqual(actual.dtype, expected.dtype)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+        }
+    }
+
     func testDenseBlockMatchesMLXForVerificationAndGroupedAttention() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         // The inputs are dyadic fractions so every partial sum is exactly
