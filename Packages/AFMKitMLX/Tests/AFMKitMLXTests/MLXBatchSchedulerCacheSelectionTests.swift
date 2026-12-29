@@ -304,6 +304,35 @@ final class MLXBatchSchedulerCacheSelectionTests: XCTestCase {
         for count in [0, 1, 9] { XCTAssertFalse(allowed(count)) }
     }
 
+    func testQwenRotationWidthRequiresComparableColdPrompts() {
+        for count in 1...9 {
+            let sizes = (0..<count).map { 4096 + ($0 % 2) }
+            let steps = Array(repeating: 1024, count: count)
+            func width(_ enabled: Bool, _ sizes: [Int], _ steps: [Int]) -> Int {
+                BatchScheduler.qwenRotationWidth(enabled: enabled, sizes: sizes, steps: steps)
+            }
+            XCTAssertEqual(width(false, sizes, steps), count)
+            XCTAssertEqual(width(true, sizes, steps), [1, 1, 2, 3, 3, 4, 4, 5, 9][count - 1])
+            XCTAssertEqual(width(true, sizes, []), count)
+            XCTAssertEqual(width(true, [1024] + sizes.dropFirst(), steps), count)
+            XCTAssertEqual(width(true, [8192] + sizes.dropFirst(), steps), count)
+            XCTAssertEqual(width(true, sizes, [512] + steps.dropFirst()), count)
+            for step in [0, 64, 2048] {
+                XCTAssertEqual(width(true, sizes, Array(repeating: step, count: count)), count)
+            }
+        }
+    }
+
+    func testQwenRotationYieldsBeforeSamplingAndDuringPendingPrompts() {
+        for turns in 1...5 {
+            for early in [true, false] {
+                XCTAssertTrue(BatchScheduler.qwenShouldAdvance(early: early, turns: turns, final: true))
+                XCTAssertEqual(BatchScheduler.qwenShouldAdvance(
+                    early: early, turns: turns, final: false), !early || turns >= 4)
+            }
+        }
+    }
+
     func testQwenPromptTurnPreservesEveryRowAndFinalProjection() {
         for size in [1, 512, 513, 1024, 4095, 4096, 4097, 131072] {
             for step in [128, 512, 1024] {

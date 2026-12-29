@@ -294,6 +294,7 @@ final class V41Weights {
     private let dense: [String: MLXArray]
     private let tiled: [String: V41DenseTile]
     private let experts: [[Projection]]
+    private let groupedOutput: Bool
 
     struct Projection {
         let weight: MLXArray
@@ -311,6 +312,7 @@ final class V41Weights {
 
     init(directory: URL, layout: AFMDeepseekV41Layout, draft: Bool = false) throws {
         self.layout = layout
+        self.groupedOutput = !draft && ProcessInfo.processInfo.environment["AFM_V41_GROUPED_OUTPUT"] == "1"
         let index = try V41ShardIndex(directory: directory, draft: draft)
         let denseNames = try index.validate(layout: layout, draft: draft)
         self.index = index
@@ -490,6 +492,13 @@ final class V41Weights {
     }
 
     func linearRounded(_ x: MLXArray, _ prefix: String) -> MLXArray {
+        // Only wo_a uses the grouped [8, 1024, 4096] projection. The
+        // activation is already rounded by the inverse rotary kernel.
+        if groupedOutput, x.ndim == 3, x.shape == [1, 8, 4096], x.dtype == .bfloat16,
+           prefix.hasSuffix(".attn.wo_a"), Device.defaultDevice().deviceType == .gpu {
+            return V41DecodeMetal.groupedOutput(
+                x, weight: self[prefix + ".weight"], scale: self[prefix + ".scale"])
+        }
         // At six rows and below, direct FP8 matvec avoids the cost of a full tile.
         if x.dtype == .bfloat16, (7...24).contains(x.dim(0)), let tile = tiled[prefix] {
             return tile(x)

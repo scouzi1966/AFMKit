@@ -1,6 +1,64 @@
 import MLX
 
 enum V41DecodeMetal {
+    // Match MLX's FP8 vector reduction. Each lane consumes two packed
+    // words and applies one E8M0 scale to the sum of eight products.
+    private static let single = MLXFast.metalKernel(
+        name: "afm_v41_grouped_output",
+        inputNames: ["x", "w", "scales"], outputNames: ["y"],
+        source: """
+            constexpr uint Columns = 4;
+            constexpr uint K = 4096;
+            constexpr uint N = 1024;
+            uint tid = thread_position_in_grid.x;
+            uint lane = tid & 31;
+            uint channel = (tid / 32) * Columns;
+            auto v = x + (channel / N) * K;
+            auto matrix = reinterpret_cast<const device uint2*>(w) + channel * (K / 8);
+            auto scale = scales + channel * (K / 32);
+            float sum[Columns] = {};
+            for (uint i = lane; i < K / 8; i += 32) {
+                float inputs[8];
+                #pragma unroll
+                for (uint k = 0; k < 8; ++k) inputs[k] = float(v[i * 8 + k]);
+                // Exponents are shared by 32 adjacent output channels.
+                uint e = uint(scale[i / 4]);
+                float s = as_type<float>(e == 0 ? 0x00400000u : e << 23);
+                #pragma unroll
+                for (uint j = 0; j < Columns; ++j) {
+                    uint2 p = matrix[i + j * (K / 8)];
+                    uint2 q = p >> 8;
+                    half4 a = as_type<half4>(((p & 0x007f007fu) << 7) | ((p & 0x00800080u) << 8));
+                    half4 b = as_type<half4>(((q & 0x007f007fu) << 7) | ((q & 0x00800080u) << 8));
+                    float4 even = float4(a * half(256));
+                    float4 odd = float4(b * half(256));
+                    float partial = 0;
+                    #pragma unroll
+                    for (uint k = 0; k < 4; ++k) {
+                        partial += inputs[2 * k] * even[k];
+                        partial += inputs[2 * k + 1] * odd[k];
+                    }
+                    sum[j] += s * partial;
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < Columns; ++j) {
+                float total = simd_sum(sum[j]);
+                if (lane == 0) y[channel + j] = bfloat(total);
+            }
+            """)
+
+    /// The loader expands each 32-by-32 exponent tile across its rows.
+    /// Four adjacent channels always share the same scale at this alignment.
+    static func groupedOutput(_ x: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
+        precondition(x.shape == [1, 8, 4096] && x.dtype == .bfloat16)
+        precondition(weight.shape == [8, 1024, 1024] && weight.dtype == .uint32)
+        precondition(scale.shape == [8, 1024, 128] && scale.dtype == .uint8)
+        return single([x, weight, scale], grid: (8 * 1024 * 32 / 4, 1, 1),
+                      threadGroup: (128, 1, 1), outputShapes: [[1, 8, 1024]],
+                      outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+
     // One SIMD group reuses each packed E4M3 word across verification
     // tokens. Grouped attention projections read the original token-major
     // layout without a pair of transposes.

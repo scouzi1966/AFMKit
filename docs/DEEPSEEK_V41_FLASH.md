@@ -130,6 +130,27 @@ export AFM_V41_READ_AHEAD=1 AFM_V41_PIPELINE=1
 export AFM_V41_ATTN=1 AFM_V41_SELECT=1
 ```
 
+### Grouped attention output on Flash 1214
+
+Set `AFM_V41_GROUPED_OUTPUT=1` before launch to test a Metal kernel
+for the single-token `attn.wo_a` projection. It accepts one BF16 input
+of shape `[1, 8, 4096]` and uses the original packed FP8 weights and
+expanded 32-by-32 exponent tiles. Four adjacent output channels reuse
+input loads. Each SIMD lane accumulates eight products before scaling,
+matching the MLX vector reduction on the tested M3 Ultra. The option
+defaults to off. Draft-enabled models, other projections and multi-row
+inputs retain the existing implementation.
+
+The same M3 Ultra binary was tested with the option off and on. Both
+runs used per-layer submission, the aligned cone, Engram row caching,
+read-ahead, pipelining, split attention and selection, with no prefix
+cache or speculation. Each prompt generated 512 tokens. Median decode
+for three mixed 4,096-token prompts rose from 32.15 to 32.92 tokens/s.
+One 32,256-token prompt went from 31.05 to 31.88 tokens/s. The two
+greedy trials at 4K rose from 32.46 to 33.13 tokens/s. All nine response
+hashes including warmups matched the control. Check output equality again
+when changing the checkpoint, hardware or MLX revision.
+
 ### M3 Ultra throughput experiment
 
 Use a development binary built against this checkout. This configuration

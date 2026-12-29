@@ -105,6 +105,57 @@ rate was 72.33 tokens/s with standard scheduling and 46.01 with unbounded
 burst collection. These results apply to the tested request pattern and
 checkpoint. They do not establish speedups for MTP, vision or other quants.
 
+### Starting earlier or releasing unused prompt buffers
+
+Both switches below are off by default. They apply only inside
+`AFM_QWEN4_FAIR_BURST=1` with the prerequisites above. They do not
+change the CLI, weights, prompt widths or sampling. Set them before launch.
+
+* `AFM_QWEN4_TRIM_AFTER_BURST=1` releases unused MLX allocations once
+  after a cold burst has finished prefill and still has active streams.
+  This clears the process-wide MLX allocator cache. Live request state
+  stays allocated. Use a dedicated process. Keep the bounded prefill
+  and full rotation settings when steady streaming matters.
+* `AFM_QWEN4_EARLY_BURST=1` starts a smaller group first. In a pair,
+  one request leads. With three to eight requests, the first group
+  contains half the clients rounded down plus one. An open spot admits
+  the next queued request. The scheduler advances active streams at
+  least once every four prompt turns and before each final chunk.
+  Prompt sizes must be within one step of each other, greater than one
+  step, with a common step of 128 through 1,024 tokens. Other bursts keep
+  the full rotation. A turn limit gives no wall-clock latency guarantee.
+
+The M3 Ultra test used the community 4-bit weights and the grouped
+configuration with burst collection, per-layer submission and batch
+positions. Each client generated 256 tokens. The following settings
+extend that configuration.
+
+```sh
+export AFM_QWEN4_BURST=1 AFM_QWEN4_FAIR_BURST=1
+export AFM_QWEN4_SUBMIT_EACH=1 AFM_QWEN4_BATCH_POSITIONS=1
+export AFM_QWEN4_BOUND_PREFILL=1 AFM_QWEN4_TRIM_AFTER_BURST=1
+unset AFM_QWEN4_EARLY_BURST
+```
+
+At four clients and 4K, trimming reduced the median process footprint
+during concurrent decode from 38.40 to 30.49 GiB. Sampling began
+100 ms after all clients saw text and ended at the first completion.
+Peak footprint stayed close to 39 GiB. This setting does not reduce
+the memory required to load the model or start the burst.
+
+To reproduce the separate latency experiment, keep trimming enabled,
+set `AFM_QWEN4_EARLY_BURST=1` and set `AFM_QWEN4_BOUND_PREFILL=0`.
+The second change allows more work in flight and can raise peak memory.
+At eight clients and 4K, median first text fell from 10.16 to 6.76 s
+and peak footprint rose from 39.84 to 41.81 GiB. At 128K the median
+fell from 365.71 to 227.15 s. The last client still waited about 367 s.
+Median stream speed after first text fell from 28.20 to 1.76 tokens/s
+at that length because early streams shared time with prompt processing.
+Two clients at 128K also lost about 2.7% in effective prefill. Prefer
+the full rotation for long interactive streams. All 90 timed responses
+per configuration matched the full-rotation control across 4K, 16K,
+64K and 128K at one, two, four and eight clients.
+
 ## Bounding queued work and sharing vocabulary weight reads
 
 The preceding M3 Ultra experiment added two independent opt-ins to the settings

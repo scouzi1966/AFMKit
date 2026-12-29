@@ -36,6 +36,30 @@ final class DeepseekV41DecodeMetalTests: XCTestCase {
         }
     }
 
+    func testGroupedOutputMatchesMLXSingleTokenReduction() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let groups = 8, n = 1024, k = 4096
+        let row = arange(groups * n / 32).reshaped(-1, 1)
+        let scales = ((row + arange(k / 32)) % 11 + 110).asType(.uint8)
+        let s = contiguous(repeated(scales, count: 32, axis: 0)).reshaped(groups, n, k / 32)
+        // Vary packed bytes within a dot product, including signed subnormals.
+        // Exact small-integer dot products alone cannot detect reassociation.
+        let index = arange(groups * n * k / 4).asType(.uint32)
+        let codes = (index * MLXArray(UInt32(1597334677))) & MLXArray(UInt32(0xfdfdfdfd))
+        let w = codes.reshaped(groups, n, k / 4)
+        for period in [37, 113, 197] {
+            let input = (arange(groups * k).asType(.float32) % period - 17) / 17
+            let x = V41Weights.fp8(input.reshaped(1, groups, k).asType(.bfloat16))
+            let expected = quantizedMM(
+                x.transposed(1, 0, 2), w, scales: s, biases: nil,
+                groupSize: 32, bits: 8, mode: .mxfp8).transposed(1, 0, 2)
+            let actual = V41DecodeMetal.groupedOutput(x, weight: w, scale: s)
+            XCTAssertEqual(actual.shape, expected.shape)
+            XCTAssertEqual(actual.dtype, expected.dtype)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+        }
+    }
+
     func testExpertPairMatchesSeparateGathersWithDifferentRoutesAndScales() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let k = 5120, n = 128, experts = 7

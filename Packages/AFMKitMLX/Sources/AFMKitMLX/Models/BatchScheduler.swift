@@ -174,6 +174,8 @@ actor BatchScheduler {
     private let requiresFixedDecodeCohorts: Bool
     private let collectQwen4TextBurst: Bool
     private let interleaveQwenDecodeRows: Bool
+    private let earlyBurst = ProcessInfo.processInfo.environment["AFM_QWEN4_EARLY_BURST"] == "1"
+    private let trimBurst = ProcessInfo.processInfo.environment["AFM_QWEN4_TRIM_AFTER_BURST"] == "1"
     private let fairBurst = ProcessInfo.processInfo.environment["AFM_QWEN4_FAIR_BURST"] == "1"
     /// Experimental text-only Qwen adapter; no other architecture or default
     /// execution path changes until its state contract is qualified.
@@ -2171,6 +2173,29 @@ actor BatchScheduler {
         return offset..<(offset + step)
     }
 
+    /// Keep the whole rotation for uneven prompts. Restrict the shorter
+    /// rotation to cold text jobs with comparable work and bounded steps.
+    /// The first wave gets a majority of the slots. A pair starts in order.
+    nonisolated static func qwenRotationWidth(
+        enabled: Bool, sizes: [Int], steps: [Int]
+    ) -> Int {
+        let count = sizes.count
+        guard enabled, (2...8).contains(count), steps.count == count,
+              let step = steps.first, (128...1024).contains(step),
+              steps.allSatisfy({ $0 == step }),
+              let shortest = sizes.min(), let longest = sizes.max(),
+              shortest > step, longest - shortest <= step else { return count }
+        return count == 2 ? 1 : count / 2 + 1
+    }
+
+    /// Let the GPU process a few full chunks between decode submissions.
+    /// Always service the active streams before another request starts sampling.
+    nonisolated static func qwenShouldAdvance(
+        early: Bool, turns: Int, final: Bool
+    ) -> Bool {
+        !early || final || turns >= 4
+    }
+
     private struct QwenPrompt {
         let request: PendingRequest
         let cache: [KVCache]
@@ -2178,7 +2203,7 @@ actor BatchScheduler {
         var offset = 0
     }
 
-    /// Give each cold request a turn before starting its next prompt chunk.
+    /// Rotate cold requests in admission order within a bounded window.
     /// Caches stay separate. The last chunk still uses normal sampling, stop
     /// handling and full-prompt processor state. No sampled text is held back.
     private func prefillQwenBurst(_ requests: [PendingRequest], qwen: Qwen4ExpModel) {
@@ -2186,6 +2211,10 @@ actor BatchScheduler {
         var pending = requests.map {
             QwenPrompt(request: $0, cache: model.newCache(parameters: $0.parameters), start: start)
         }
+        let width = Self.qwenRotationWidth(
+            enabled: earlyBurst, sizes: requests.map { $0.input.text.tokens.size },
+            steps: requests.map { $0.parameters.prefillStepSize })
+        var turns = 0
         var fence: MLXArray?
         while !pending.isEmpty {
             var job = pending.removeFirst()
@@ -2194,12 +2223,16 @@ actor BatchScheduler {
                 failPendingRequest(req, error: CancellationError())
                 continue
             }
+            let turn = Self.qwenPromptTurn(
+                size: req.input.text.tokens.size, offset: job.offset, step: req.parameters.prefillStepSize)
             if cacheMode == .independent && !slots.isEmpty {
-                advanceIndependentDecode(phaseAlignment: false)
+                turns += 1
+                if Self.qwenShouldAdvance(early: width < requests.count, turns: turns, final: turn == nil) {
+                    advanceIndependentDecode(phaseAlignment: false)
+                    turns = 0
+                }
             }
-            let count = req.input.text.tokens.size
-            let step = req.parameters.prefillStepSize
-            if let turn = Self.qwenPromptTurn(size: count, offset: job.offset, step: step) {
+            if let turn {
                 let started = executionProfile == nil ? nil : DispatchTime.now().uptimeNanoseconds
                 let next = qwen.submitPromptChunk(req.input.text, range: turn, cache: job.cache)
                 if let fence { eval(fence) }
@@ -2209,13 +2242,18 @@ actor BatchScheduler {
                         nanoseconds: DispatchTime.now().uptimeNanoseconds - started)
                 }
                 job.offset = turn.upperBound
-                pending.append(job)
+                // Keep later jobs queued until an earlier job leaves the
+                // rotation. Cancellation can shrink it below its initial width.
+                pending.insert(job, at: min(width - 1, pending.count))
             } else {
                 prefillOne(req, forceIndependentCaches: true, allowDecodeInterleave: false,
                            partial: job)
                 fence = nil
             }
         }
+        // Release unused MLX scratch allocations at the phase boundary.
+        // Live request caches and tokens remain owned by their slots.
+        if trimBurst && !slots.isEmpty { Memory.clearCache() }
     }
 
     /// Prefill a single request (B=1), then merge its cache into the batch.
