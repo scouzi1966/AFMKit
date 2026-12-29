@@ -174,6 +174,7 @@ actor BatchScheduler {
     private let requiresFixedDecodeCohorts: Bool
     private let collectQwen4TextBurst: Bool
     private let interleaveQwenDecodeRows: Bool
+    private let fairBurst = ProcessInfo.processInfo.environment["AFM_QWEN4_FAIR_BURST"] == "1"
     /// Experimental text-only Qwen adapter; no other architecture or default
     /// execution path changes until its state contract is qualified.
     private let enablesUniformDecodeGroups: Bool
@@ -1435,6 +1436,20 @@ actor BatchScheduler {
                         let hasMultimodalInput = accepted.contains {
                             $0.input.image != nil || $0.input.video != nil
                         }
+                        if fairBurst, let qwen = model as? Qwen4ExpModel,
+                           Self.permitsFairBurst(
+                               count: accepted.count, collectsText: collectQwen4TextBurst,
+                               interleavedRows: interleaveQwenDecodeRows,
+                               cold: !hadActiveDecodes && cacheMode == .empty,
+                               prefixCaching: radixCache != nil, continuous: enablesContinuousIndependentAdmission),
+                           !hasMultimodalInput, accepted.allSatisfy({
+                               !$0.usesSpeculativeSession && $0.parameters.prefillStepSize > 0
+                                   && $0.input.text.tokens.ndim == 1 && $0.input.text.mask == nil
+                                   && $0.input.text.tokens.size > 0
+                           }) {
+                            prefillQwenBurst(accepted, qwen: qwen)
+                            continue
+                        }
                         let useIndependentCaches =
                             interleaveQwenDecodeRows || enablesContinuousIndependentAdmission
                             || Self.requiresIndependentUniformCacheCohort(
@@ -2142,11 +2157,73 @@ actor BatchScheduler {
         }
     }
 
+    nonisolated static func permitsFairBurst(
+        count: Int, collectsText: Bool, interleavedRows: Bool,
+        cold: Bool, prefixCaching: Bool, continuous: Bool
+    ) -> Bool {
+        (2...8).contains(count) && collectsText && interleavedRows
+            && cold && !prefixCaching && !continuous
+    }
+
+    // Leave a nonempty final chunk to prefillOne, including exact multiples.
+    nonisolated static func qwenPromptTurn(size: Int, offset: Int, step: Int) -> Range<Int>? {
+        guard step > 0, offset >= 0, offset < size, size - offset > step else { return nil }
+        return offset..<(offset + step)
+    }
+
+    private struct QwenPrompt {
+        let request: PendingRequest
+        let cache: [KVCache]
+        let start: Date
+        var offset = 0
+    }
+
+    /// Give each cold request a turn before starting its next prompt chunk.
+    /// Caches stay separate. The last chunk still uses normal sampling, stop
+    /// handling and full-prompt processor state. No sampled text is held back.
+    private func prefillQwenBurst(_ requests: [PendingRequest], qwen: Qwen4ExpModel) {
+        let start = Date()
+        var pending = requests.map {
+            QwenPrompt(request: $0, cache: model.newCache(parameters: $0.parameters), start: start)
+        }
+        var fence: MLXArray?
+        while !pending.isEmpty {
+            var job = pending.removeFirst()
+            let req = job.request
+            if Task.isCancelled || _isShutdown.withLock({ $0 }) || isCancellationRequested(req.id) {
+                failPendingRequest(req, error: CancellationError())
+                continue
+            }
+            if cacheMode == .independent && !slots.isEmpty {
+                advanceIndependentDecode(phaseAlignment: false)
+            }
+            let count = req.input.text.tokens.size
+            let step = req.parameters.prefillStepSize
+            if let turn = Self.qwenPromptTurn(size: count, offset: job.offset, step: step) {
+                let started = executionProfile == nil ? nil : DispatchTime.now().uptimeNanoseconds
+                let next = qwen.submitPromptChunk(req.input.text, range: turn, cache: job.cache)
+                if let fence { eval(fence) }
+                fence = next
+                if let started {
+                    executionProfile?.record(.prefillService, rows: 1,
+                        nanoseconds: DispatchTime.now().uptimeNanoseconds - started)
+                }
+                job.offset = turn.upperBound
+                pending.append(job)
+            } else {
+                prefillOne(req, forceIndependentCaches: true, allowDecodeInterleave: false,
+                           partial: job)
+                fence = nil
+            }
+        }
+    }
+
     /// Prefill a single request (B=1), then merge its cache into the batch.
     private func prefillOne(
         _ req: PendingRequest,
         forceIndependentCaches: Bool = false,
-        allowDecodeInterleave: Bool = true
+        allowDecodeInterleave: Bool = true,
+        partial: QwenPrompt? = nil
     ) {
         // afterChunk may perform nested decode. Do not recreate a retained
         // group between prefill chunks, even when independent admission is on.
@@ -2162,12 +2239,15 @@ actor BatchScheduler {
                         start: profileStart, end: DispatchTime.now().uptimeNanoseconds, nested: nested))
             }
         }
-        var cache = model.newCache(parameters: req.parameters)
+        var cache = partial?.cache ?? model.newCache(parameters: req.parameters)
         if let sequence = cache.first as? V41Sequence {
             sequence.configureDraftSampling(req.parameters)
             sequence.cancelled = { [weak self, id = req.id] in self?.isCancellationRequested(id) ?? true }
         }
         var generateInput = req.input
+        if let partial, partial.offset > 0 {
+            generateInput = LMInput(text: req.input.text[partial.offset...])
+        }
         var cachedTokens = 0
         var cacheOutcome = "miss"
         var cacheLookupTime: Double? = nil
@@ -2275,7 +2355,7 @@ actor BatchScheduler {
             }
         }
 
-        let prefillStart = Date()
+        let prefillStart = partial?.start ?? Date()
 
         // Set up per-sequence processor and sampler
         var logitProcessor = req.parameters.processor()

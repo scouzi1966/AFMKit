@@ -323,6 +323,7 @@ final class DeepseekV41Model: Module, LanguageModel {
         }
     }
 
+    private static let submitEach = ProcessInfo.processInfo.environment["AFM_V41_SUBMIT_EACH"] == "1"
     private static let parallelProposals = ProcessInfo.processInfo.environment["AFM_V41_PARALLEL_DRAFT"] == "1"
     let batchDraft = ProcessInfo.processInfo.environment["AFM_V41_BATCH_DRAFT"] == "1"
     let markovGroup: Int
@@ -465,6 +466,14 @@ final class DeepseekV41Model: Module, LanguageModel {
             }
         }
         return chunks
+    }
+
+    /// Keep prompt chunks, draft verification and speculative runs on the
+    /// original submission cadence. Only the ordinary single-token path opts in.
+    static func submitEveryDecodeLayer(
+        enabled: Bool, count: Int, logits: Bool, verify: Bool, draftDepth: Int
+    ) -> Bool {
+        enabled && count == 1 && logits && !verify && draftDepth == 0
     }
 
     // Keep the original encoder chunk boundaries. The draft head needs
@@ -917,6 +926,8 @@ final class DeepseekV41Model: Module, LanguageModel {
               sequence.offset + ids.count <= Self.contextLimit else {
             throw MLXServiceError.loadFailed("Invalid token or DeepSeek V4.1 context limit exceeded")
         }
+        let submitEach = Self.submitEveryDecodeLayer(
+            enabled: Self.submitEach, count: ids.count, logits: logits, verify: verify, draftDepth: draftDepth)
         let profile = sequence.warmupProfile?.begin(decode: verify || (logits && ids.count == 1))
         let offset = sequence.offset
         defer { profile?.finish(rows: ids.count, offset: offset) }
@@ -998,7 +1009,7 @@ final class DeepseekV41Model: Module, LanguageModel {
                 asyncEval(streams, pre)
                 if let previous { MLX.eval(previous) }
                 previous = streams
-            } else if (ids.count == 1 || verify) && (i.isMultiple(of: 4) || i == 13) {
+            } else if submitEach || ((ids.count == 1 || verify) && (i.isMultiple(of: 4) || i == 13)) {
                 // Overlap native graph construction and Engram reads with Metal.
                 asyncEval(streams, pre)
             }

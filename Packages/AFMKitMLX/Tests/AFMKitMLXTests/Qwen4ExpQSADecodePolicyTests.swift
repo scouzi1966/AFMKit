@@ -438,8 +438,11 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             }
             let k = bank(), v = bank()
             v[0..., 0..., 0, 0...] = MLXArray(Float.nan).asType(.bfloat16)
-            let ids = MLXArray((0..<(rows * 512)).map { Int32(1 + ($0 % 512) * 3 + $0 / 512) })
-                .reshaped(1, rows, 512)
+            let indices = (0..<(rows * 512)).map { index -> Int32 in
+                let column = (index % 512) * 3
+                return Int32(1 + column + index / 512)
+            }
+            let ids = MLXArray(indices).reshaped(1, rows, 512)
             func run(_ direct: Bool) throws -> MLXArray {
                 try XCTUnwrap(Qwen4ExpQSAGather.call(
                     queries: q, keys: k, values: v, scale: 1.0 / 16,

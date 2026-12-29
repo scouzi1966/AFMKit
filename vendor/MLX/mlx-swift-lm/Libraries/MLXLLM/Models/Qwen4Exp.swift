@@ -6875,6 +6875,8 @@ private final class Qwen4ExpModelInner: Module {
 
     // Hold one small completion dependency rather than retaining the hidden
     // stream. Limit queued prefill work without changing the chunk shapes.
+    private static let tightPrefill =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_TIGHT_PREFILL"] == "1"
     private static let compactPrefill =
         ProcessInfo.processInfo.environment["AFM_QWEN4_COMPACT_PREFILL"] == "1"
     private static let boundPrefill =
@@ -7019,10 +7021,11 @@ private final class Qwen4ExpModelInner: Module {
             shape: hidden.shape, layerCount: layers.count, policy: verificationPolicy,
             enabled: Self.prefillAsyncLadderEnabled && hidden.dtype == .bfloat16
                 && !CompiledDecodeTrace.isActive) : 0
-        // In compact mode submit every two layers. Hold three small
-        // completion dependencies so the first wait happens at layer 8,
-        // then advance the window by two layers at a time.
-        let compact = prefillStride > 0 && Self.boundPrefill && Self.compactPrefill
+        // Both bounded queues keep three completion dependencies. Compact
+        // submits layer pairs and waits at layer eight. Tight submits single
+        // layers and waits at layer four. Neither changes prompt chunk widths.
+        let compact = prefillStride > 0 && Self.boundPrefill && (Self.compactPrefill || Self.tightPrefill)
+        let submissionStride = compact ? (Self.tightPrefill ? 1 : 2) : prefillStride
         var prefillFences: [MLXArray] = []
         var lastPrefillFence: MLXArray?
         let verifyStride = qwen4ExpVerificationDispatchStride(
@@ -7090,7 +7093,7 @@ private final class Qwen4ExpModelInner: Module {
                 && (index + 1).isMultiple(of: decodeAsyncLadderStride)
             let dispatchVerify = useVerifyAsyncLadder
                 && (index + 1).isMultiple(of: verifyStride)
-            let dispatchPrefill = prefillStride > 0 && (index + 1).isMultiple(of: compact ? 2 : prefillStride)
+            let dispatchPrefill = prefillStride > 0 && (index + 1).isMultiple(of: submissionStride)
             if index + 1 < layers.count, dispatchDecode || dispatchVerify || dispatchPrefill {
                 if dispatchVerify {
                     deferredPLE?.flush()
@@ -7920,6 +7923,28 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
     public var consumesHostTokenIDs: Bool {
         (usesMappedNGramTable || (Qwen4ExpNGramEmbedding.residentCPULookupEnabled
             && !configuration.pleLayerIDs.isEmpty)) && !Self.resolveMappedNGramTokenAtPLE
+    }
+
+    /// Submit one cache-only chunk of an independent text prompt. The
+    /// scheduler retires the previous chunk using the recurrent-state fence.
+    package func submitPromptChunk(
+        _ text: LMInput.Text, range: Range<Int>, cache: [KVCache]
+    ) -> MLXArray? {
+        if range.lowerBound == 0, Self.planCache {
+            for case let bank as Qwen4ExpAttentionCache in cache {
+                bank.planInitialPrompt(tokens: text.tokens.size)
+            }
+        }
+        let chunk = text[.newAxis, range]
+        _ = self(chunk, cache: cache, state: nil)
+        if Self.overlapPrefill, range.count >= 128, cache.count == configuration.hiddenLayers,
+           let recurrent = cache[cache.count - 2] as? Qwen4ExpLayerCache,
+           let fence = recurrent.state.last {
+            asyncEval(cache)
+            return fence
+        }
+        eval(cache)
+        return nil
     }
 
     public func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws

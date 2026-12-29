@@ -101,6 +101,35 @@ of the model. Each of two tables holds at most 262,144 rows, about 136 MiB
 in total including row IDs. The cache contains no prompt text or KV state.
 Keep the original shard files unchanged while the model is loaded.
 
+### Experimental single-token scheduling
+
+Set `AFM_V41_SUBMIT_EACH=1` before launching a development binary to
+submit each layer during ordinary single-token generation. This lets
+Metal start while Swift prepares the next layer. The default submits
+every fourth layer and at layer index 13. Multi-token prompt chunks,
+speculative models and verification keep their existing schedule.
+
+For an A/B test, hold the Engram row cache, prefill settings, weights,
+prompt, sampling parameters and output budget fixed. Restart the server
+between runs and compare generated tokens as well as throughput.
+
+On a 512 GiB M3 Ultra with Flash 1214, changing only this switch raised
+median decode from 31.86 to 32.35 tokens/s on three mixed 4,096-token
+prompts. Prefill was 591.66 and 592.06 tokens/s respectively. One
+32,256-token trial improved from 30.90 to 31.26 decode tokens/s.
+All six timed outputs and three warmups matched between runs. These
+small samples do not establish performance on other workloads.
+
+Both runs used 512 output tokens per timed prompt, a single client,
+`--no-think --disable-prefix-caching --concurrent 1 --prefill-step-size 512`
+and the following settings in a dedicated process.
+
+```sh
+export AFM_V41_ALIGNED_CONE=1 AFM_V41_ROWS=1
+export AFM_V41_READ_AHEAD=1 AFM_V41_PIPELINE=1
+export AFM_V41_ATTN=1 AFM_V41_SELECT=1
+```
+
 ### M3 Ultra throughput experiment
 
 Use a development binary built against this checkout. This configuration

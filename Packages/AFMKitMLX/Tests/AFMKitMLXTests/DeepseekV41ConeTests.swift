@@ -2,6 +2,22 @@ import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41ConeTests: XCTestCase {
+    func testPerLayerSubmissionIsLimitedToOrdinarySingleTokenDecode() {
+        for enabled in [false, true] {
+            for count in [1, 2, 5, 128, 512] {
+                for logits in [false, true] {
+                    for verify in [false, true] {
+                        for depth in [0, 3, 5] {
+                            let actual = DeepseekV41Model.submitEveryDecodeLayer(
+                                enabled: enabled, count: count, logits: logits, verify: verify, draftDepth: depth)
+                            XCTAssertEqual(actual, enabled && logits && count == 1 && !verify && depth == 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testAlignedConeOnlyForFreshOrdinaryPrefill() {
         for enabled in [false, true] {
             for offset in [0, 47] {

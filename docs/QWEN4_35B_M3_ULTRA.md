@@ -60,6 +60,40 @@ this option reduced sampled peak process footprint from 39.63 to 35.57
 GiB. Effective prefill fell from 2,922 to 2,886 tokens/s. Leave it off
 when prefill speed matters most.
 
+### Experimental burst scheduling and memory limits
+
+These switches default to off. Set them on a dedicated development server
+before launch. Measure each separately against your workload.
+
+- `AFM_QWEN4_FAIR_BURST=1` rotates between cold text requests after each
+  cache-only prompt chunk. Once a request starts streaming, its decode
+  can advance before the next prompt chunk. Earlier requests can wait
+  longer for their first token. Use the grouped configuration above with
+  `AFM_QWEN4_BURST=1` and `AFM_QWEN4_INTERLEAVED_DECODE=1`. The scheduler
+  requires 2–8 requests and separate caches. The ordinary scheduler
+  handles prefix caching, speculative sessions, media, masked prompts,
+  continuous admission and batches with active decodes.
+- `AFM_QWEN4_TIGHT_PREFILL=1` with `AFM_QWEN4_BOUND_PREFILL=1` submits
+  one layer at a time and waits after four layers. It takes precedence
+  over compact mode. It can reduce peak footprint at a cost to prefill
+  throughput. Prompt chunk lengths and model precision stay unchanged.
+
+In a 512 GiB M3 Ultra sweep, the grouped configuration above also used
+`AFM_QWEN4_SUBMIT_EACH=1`, `AFM_QWEN4_BATCH_POSITIONS=1` and
+`AFM_QWEN4_BURST=1`. Adding fair scheduling reduced the longest gap
+between nonempty streaming events across all 12 concurrent cases.
+With eight clients at 128K the gap fell from 322 s to 0.49 s, while
+median time to first text rose from 210 s to 366 s. The last client
+received text after 367 s instead of 371 s. Use this mode for a batch
+that can wait for its first tokens. Avoid it when early responses matter.
+
+The sweep generated 256 tokens per request with three rounds at 4K
+and one each at 16K, 64K and 128K. All 90 outputs, including the
+single-client controls, matched the previous build. Separately, at 4K
+with four clients, adding tight prefill reduced sampled peak process
+footprint from 38.94 to 32.62 GiB. Effective prefill fell from 2,980 to
+2,813 tokens/s, measured through the last client's first visible text.
+
 ### Unbounded prefill
 
 Setting `AFM_QWEN4_BOUND_PREFILL=0` with burst collection enabled let the

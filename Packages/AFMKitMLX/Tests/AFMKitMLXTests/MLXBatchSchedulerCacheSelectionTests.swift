@@ -286,6 +286,39 @@ final class MLXBatchSchedulerCacheSelectionTests: XCTestCase {
         XCTAssertEqual(captured.1, [["saved"]])
     }
 
+    func testFairBurstRequiresColdIndependentTextCohort() {
+        func allowed(_ count: Int, text: Bool = true, rows: Bool = true,
+                     cold: Bool = true, radix: Bool = false, continuous: Bool = false) -> Bool {
+            BatchScheduler.permitsFairBurst(
+                count: count, collectsText: text, interleavedRows: rows,
+                cold: cold, prefixCaching: radix, continuous: continuous)
+        }
+        for count in [2, 4, 8] {
+            XCTAssertTrue(allowed(count))
+            XCTAssertFalse(allowed(count, text: false))
+            XCTAssertFalse(allowed(count, rows: false))
+            XCTAssertFalse(allowed(count, cold: false))
+            XCTAssertFalse(allowed(count, radix: true))
+            XCTAssertFalse(allowed(count, continuous: true))
+        }
+        for count in [0, 1, 9] { XCTAssertFalse(allowed(count)) }
+    }
+
+    func testQwenPromptTurnPreservesEveryRowAndFinalProjection() {
+        for size in [1, 512, 513, 1024, 4095, 4096, 4097, 131072] {
+            for step in [128, 512, 1024] {
+                var offset = 0
+                while let range = BatchScheduler.qwenPromptTurn(size: size, offset: offset, step: step) {
+                    XCTAssertEqual(range, offset..<(offset + step))
+                    offset += step
+                }
+                XCTAssertEqual(size - offset, (size - 1) % step + 1)
+            }
+        }
+        XCTAssertNil(BatchScheduler.qwenPromptTurn(size: 9, offset: 0, step: 0))
+        XCTAssertNil(BatchScheduler.qwenPromptTurn(size: 9, offset: 9, step: 1))
+    }
+
     func testInitialTextBurstWaitIsBoundedByCapacityAndWindow() {
         for limit in [1, 2, 4, 8] {
             for count in 0...(limit + 1) {
