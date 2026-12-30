@@ -2214,6 +2214,33 @@ final class Qwen4ExpQSAIndexer: Module {
         ProcessInfo.processInfo.environment[
             "AFM_QWEN_DEFER_DENSE_QSA_QUERY"
         ] != "0"
+    // Keep the FP32 matmul, then read each of the four score planes once.
+    // Reuse the precomputed tie-break vector to preserve rounding at ties.
+    private static let fusePrefillScores =
+        ProcessInfo.processInfo.environment["AFM_QWEN4_FUSED_SCORES"] == "1"
+    private static let foldScores = MLXFast.metalKernel(
+        name: "afm_qwen4_fold_scores",
+        inputNames: ["raw", "bias"], outputNames: ["scores"],
+        source: """
+            const uint pos = thread_position_in_grid.x;
+            const uint columns = raw_shape[3];
+            const uint plane = raw_shape[2] * columns;
+            float sum = max(raw[pos], 0.0f);
+            sum += max(raw[pos + plane], 0.0f);
+            sum += max(raw[pos + 2 * plane], 0.0f);
+            sum += max(raw[pos + 3 * plane], 0.0f);
+            scores[pos] = sum - bias[pos % columns];
+            """)
+
+    static func foldedScores(_ raw: MLXArray, bias: MLXArray) -> MLXArray {
+        let rows = raw.dim(2), columns = raw.dim(3)
+        precondition(raw.shape == [1, 4, rows, columns] && raw.dtype == .float32)
+        precondition(bias.shape == [1, 1, columns] && bias.dtype == .float32)
+        return foldScores([raw, bias], grid: (rows * columns, 1, 1),
+                          threadGroup: (256, 1, 1), outputShapes: [[1, rows, columns]],
+                          outputDTypes: [.float32], cacheConfiguration: true)[0]
+    }
+
     private static let scoreSheetBudgetBytes = 256 * 1_024 * 1_024
     private static let scoreBytes = MemoryLayout<Float>.size
     private static let minimumScoreRows = 16
@@ -2642,6 +2669,7 @@ final class Qwen4ExpQSAIndexer: Module {
             queries: queries,
             blockKeys: blockKeys,
             scoreKeyBank: scoreKeyBank,
+            ordinaryPrefill: verificationPolicy == nil,
             previousOffset: previousOffset,
             totalLength: totalLength)
 
@@ -2842,6 +2870,7 @@ final class Qwen4ExpQSAIndexer: Module {
         queries: MLXArray,
         blockKeys: MLXArray,
         scoreKeyBank: MLXArray?,
+        ordinaryPrefill: Bool,
         previousOffset: Int,
         totalLength: Int
     ) -> MLXArray {
@@ -2862,7 +2891,9 @@ final class Qwen4ExpQSAIndexer: Module {
             // against its own incremental bank.
             batch == 1 ? $0 : expandedDimensions($0, axis: 1)
         }
-        func composedScoreSheet(_ queryChunk: MLXArray) -> MLXArray {
+        let fused = Self.fusePrefillScores && ordinaryPrefill && batch == 1 && heads == 4
+            && length >= 128 && Device.defaultDevice().deviceType == .gpu
+        func composedScoreSheet(_ queryChunk: MLXArray, bias: MLXArray) -> MLXArray {
             if composedKeyBank == nil {
                 let keyBank = blockKeys.asType(.float32).swappedAxes(-1, -2)
                 // Queries are [B,H,Q,D], while the bank is [B,D,K]. For B>1
@@ -2872,9 +2903,9 @@ final class Qwen4ExpQSAIndexer: Module {
                     ? keyBank
                     : expandedDimensions(keyBank, axis: 1)
             }
-            return maximum(
-                matmul(queryChunk.asType(.float32), composedKeyBank!),
-                MLXArray(0)).sum(axis: 1)
+            let dots = matmul(queryChunk.asType(.float32), composedKeyBank!)
+            if fused { return Self.foldedScores(dots, bias: bias) }
+            return maximum(dots, MLXArray(0)).sum(axis: 1) - bias
         }
         let blockIDs = MLX.arange(completeBlocks, dtype: .int32)[
             .newAxis, .newAxis, 0...]
@@ -2898,8 +2929,7 @@ final class Qwen4ExpQSAIndexer: Module {
                     to: [batch, rows, selectedCapacity])
             } else {
                 let queryChunk = queries[0..., 0..., start ..< end, 0...]
-                let rawScores = composedScoreSheet(queryChunk)
-                let biasedScores = rawScores - tieBreak
+                let biasedScores = composedScoreSheet(queryChunk, bias: tieBreak)
                 if let fused = Qwen4ExpQSAVerifyRadixSelection.call(
                     scores: biasedScores,
                     visibleBlockCounts: (start..<end).map {

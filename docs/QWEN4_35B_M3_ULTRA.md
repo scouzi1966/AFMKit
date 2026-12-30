@@ -156,6 +156,34 @@ the full rotation for long interactive streams. All 90 timed responses
 per configuration matched the full-rotation control across 4K, 16K,
 64K and 128K at one, two, four and eight clients.
 
+### Fusing QSA scores during prompt processing
+
+Set `AFM_QWEN4_FUSED_SCORES=1` before launching the server to test the
+four-head QSA score kernel. The default is off. For an ordinary GPU
+prefill with one row of at least 128 tokens, it keeps the FP32 matrix
+multiplication, then combines the positive scores across the four heads
+and subtracts the existing tie-break bias in one Metal dispatch. It
+leaves the block budget, selection and attention calculation unchanged.
+One-token decode and verification use the original path.
+
+The 512 GiB M3 Ultra ran the community 4-bit checkpoint with the bounded
+full rotation and trimming settings above. Only the score option changed
+between runs of the same executable. Each request generated 256 tokens
+with zero cache hits. Time to first visible text is measured from the
+common burst start.
+
+| Prompt | Clients | Median first text off / on, s | Effective prefill off / on, tokens/s | Peak footprint off / on, GiB |
+| --- | ---: | ---: | ---: | ---: |
+| 4K | 8 | 9.97 / 9.98 | 2,974.90 / 2,973.91 | 39.83 / 39.82 |
+| 128K | 1 | 46.57 / 45.57 | 2,814.40 / 2,875.97 | 47.95 / 47.94 |
+| 128K | 8 | 365.63 / 358.28 | 2,854.75 / 2,913.32 | 75.84 / 75.61 |
+
+All 90 timed responses matched the control by hash across 4K, 16K,
+64K and 128K with one, two, four and eight clients. The 4K cells used
+three bursts each and the longer cells used one. Peak footprint rose in
+seven of 16 cells. Use the separate buffer pool option below to reduce
+unused buffers. The score kernel alone gave no consistent memory savings.
+
 ### Limiting unused buffers and testing packed expert reads
 
 Both options below are off by default. Set either or both before launching

@@ -5,6 +5,20 @@ import XCTest
 @testable import MLXLLM
 
 final class QwenQSAScorePrecisionTests: XCTestCase {
+    func testFourHeadPrefillFoldPreservesFloat32Scores() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for (rows, columns) in [(1, 513), (128, 1024), (233, 1973), (32, 32768)] {
+            let count = 4 * rows * columns
+            let values = (arange(count).asType(.float32) % 521 - 79) / 157
+            let raw = values.reshaped(1, 4, rows, columns)
+            let bias = (arange(columns).asType(.float32) * Float(1e-7)).reshaped(1, 1, columns)
+            let expected = maximum(raw, MLXArray(0)).sum(axis: 1) - bias
+            let actual = Qwen4ExpQSAIndexer.foldedScores(raw, bias: bias)
+            XCTAssertEqual(actual.shape, expected.shape)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self), "shape \(raw.shape)")
+        }
+    }
+
     /// A one-head indexer exercises the generic score fallback without changing
     /// process environment. All inputs are exactly representable in BF16, but
     /// rounding the products before their sum reverses two unambiguous ranks.

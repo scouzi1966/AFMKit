@@ -295,6 +295,8 @@ final class V41Weights {
     private let tiled: [String: V41DenseTile]
     private let experts: [[Projection]]
     private let groupedOutput: Bool
+    private let singleDense: Bool
+    private let routedDown: Bool
     private let pairedDecode: Bool
 
     struct Projection {
@@ -313,6 +315,8 @@ final class V41Weights {
 
     init(directory: URL, layout: AFMDeepseekV41Layout, draft: Bool = false) throws {
         self.layout = layout
+        self.singleDense = !draft && ProcessInfo.processInfo.environment["AFM_V41_SINGLE_DENSE"] == "1"
+        self.routedDown = !draft && ProcessInfo.processInfo.environment["AFM_V41_ROUTED_DOWN"] == "1"
         self.pairedDecode = !draft && ProcessInfo.processInfo.environment["AFM_V41_PAIRED_DECODE"] == "1"
         self.groupedOutput = !draft && ProcessInfo.processInfo.environment["AFM_V41_GROUPED_OUTPUT"] == "1"
         let index = try V41ShardIndex(directory: directory, draft: draft)
@@ -501,6 +505,13 @@ final class V41Weights {
             return V41DecodeMetal.groupedOutput(
                 x, weight: self[prefix + ".weight"], scale: self[prefix + ".scale"])
         }
+        if singleDense, x.ndim == 2, x.dim(0) == 1, x.dtype == .bfloat16,
+           x.dim(1).isMultiple(of: 256), Device.defaultDevice().deviceType == .gpu {
+            let w = self[prefix + ".weight"]
+            if w.ndim == 2, w.dim(0).isMultiple(of: 32) {
+                return V41DecodeMetal.singleDense(x, weight: w, scale: self[prefix + ".scale"])
+            }
+        }
         // At six rows and below, direct FP8 matvec avoids the cost of a full tile.
         if x.dtype == .bfloat16, (7...24).contains(x.dim(0)), let tile = tiled[prefix] {
             return tile(x)
@@ -682,6 +693,10 @@ final class V41Weights {
             let bank = projections[index]
             if let tiles {
                 return tiles.project(input, weight: bank.weight, scales: bank.scales, down: index == 1)
+            }
+            if index == 1, routedDown, !sorted, routes == 6, input.shape == [1, 6, 1, 2304],
+               input.dtype == .bfloat16, selected.dtype == .uint32, Device.defaultDevice().deviceType == .gpu {
+                return V41DecodeMetal.routedDown(input, ids: selected, weight: bank.weight, scale: bank.scales)
             }
             if index == 1, let small, Self.useSmallDown {
                 return small(input, weight: bank.weight, scales: bank.scales)

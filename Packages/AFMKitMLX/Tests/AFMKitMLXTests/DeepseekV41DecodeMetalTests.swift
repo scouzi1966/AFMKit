@@ -3,6 +3,47 @@ import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41DecodeMetalTests: XCTestCase {
+    func testSingleDenseMatchesMLXAcrossFlashWidths() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for k in [1280, 2304, 5120, 6144, 8192] {
+            let n = 256
+            let base = arange(n / 32).reshaped(-1, 1)
+            let tiles = ((base + arange(k / 32)) % 17 + 111).asType(.uint8)
+            let scales = contiguous(repeated(tiles, count: 32, axis: 0))
+            let raw = arange(n * k / 4).asType(.uint32).reshaped(n, k / 4)
+            let w = (raw * MLXArray(UInt32(1597334677))) & MLXArray(UInt32(0xfdfdfdfd))
+            for period in [37, 113, 197] {
+                let values = (arange(k).asType(.float32) % period - 17) / 17
+                let x = V41Weights.fp8(values.reshaped(1, k).asType(.bfloat16))
+                let expected = quantizedMM(x, w, scales: scales, biases: nil,
+                                           groupSize: 32, bits: 8, mode: .mxfp8)
+                let actual = V41DecodeMetal.singleDense(x, weight: w, scale: scales)
+                XCTAssertEqual(actual.shape, expected.shape)
+                XCTAssertEqual(actual.dtype, expected.dtype)
+                XCTAssertTrue((actual .== expected).all().item(Bool.self), "width \(k)")
+            }
+        }
+    }
+
+    func testRoutedDownMatchesMLXWithIndependentInputs() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let k = 2304, n = 5120, experts = 7
+        let ids = MLXArray([UInt32(6), 4, 0, 1, 5, 2]).reshaped(1, 6)
+        let raw = arange(experts * n * k / 8).asType(.uint32).reshaped(experts, n, k / 8)
+        let w = raw * MLXArray(UInt32(2654435761))
+        let base = arange(experts * n * k / 32).reshaped(experts, n, k / 32)
+        let scales = (base % 17 + 110).asType(.uint8)
+        for period in [37, 113, 197] {
+            let input = (arange(6 * k).asType(.float32) % period - 17) / 17
+            let x = V41Weights.fp8(input.reshaped(1, 6, 1, k).asType(.bfloat16))
+            let expected = V41Weights.Projection(weight: w, scales: scales)(x, ids, sorted: false)
+            let actual = V41DecodeMetal.routedDown(x, ids: ids, weight: w, scale: scales)
+            XCTAssertEqual(actual.shape, expected.shape)
+            XCTAssertEqual(actual.dtype, expected.dtype)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+        }
+    }
+
     func testRoutedPairMatchesMLXFastGather() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let k = 5120, n = 2304, experts = 7

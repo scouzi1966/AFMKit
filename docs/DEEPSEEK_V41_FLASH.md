@@ -175,6 +175,34 @@ All seven timed responses and three warmups matched the control by hash.
 Both runs passed 19 answer and retrieval checks. These small gains apply
 to this configuration. Test other checkpoints before enabling it.
 
+### Single-token dense and routed down projections on Flash 1214
+
+Two additional Metal paths are available for a target loaded without
+a draft. Both are off by default. Set either variable before launch.
+
+* `AFM_V41_SINGLE_DENSE=1` reuses the grouped FP8 reduction on aligned
+  two-dimensional projections with one BF16 input row. The loader
+  expands the 32-by-32 exponent tiles across their output rows.
+* `AFM_V41_ROUTED_DOWN=1` computes the MXFP4 down projection for six
+  unsorted routes. Each route has its own 2,304-element input. Its SIMD
+  lanes accumulate eight products per iteration before applying the scale.
+
+On the 512 GiB M3 Ultra, both measurements used the same executable,
+`AFM_V41_SUBMIT_EACH=1`, grouped output, paired projections and the
+single-client settings above. Both new variables changed together.
+Each timed response had 512 generated tokens.
+
+| Input and sampling | Trials | Both off, decode tokens/s | Both on, decode tokens/s |
+| --- | ---: | ---: | ---: |
+| 4,096 mixed | 3 | 33.45 | 33.95 |
+| 4,096 greedy | 2 | 33.39 | 34.08 |
+| 32,256 mixed | 2 | 32.05 | 32.76 |
+
+The seven timed responses and three warmups matched by hash. Each run
+passed 19 answer and retrieval checks. Median mixed prefill measured
+592.22 and 591.92 tokens/s at 4,096 tokens, respectively. Recheck output
+equality on other hardware or checkpoints.
+
 ### M3 Ultra throughput experiment
 
 Use a development binary built against this checkout. This configuration

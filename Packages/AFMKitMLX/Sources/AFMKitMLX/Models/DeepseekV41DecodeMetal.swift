@@ -4,12 +4,10 @@ enum V41DecodeMetal {
     // Match MLX's FP8 vector reduction. Each lane consumes two packed
     // words and applies one E8M0 scale to the sum of eight products.
     private static let single = MLXFast.metalKernel(
-        name: "afm_v41_grouped_output",
+        name: "afm_v41_single_fp8",
         inputNames: ["x", "w", "scales"], outputNames: ["y"],
         source: """
             constexpr uint Columns = 4;
-            constexpr uint K = 4096;
-            constexpr uint N = 1024;
             uint tid = thread_position_in_grid.x;
             uint lane = tid & 31;
             uint channel = (tid / 32) * Columns;
@@ -54,9 +52,23 @@ enum V41DecodeMetal {
         precondition(x.shape == [1, 8, 4096] && x.dtype == .bfloat16)
         precondition(weight.shape == [8, 1024, 1024] && weight.dtype == .uint32)
         precondition(scale.shape == [8, 1024, 128] && scale.dtype == .uint8)
-        return single([x, weight, scale], grid: (8 * 1024 * 32 / 4, 1, 1),
+        return single([x, weight, scale], template: [("K", 4096), ("N", 1024)],
+                      grid: (8 * 1024 * 32 / 4, 1, 1),
                       threadGroup: (128, 1, 1), outputShapes: [[1, 8, 1024]],
                       outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+
+    /// Single-token dense banks in the 1214 loader share the same 32x32
+    /// exponent tiles as the grouped output. K is a whole number of SIMD
+    /// passes, so the fast MLX matvec uses eight inputs per lane.
+    static func singleDense(_ x: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
+        let k = x.dim(-1), n = weight.dim(0)
+        precondition(x.shape == [1, k] && x.dtype == .bfloat16 && k.isMultiple(of: 256))
+        precondition(weight.shape == [n, k / 4] && weight.dtype == .uint32 && n.isMultiple(of: 32))
+        precondition(scale.shape == [n, k / 32] && scale.dtype == .uint8)
+        return single([x, weight, scale], template: [("K", k), ("N", n)],
+                      grid: (n * 32 / 4, 1, 1), threadGroup: (128, 1, 1),
+                      outputShapes: [[1, n]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
     // One SIMD group reuses each packed E4M3 word across verification
@@ -186,6 +198,54 @@ enum V41DecodeMetal {
                       grid: (ids.size * n * 32 / columns, 1, 1), threadGroup: (128, 1, 1),
                       outputShapes: [[1, 6, 1, 2 * n]], outputDTypes: [.bfloat16],
                       cacheConfiguration: true)[0]
+    }
+
+    // Unlike the gate projection, the 2304-wide down bank uses MLX's
+    // eight-input reduction. Each of the six routes has its own input.
+    private static let down = MLXFast.metalKernel(
+        name: "afm_v41_routed_down",
+        inputNames: ["x", "w", "scales", "ids"], outputNames: ["y"],
+        source: """
+            const uint tid = thread_position_in_grid.x;
+            const uint lane = tid & 31;
+            const uint row = (tid / 32) * 4;
+            const uint route = row / 5120;
+            const uint base = uint(ids[route]) * 5120 + row % 5120;
+            auto v = reinterpret_cast<const device bfloat4*>(x) + route * 576;
+            float sums[4] = {};
+            for (uint i = lane; i < 288; i += 32) {
+                float4 a = float4(v[i * 2]);
+                float4 b = float4(v[i * 2 + 1]);
+                #pragma unroll
+                for (uint col = 0; col < 4; ++col) {
+                    uint p = w[(base + col) * 288 + i];
+                    uint e = uint(scales[(base + col) * 72 + i / 4]);
+                    float s = as_type<float>(e == 0 ? 0x00400000u : e << 23);
+                    float2 acc = 0.0f;
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) {
+                        uint q = p >> (4 * j);
+                        uint h = ((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12);
+                        acc += float2(a[j], b[j]) * float2(as_type<half2>(h) * half(16384));
+                    }
+                    sums[col] += (acc.x + acc.y) * s;
+                }
+            }
+            #pragma unroll
+            for (uint col = 0; col < 4; ++col) {
+                float total = simd_sum(sums[col]);
+                if (lane == 0) y[row + col] = bfloat(total);
+            }
+            """)
+
+    static func routedDown(_ x: MLXArray, ids: MLXArray, weight: MLXArray, scale: MLXArray) -> MLXArray {
+        precondition(x.shape == [1, 6, 1, 2304] && x.dtype == .bfloat16)
+        precondition(ids.shape == [1, 6] && ids.dtype == .uint32)
+        precondition(weight.shape == [weight.dim(0), 5120, 288] && weight.dtype == .uint32)
+        precondition(scale.shape == [weight.dim(0), 5120, 72] && scale.dtype == .uint8)
+        return down([x, weight, scale, ids], grid: (6 * 5120 * 32 / 4, 1, 1),
+                    threadGroup: (128, 1, 1), outputShapes: [[1, 6, 1, 5120]],
+                    outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
     // Gate and up are separate checkpoint banks. Compute their output
