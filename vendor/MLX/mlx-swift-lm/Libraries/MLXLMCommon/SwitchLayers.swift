@@ -1673,18 +1673,73 @@ enum Qwen4PrefillReduction {
             for (uint j = 0; j < WIDTH; ++j) result[p + j] = acc[j];
         """)
 
-    static func pack(_ input: MLXArray, indices: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+
+    // The Qwen4 router supplies 8 indices per token in 0..<256. For
+    // complete 256-route groups, rank each source stably within its expert
+    // using one mask per 32 lanes. Scanning counts in expert-major order
+    // then yields the global offsets without a general comparison sort.
+    private static let countingSort = ProcessInfo.processInfo.environment["AFM_QWEN4_COUNT_ROUTES"] == "1"
+    private static let counts = MLXFast.metalKernel(
+        name: "afm_qwen4_local_order", inputNames: ["ids"], outputNames: ["ranks", "sizes"],
+        source: """
+            threadgroup metal::atomic_uint bins[2048];
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint i = thread_position_in_grid.x;
+            const uint block = threadgroup_position_in_grid.x;
+            const uint bit = 1u << (tid & 31);
+            const uint key = ids[i] & 255u;
+            for (uint j = tid; j < 2048; j += 256)
+                metal::atomic_store_explicit(&bins[j], 0u, metal::memory_order_relaxed);
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::atomic_fetch_or_explicit(&bins[key * 8 + tid / 32], bit, metal::memory_order_relaxed);
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            uint rank = 0, count = 0;
+            for (uint j = 0; j < 8; ++j) {
+                uint mask = metal::atomic_load_explicit(&bins[key * 8 + j], metal::memory_order_relaxed);
+                if (j <= tid / 32) rank += metal::popcount(j == tid / 32 ? mask & (bit - 1) : mask);
+                count += metal::popcount(metal::atomic_load_explicit(&bins[tid * 8 + j], metal::memory_order_relaxed));
+            }
+            ranks[i] = rank;
+            sizes[tid * threadgroups_per_grid.x + block] = count;
+        """)
+    private static let reorder = MLXFast.metalKernel(
+        name: "afm_qwen4_apply_order", inputNames: ["ids", "ranks", "prefix"],
+        outputNames: ["order", "expert", "inverse"], source: """
+            const uint i = thread_position_in_grid.x;
+            const uint key = ids[i] & 255u;
+            const uint bin = key * threadgroups_per_grid.x + threadgroup_position_in_grid.x;
+            const uint p = prefix[bin] + ranks[i];
+            order[p] = i;
+            expert[p] = key;
+            inverse[i] = p;
+        """)
+
+    static func pack(_ input: MLXArray, indices: MLXArray,
+                     useCounts: Bool? = nil) -> (MLXArray, MLXArray, MLXArray) {
         let count = indices.size
         let ids = indices.flattened()
-        let order = argSort(ids)
-        let permutation = scatter(
-            [order, ids], grid: (count, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[count], [count]],
-            outputDTypes: [.uint32, ids.dtype], cacheConfiguration: true)
+        let order, expert, inverse: MLXArray
+        if (useCounts ?? countingSort), count >= 1024, count.isMultiple(of: 256) {
+            let ranks = counts([ids], grid: (count, 1, 1), threadGroup: (256, 1, 1),
+                               outputShapes: [[count], [count]], outputDTypes: [.uint32, .uint32],
+                               cacheConfiguration: true)
+            let prefix = cumsum(ranks[1], inclusive: false)
+            let perm = reorder([ids, ranks[0], prefix], grid: (count, 1, 1), threadGroup: (256, 1, 1),
+                               outputShapes: [[count], [count], [count]], outputDTypes: [.uint32, .uint32, .uint32],
+                               cacheConfiguration: true)
+            (order, expert, inverse) = (perm[0], perm[1], perm[2])
+        } else {
+            order = argSort(ids)
+            let permutation = scatter(
+                [order, ids], grid: (count, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[count], [count]],
+                outputDTypes: [.uint32, ids.dtype], cacheConfiguration: true)
+            (expert, inverse) = (permutation[1], permutation[0])
+        }
         let x = gather(
             [order, input], grid: (count * 256, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[count, 1, 2048]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
-        return (x, permutation[1], permutation[0])
+        return (x, expert, inverse)
     }
 
     static func combine(_ down: MLXArray, inverse: MLXArray, scores: MLXArray) -> MLXArray {

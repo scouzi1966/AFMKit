@@ -203,6 +203,31 @@ passed 19 answer and retrieval checks. Median mixed prefill measured
 592.22 and 591.92 tokens/s at 4,096 tokens, respectively. Recheck output
 equality on other hardware or checkpoints.
 
+### Fused residual update and narrower paired projection
+
+Two additional experiments are off by default on Flash 1214.
+
+* `AFM_V41_FUSED_RESIDUAL=1` combines the six expert outputs and the shared
+  output, rounds the sum to BF16, then expands the four residual streams in
+  the same kernel. It applies to one BF16 row on GPU without a draft.
+* `AFM_V41_NARROW_PAIR=1` computes two output columns per SIMD group
+  instead of four when `AFM_V41_PAIRED_DECODE=1` selects the paired kernel.
+
+On a 512 GiB M3 Ultra, we tested both together against the same binary
+with both off. Both runs used full prefill in 512-token steps, one client,
+no prefix reuse or draft, and the grouped, paired, single-dense and
+routed-down paths above. Each timed response contained 512 tokens.
+
+| Prompt and sampling | Trials | Decode off / on (tokens/s) | Prefill off / on (tokens/s) |
+| --- | ---: | ---: | ---: |
+| 4,096 mixed | 3 | 33.96 / 34.54 | 594.44 / 594.07 |
+| 4,096 greedy | 2 | 34.17 / 34.70 | 591.74 / 591.21 |
+| 32,256 mixed | 2 | 32.71 / 33.36 | 752.24 / 751.90 |
+
+The seven timed outputs and three warmups matched by hash, and both
+runs passed 19 checks. The small prefill differences do not establish
+a gain. These measurements do not apply to bounded prefill or DSpark.
+
 ### M3 Ultra throughput experiment
 
 Use a development binary built against this checkout. This configuration

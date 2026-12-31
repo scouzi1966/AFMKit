@@ -298,6 +298,7 @@ final class V41Weights {
     private let singleDense: Bool
     private let routedDown: Bool
     private let pairedDecode: Bool
+    private let narrowPair: Bool
 
     struct Projection {
         let weight: MLXArray
@@ -317,6 +318,7 @@ final class V41Weights {
         self.layout = layout
         self.singleDense = !draft && ProcessInfo.processInfo.environment["AFM_V41_SINGLE_DENSE"] == "1"
         self.routedDown = !draft && ProcessInfo.processInfo.environment["AFM_V41_ROUTED_DOWN"] == "1"
+        self.narrowPair = !draft && ProcessInfo.processInfo.environment["AFM_V41_NARROW_PAIR"] == "1"
         self.pairedDecode = !draft && ProcessInfo.processInfo.environment["AFM_V41_PAIRED_DECODE"] == "1"
         self.groupedOutput = !draft && ProcessInfo.processInfo.environment["AFM_V41_GROUPED_OUTPUT"] == "1"
         let index = try V41ShardIndex(directory: directory, draft: draft)
@@ -647,7 +649,37 @@ final class V41Weights {
             outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
-    func moe(_ x: MLXArray, layer: Int) -> MLXArray {
+    // Preserve the BF16 rounding point between the six-expert reduction
+    // and the FP32 four-stream residual update.
+    private static let combineExpand = MLXFast.metalKernel(
+        name: "afm_v41_combine_expand",
+        inputNames: ["routed", "shared", "residual", "post", "comb"], outputNames: ["out"],
+        source: """
+            uint d = thread_position_in_grid.x;
+            float sum = 0;
+            for (uint j = 0; j < 6; ++j) sum += float(routed[j * D + d]);
+            float block = float(bfloat(sum + float(shared[d])));
+            for (uint dst = 0; dst < 4; ++dst) {
+                float value = block * post[dst];
+                for (uint src = 0; src < 4; ++src)
+                    value += comb[4 * src + dst] * float(residual[src * D + d]);
+                out[dst * D + d] = bfloat(value);
+            }
+            """)
+
+    static func combineAndExpand(_ routed: MLXArray, shared: MLXArray,
+                                 residual: MLXArray, post: MLXArray, comb: MLXArray) -> MLXArray {
+        precondition(routed.size == 6 * 5120 && shared.size == 5120)
+        precondition(residual.shape == [1, 4, 5120] && residual.dtype == .bfloat16)
+        precondition(post.size == 4 && comb.size == 16)
+        return combineExpand(
+            [routed, shared, residual, post.asType(.float32), comb.asType(.float32)],
+            template: [("D", 5120)], grid: (5120, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [residual.shape], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+
+    func moe(_ x: MLXArray, layer: Int,
+             expand: (residual: MLXArray, post: MLXArray, comb: MLXArray)? = nil) -> MLXArray {
         let p = Self.root(layer) + "ffn."
         let logits = linear(x.asType(.float32), p + "gate")
         let routes = layer < 40 ? 6 : 3
@@ -717,7 +749,7 @@ final class V41Weights {
             let gate = projections[0], up = projections[2]
             let pair = V41DecodeMetal.routedPair(
                 inputs, ids: selected, gate: gate.weight, gateScale: gate.scales,
-                up: up.weight, upScale: up.scales)
+                up: up.weight, upScale: up.scales, narrow: narrowPair)
             hidden = Self.expertHidden(pair, scores: factors)
         } else if Self.usePairedExperts, !sorted, inputs.dtype == .bfloat16 {
             let gate = projections[0], up = projections[2]
@@ -738,6 +770,10 @@ final class V41Weights {
         if routes == 3 {
             let result = routed.reshaped(-1, 3, 5120).asType(.float32).sum(axis: 1)
             return (result + sharedOutput.asType(.float32)).asType(.bfloat16)
+        }
+        if let expand {
+            return Self.combineAndExpand(routed, shared: sharedOutput, residual: expand.residual,
+                                         post: expand.post, comb: expand.comb)
         }
         return Self.combine(routed, shared: sharedOutput)
     }

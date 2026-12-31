@@ -591,6 +591,22 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
             shape: prompt, layerCount: 48, policy: nil, enabled: true), 0)
     }
 
+    func testPackedPrefillRowRanks() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for n in [37, 128, 1024] {
+            let x = MLXArray(0..<(n * 2048)).asType(.bfloat16).reshaped(1, n, 2048)
+            for modulus in [1, 67, 256] {
+                let ids = (0..<(n * 8)).map { UInt32(($0 * 17) % modulus) }
+                let indices = MLXArray(ids).reshaped(1, n, 8)
+                let a = Qwen4PrefillReduction.pack(x, indices: indices, useCounts: false)
+                let b = Qwen4PrefillReduction.pack(x, indices: indices, useCounts: true)
+                for (left, right) in [(a.0, b.0), (a.1, b.1), (a.2, b.2)] {
+                    XCTAssertTrue((left .== right).all().item(Bool.self))
+                }
+            }
+        }
+    }
+
     func testCommunityByteSelectionPreservesBlockOrderAndTies() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         for count in [513, 1112, 1113, 2048] {

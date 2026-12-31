@@ -42,7 +42,7 @@ Never copy arbitrary settings from a request into the process environment. Only 
 ## Built-ins and custom policies
 
 - **Quality** keeps ordinary decoding and full prompt processing by default.
-- **Balanced** uses full prompt processing. On M3 Ultra it can use depth 3 for Muse when the caller supplies a compatible local assistant.
+- **Balanced** uses full prompt processing. On M3 Ultra it selects depth 5 for eligible Muse requests with automatic prefill and a compatible local assistant. With a custom prefill step it retains depth 3. An explicit depth still takes precedence.
 - **Speed** permits bounded prefill on qualified DeepSeek systems or an experimental depth of 7 with a local Muse assistant. Qwen4 keeps ordinary decoding by default on all three presets. See the [M3 Ultra measurements](QWEN4_35B_M3_ULTRA.md).
 
 The caller can override supported settings before resolution. For Qwen4 and Muse, a managed external assistant must be a local directory whose `config.json` declares exactly `["DFlash2DraftModel"]` in `architectures`. Qwen4 DFlash2 accepts depths 1 through 7 and Muse accepts 1 through 15. Leave the assistant unset to use Qwen4's embedded head with explicit MTP.

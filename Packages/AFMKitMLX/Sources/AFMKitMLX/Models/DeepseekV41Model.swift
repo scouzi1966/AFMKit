@@ -323,6 +323,7 @@ final class DeepseekV41Model: Module, LanguageModel {
         }
     }
 
+    private static let fuseResidual = ProcessInfo.processInfo.environment["AFM_V41_FUSED_RESIDUAL"] == "1"
     private static let submitEach = ProcessInfo.processInfo.environment["AFM_V41_SUBMIT_EACH"] == "1"
     private static let parallelProposals = ProcessInfo.processInfo.environment["AFM_V41_PARALLEL_DRAFT"] == "1"
     let batchDraft = ProcessInfo.processInfo.environment["AFM_V41_BATCH_DRAFT"] == "1"
@@ -903,6 +904,11 @@ final class DeepseekV41Model: Module, LanguageModel {
         let ffnMix = mix(residual, prefix: key + "hc_ffn")
         let hidden = MLXFast.rmsNorm(Self.collapse(residual, attnMix.pre),
             weight: weights[key + "ffn_norm.weight"], eps: Self.epsilon)
+        if Self.fuseResidual, draftDepth == 0, layer < 40,
+           residual.shape == [1, 4, Self.width], residual.dtype == .bfloat16,
+           Device.defaultDevice().deviceType == .gpu {
+            return (weights.moe(hidden, layer: layer, expand: (residual, ffnMix.post, ffnMix.comb)), ffnMix.pre)
+        }
         let output = DeepseekV4Math.hcExpand4(blockOut: weights.moe(hidden, layer: layer), residual: residual,
             post: ffnMix.post, comb: ffnMix.comb, hiddenSize: Self.width)
         return (output, ffnMix.pre)

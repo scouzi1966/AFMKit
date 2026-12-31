@@ -156,6 +156,22 @@ the full rotation for long interactive streams. All 90 timed responses
 per configuration matched the full-rotation control across 4K, 16K,
 64K and 128K at one, two, four and eight clients.
 
+### Counting expert routes during prefill
+
+`AFM_QWEN4_COUNT_ROUTES=1` enables an experimental stable ordering for
+the 256-expert 4-bit path. Each group of 256 routes computes local ranks.
+An exclusive prefix sum of per-expert counts supplies global offsets.
+The existing sort handles fewer than 1,024 routes or a partial group.
+Single-token decode keeps its existing path.
+
+On the 512 GiB M3 Ultra, changing only this flag in the same executable
+raised median effective prefill by 0.16% across 16 context and client
+combinations. All 90 completions matched by hash. In ten repeated 4K
+bursts per setting with eight clients, median aggregate throughput went
+from 119.84 to 120.02 tokens/s, while median time to first text increased
+from 9.94 to 10.08 seconds. The change remains off by default because
+the throughput difference was small and latency varied.
+
 ### Fusing QSA scores during prompt processing
 
 Set `AFM_QWEN4_FUSED_SCORES=1` before launching the server to test the

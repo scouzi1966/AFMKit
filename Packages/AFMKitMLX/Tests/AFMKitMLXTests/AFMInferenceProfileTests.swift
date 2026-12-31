@@ -52,7 +52,23 @@ final class AFMInferenceProfileTests: XCTestCase {
         try Data(#"{"architectures":["DFlash2DraftModel"]}"#.utf8).write(to: path.appendingPathComponent("config.json"))
         let balanced = try input.resolve(modelID: "m", family: .muse, hardware: ultra)
         XCTAssertTrue(balanced.mtp)
-        XCTAssertEqual(balanced.mtpDepth, 3)
+        XCTAssertEqual(balanced.mtpDepth, 5)
+        input.prefillStepSize = 512
+        let chunked = try input.resolve(modelID: "m", family: .muse, hardware: ultra)
+        XCTAssertEqual(chunked.prefillStepSize, 512)
+        XCTAssertEqual(chunked.mtpDepth, 3)
+        input.mtpDepth = 5
+        XCTAssertEqual(try input.resolve(modelID: "m", family: .muse, hardware: ultra).mtpDepth, 5)
+        input.prefillStepSize = nil
+        input.mtpDepth = 3
+        XCTAssertEqual(try input.resolve(modelID: "m", family: .muse, hardware: ultra).mtpDepth, 3)
+        input.mtpDepth = nil
+        input.mtp = true
+        let other = Profile.Hardware(device: "Apple M4 Pro", workingSet: 32 << 30)
+        XCTAssertEqual(try input.resolve(modelID: "m", family: .muse, hardware: other).mtpDepth, 3)
+        input.base = .quality
+        XCTAssertEqual(try input.resolve(modelID: "m", family: .muse, hardware: ultra).mtpDepth, 3)
+        input.mtp = nil
         input.base = .speed
         XCTAssertEqual(try input.resolve(modelID: "m", family: .muse, hardware: ultra).mtpDepth, 7)
         input.mtpDepth = 2

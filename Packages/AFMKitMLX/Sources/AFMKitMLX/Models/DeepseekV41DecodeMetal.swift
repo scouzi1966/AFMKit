@@ -185,8 +185,10 @@ enum V41DecodeMetal {
             """)
 
     static func routedPair(_ x: MLXArray, ids: MLXArray, gate: MLXArray, gateScale: MLXArray,
-                           up: MLXArray, upScale: MLXArray) -> MLXArray {
-        let n = 2304, columns = 4
+                           up: MLXArray, upScale: MLXArray, narrow: Bool = false) -> MLXArray {
+        // A narrower output tile reduces live accumulators per SIMD group.
+        // The sixteen-input lane reduction is unchanged.
+        let n = 2304, columns = narrow ? 2 : 4
         precondition(x.dtype == .bfloat16 && x.shape == [1, 1, 1, 5120])
         precondition(ids.shape == [1, 6] && ids.dtype == .uint32)
         precondition(gate.shape == [gate.dim(0), n, 640] && gate.shape == up.shape)

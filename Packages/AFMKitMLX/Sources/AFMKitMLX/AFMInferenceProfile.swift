@@ -195,7 +195,18 @@ public struct AFMInferenceProfile: Codable, Sendable, Equatable {
             if let assistant, mtp == true || (mtp == nil && ultra && base != .quality) {
                 plan.assistant = try Self.localDFlashAssistant(assistant)
                 plan.mtp = true
-                plan.mtpDepth = mtpDepth ?? (base == .speed && ultra ? 7 : 3)
+                // Verification width can change BF16 target decisions. The
+                // three-token preset stalled in long XHigh reasoning on M3 Ultra.
+                let presetDepth: Int
+                switch (base, ultra) {
+                case (.balanced, true):
+                    // Automatic and chunked prefill take different numerical
+                    // paths. Keep the previous depth for custom chunk sizes.
+                    presetDepth = prefillStepSize == nil ? 5 : 3
+                case (.speed, true): presetDepth = 7
+                default: presetDepth = 3
+                }
+                plan.mtpDepth = mtpDepth ?? presetDepth
                 plan.notes.append("Muse assistance is for greedy text only. Other requests use ordinary decoding.")
                 if plan.mtpDepth >= 7 {
                     plan.notes.append("Experimental draft depth. Check long answers for completion.")

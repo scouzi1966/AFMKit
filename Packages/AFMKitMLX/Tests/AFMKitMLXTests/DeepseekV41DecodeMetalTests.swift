@@ -1,8 +1,32 @@
 import MLX
 import XCTest
+import MLXLLM
 @testable import AFMKitMLX
 
 final class DeepseekV41DecodeMetalTests: XCTestCase {
+    func testRoutedResidualPreservesBFloat16Boundary() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let d = 5120
+        for period in [53, 97, 197] {
+            func values(_ n: Int) -> MLXArray {
+                (arange(n).asType(.float32) % period - 28) / 39
+            }
+            let routed = values(6 * d).asType(.bfloat16).reshaped(1, 6, 1, d)
+            let shared = (-values(d)).asType(.bfloat16).reshaped(1, d)
+            let residual = values(4 * d).asType(.bfloat16).reshaped(1, 4, d)
+            let post = values(4).reshaped(1, 4)
+            let comb = values(16).reshaped(1, 4, 4)
+            let block = V41Weights.combine(routed, shared: shared)
+            let expected = DeepseekV4Math.hcExpand4(blockOut: block, residual: residual,
+                                                    post: post, comb: comb, hiddenSize: d)
+            let actual = V41Weights.combineAndExpand(routed, shared: shared, residual: residual,
+                                                     post: post, comb: comb)
+            XCTAssertEqual(actual.shape, expected.shape)
+            XCTAssertEqual(actual.dtype, expected.dtype)
+            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+        }
+    }
+
     func testSingleDenseMatchesMLXAcrossFlashWidths() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         for k in [1280, 2304, 5120, 6144, 8192] {
@@ -60,11 +84,13 @@ final class DeepseekV41DecodeMetalTests: XCTestCase {
             let expectedGate = V41Weights.Projection(weight: gate, scales: gs)(x, ids, sorted: false)
             let expectedUp = V41Weights.Projection(weight: up, scales: us)(x, ids, sorted: false)
             let expected = concatenated([expectedGate, expectedUp], axis: -1)
-            let actual = V41DecodeMetal.routedPair(
-                x, ids: ids, gate: gate, gateScale: gs, up: up, upScale: us)
-            XCTAssertEqual(actual.shape, expected.shape)
-            XCTAssertEqual(actual.dtype, expected.dtype)
-            XCTAssertTrue((actual .== expected).all().item(Bool.self))
+            for narrow in [false, true] {
+                let actual = V41DecodeMetal.routedPair(
+                    x, ids: ids, gate: gate, gateScale: gs, up: up, upScale: us, narrow: narrow)
+                XCTAssertEqual(actual.shape, expected.shape)
+                XCTAssertEqual(actual.dtype, expected.dtype)
+                XCTAssertTrue((actual .== expected).all().item(Bool.self))
+            }
         }
     }
 
