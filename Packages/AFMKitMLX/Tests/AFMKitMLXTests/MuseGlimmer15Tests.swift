@@ -7,9 +7,31 @@ import XCTest
 @testable import AFMKitMLX
 
 final class MuseGlimmer15Tests: XCTestCase {
+    func testMuseShortlistMatchesSortedCandidates() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let vocab = 202048
+        let logits = (arange(5 * vocab).asType(.float32) % 359 - 175).reshaped(1, 5, vocab)
+        // Equal winners cross tile boundaries and include the partial final tile.
+        var edge = [Float](repeating: -.infinity, count: vocab)
+        for i in [1, 511, 512, 513, 16383, 16384, vocab - 1] { edge[i] = .infinity }
+        edge[0] = .nan
+        edge[2] = -0.0
+        edge[3] = 0
+        let sparse = MLXArray(edge).asType(.bfloat16).reshaped(1, 1, vocab)
+        for scores in [sparse, logits, logits.asType(.bfloat16), MLXArray.zeros([1, 3, vocab], dtype: .bfloat16),
+                       arange(vocab).asType(.bfloat16).reshaped(1, 1, vocab)] {
+            let expected = MuseDraftWeights.candidateIDs(scores, accelerated: false)
+            let actual = MuseDraftWeights.candidateIDs(scores, accelerated: true)
+            XCTAssertEqual(actual.asArray(Int32.self), expected.asArray(Int32.self))
+        }
+    }
+
     func testPipelineLimitedToQualifiedAssistantVerification() {
         for width in 1...16 {
             let shape = [1, width, 6656]
+            XCTAssertEqual(museGlimmerPipelineVerification(
+                enabled: true, verifying: true, shape: shape, layerCount: 52, includeBalanced: true),
+                [4, 6, 8].contains(width))
             XCTAssertEqual(museGlimmerPipelineVerification(
                 enabled: true, verifying: true, shape: shape, layerCount: 52), width == 4 || width == 8)
         }

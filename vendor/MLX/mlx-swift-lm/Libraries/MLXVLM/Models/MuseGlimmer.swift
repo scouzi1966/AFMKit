@@ -574,18 +574,20 @@ private class MuseGlimmerDecoderLayer: Module {
     }
 }
 
-// Only the depth-3 and depth-7 assistant verification passes have been
-// qualified. The first token, ordinary decode, vision and prefill stay lazy.
+// Verification includes the anchor as well as the draft. Depth 5 has
+// a separate opt-in. Ordinary decode, vision and prefill stay lazy.
 func museGlimmerPipelineVerification(
-    enabled: Bool, verifying: Bool, shape: @autoclosure () -> [Int], layerCount: Int
+    enabled: Bool, verifying: Bool, shape: @autoclosure () -> [Int], layerCount: Int, includeBalanced: Bool = false
 ) -> Bool {
     guard enabled && verifying && layerCount == 52 else { return false }
     let shape = shape()
     return shape.count == 3 && shape[0] == 1
-        && (shape[1] == 4 || shape[1] == 8) && shape[2] == 6656
+        && (shape[1] == 4 || shape[1] == 8 || (includeBalanced && shape[1] == 6)) && shape[2] == 6656
 }
 
 private class MuseGlimmerTextModel: Module {
+    private static let balancedPipeline =
+        ProcessInfo.processInfo.environment["AFM_MUSE_PIPELINE_BALANCED"] == "1"
     private static let pipelineVerification =
         ProcessInfo.processInfo.environment["AFM_MUSE_PIPELINE"] == "1"
 
@@ -637,7 +639,8 @@ private class MuseGlimmerTextModel: Module {
         let layerCache = cache ?? Array(repeating: nil, count: layers.count)
 
         let submit = museGlimmerPipelineVerification(
-            enabled: Self.pipelineVerification, verifying: verifying, shape: h.shape, layerCount: layers.count)
+            enabled: Self.pipelineVerification, verifying: verifying, shape: h.shape, layerCount: layers.count,
+            includeBalanced: Self.balancedPipeline)
             && cache != nil && draft != nil
             && h.dtype == .bfloat16 && MuseGlimmerKernels.supported
             && !CompiledDecodeTrace.isActive && Device.defaultDevice().deviceType == .gpu
@@ -652,6 +655,9 @@ private class MuseGlimmerTextModel: Module {
                 windowSize: config.slidingWindow)
         }
 
+        // At depth 5 the verifier can overlap each layer with the next
+        // graph construction. Keep the original cadence at other depths.
+        let submitEach = submit && h.dim(1) == 6
         for (i, layer) in layers.enumerated() {
             // Keep a 32-row tile to use matrix-matrix arithmetic.
             let tailOnly = lastTokenOnly && i == layers.count - 1 && h.dim(1) > 32
@@ -662,7 +668,7 @@ private class MuseGlimmerTextModel: Module {
             draft?.record(h, at: i)
             // Submit a prefix while Swift constructs the remaining layers.
             // No cache commits or acceptance decisions occur here.
-            if submit && i + 1 < layers.count && (i + 1).isMultiple(of: 4) {
+            if submit && i + 1 < layers.count && (submitEach || (i + 1).isMultiple(of: 4)) {
                 asyncEval(h)
             }
         }

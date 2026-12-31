@@ -130,6 +130,15 @@ export AFM_V41_READ_AHEAD=1 AFM_V41_PIPELINE=1
 export AFM_V41_ATTN=1 AFM_V41_SELECT=1
 ```
 
+### Single-token attention on Flash 1214
+
+Set `AFM_V41_SPLIT_ONE=1` to try the split softmax on a single BF16
+decode row once the local window has 128 keys and the indexer selects
+512 fully visible keys. The Metal path includes the attention sink in the
+denominator and writes separate local and shared probabilities. The
+single-token switch is independent of `AFM_V41_ATTN`. It leaves masked
+rows, short histories, packed batches and draft verification alone.
+
 ### Grouped attention output on Flash 1214
 
 Set `AFM_V41_GROUPED_OUTPUT=1` before launch to test a Metal kernel

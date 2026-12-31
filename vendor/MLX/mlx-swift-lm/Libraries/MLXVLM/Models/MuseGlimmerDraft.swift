@@ -262,9 +262,79 @@ final class MuseDraftWeights {
             x[0..., ..<(x.dim(1) - 1), 0...]], axis: 1)
     }
 
+    private static let fastCandidates =
+        ProcessInfo.processInfo.environment["AFM_MUSE_SHORTLIST"] == "1"
+
+    // The Metal argPartition backend fully sorts the vocabulary. Reduce
+    // 512 contiguous entries to 16 in one SIMD group, then repeat on the
+    // winners. An entry below 16th in any tile cannot be in the global 16.
+    // Earlier tiles always precede later ones, preserving stable token ties.
+    private static let shortlist = MLXFast.metalKernel(
+        name: "afm_muse_shortlist", inputNames: ["logits", "from"],
+        outputNames: ["out"], source: """
+            uint lane = thread_position_in_threadgroup.x;
+            uint tile = threadgroup_position_in_grid.x;
+            uint row = threadgroup_position_in_grid.y;
+            uint keys[16];
+            #pragma unroll
+            for (uint j = 0; j < 16; ++j) {
+                uint local = lane + j * 32;
+                uint i = tile * 512 + local;
+                keys[j] = 0;
+                if (i < Width) {
+                    uint token = First ? i : uint(from[row * Width + i]);
+                    if (token < Vocab) {
+                        uint bits = as_type<ushort>(logits[row * Vocab + token]);
+                        uint mag = bits & 0x7fffu;
+                        // Both zeros compare equal. NaNs follow -infinity.
+                        uint score = mag > 0x7f80u ? 0u :
+                            ((bits & 0x8000u) ? 0x8000u - mag : 0x8000u + mag);
+                        keys[j] = (score << 16) | (512u - local);
+                    }
+                }
+            }
+            #pragma clang loop unroll(disable)
+            for (uint r = 0; r < 16; ++r) {
+                uint best = 0;
+                #pragma unroll
+                for (uint j = 0; j < 16; ++j) best = metal::max(best, keys[j]);
+                uint winner = metal::simd_max(best);
+                if (lane == r) {
+                    uint i = tile * 512 + (512u - (winner & 65535u));
+                    int value = -1;
+                    if (winner != 0) value = First ? int(i) : from[row * Width + i];
+                    out[(row * Tiles + tile) * 16 + r] = value;
+                }
+                #pragma unroll
+                for (uint j = 0; j < 16; ++j) if (keys[j] == winner) keys[j] = 0;
+            }
+            """)
+
+    static func candidateIDs(_ logits: MLXArray, accelerated: Bool) -> MLXArray {
+        guard accelerated, logits.dtype == .bfloat16, logits.ndim == 3,
+              logits.dim(0) == 1, (1...15).contains(logits.dim(1)), logits.dim(2) == 202048,
+              Device.defaultDevice().deviceType == .gpu else {
+            return MLX.argPartition(-logits, kth: 15, axis: -1)[0, 0..., ..<16].asType(.int32)
+        }
+        let rows = logits.dim(1), vocab = logits.dim(2)
+        var width = vocab
+        // The first pass has no predecessor. MLX binds size-one inputs
+        // as scalars, so provide a two-element buffer for the unused pointer.
+        var ids = MLXArray.zeros([2], dtype: .int32)
+        repeat {
+            let tiles = (width + 511) / 512
+            ids = shortlist([logits, ids],
+                template: [("Vocab", vocab), ("Width", width), ("Tiles", tiles), ("First", width == vocab)],
+                grid: (tiles * 32, rows, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[rows, tiles * 16]], outputDTypes: [.int32], cacheConfiguration: true)[0]
+            width = tiles * 16
+        } while width > 16
+        return ids
+    }
+
     // Condition each position's top-16 candidates on the preceding proposal.
     func select(_ hidden: MLXArray, logits: MLXArray, anchor: Int) -> MLXArray {
-        let ids = MLX.argPartition(-logits, kth: 15, axis: -1)[0, 0..., ..<16].asType(.int32)
+        let ids = Self.candidateIDs(logits, accelerated: Self.fastCandidates && MuseGlimmerKernels.supported)
         let scores = MLX.takeAlong(logits[0, 0..., 0...], ids, axis: -1).asType(.float32)
         let projected = linear(hidden, "candidate_selector.hidden_projection")[0].asType(.float32)
         let pred = tensors["candidate_selector.predecessor_codebook"]!

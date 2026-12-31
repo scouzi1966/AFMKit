@@ -5,6 +5,7 @@ import MLXLLM
 /// Per-sequence CED state for DeepSeek-V4.1-Flash. Only the KV producers
 /// own compressed tensors. All 40 layers have their own sliding window.
 final class V41AttentionCache {
+    fileprivate let decodeSplit = ProcessInfo.processInfo.environment["AFM_V41_SPLIT_ONE"] == "1"
     private let tileIndex = ProcessInfo.processInfo.environment["AFM_V41_INDEX_TILE"] == "1"
     private let fuseIndex = ProcessInfo.processInfo.environment["AFM_V41_INDEX"] == "1"
     fileprivate var windows = [Int: MLXArray]()
@@ -23,7 +24,7 @@ final class V41AttentionCache {
 
     // During verification keep the pre-eviction windows and the compressor
     // inputs. A rejected suffix can include half of a pooled pair.
-    private var verifying = false
+    fileprivate private(set) var verifying = false
     private var trialRows = [Int: MLXArray]()
     private var trialGroups = [Int: (rows: MLXArray, ratio: Int)]()
 
@@ -312,7 +313,10 @@ enum V41AttentionMath {
     /// The sink contributes a logit but no value. Keep local and compressed
     /// banks separate to share the latter across layers without re-copying
     /// hundreds of MiB of gathered rows at every layer of a long prefill.
-    static func attend(_ q: MLXArray, local: Memory, shared: Memory?, sinks: MLXArray) -> MLXArray {
+    static func attend(
+        _ q: MLXArray, local: Memory, shared: Memory?, sinks: MLXArray,
+        decodeSplit: Bool = false
+    ) -> MLXArray {
         // Keep the compact 128-key matmul on the first bounded decoder window.
         // Padding it changes the order of the floating point reduction.
         if let shared, let bank = shared.source, let positions = shared.positions,
@@ -330,6 +334,14 @@ enum V41AttentionMath {
            rows.shape == [q.dim(0) + 127, 512], positions.shape == [q.dim(0), 512] {
             return attendPrefill(q, rows: rows, localMask: local.visible, bank: bank, positions: positions,
                                 sharedMask: shared.visible, sinks: sinks)
+        }
+        // A single fully visible decoder row can reuse the tiled softmax.
+        // Early windows, verification and packed requests stay on their own paths.
+        if decodeSplit, q.shape == [1, 64, 512], q.dtype == .bfloat16,
+           local.keys.shape == [128, 512], local.visible == nil, local.keys.dtype == .float32,
+           let shared, shared.keys.shape == [1, 512, 512], shared.visible == nil,
+           shared.keys.dtype == .float32, sinks.size == 64, Device.defaultDevice().deviceType == .gpu {
+            return attendSplit(q, local: local, shared: shared, sinks: sinks)
         }
         if splitEnabled, q.dim(0) > 1, q.dim(1) == 64, sinks.size == 64,
            local.keys.dim(-2) == 128, let shared, shared.keys.dim(-2) == 512,
@@ -762,7 +774,8 @@ struct V41Projections {
         }
         return V41AttentionMath.attend(
             query, local: window, shared: layout.compressedKVSource == nil ? nil : cache.selection,
-            sinks: weights["layers.\(layer).attn.attn_sink"])
+            sinks: weights["layers.\(layer).attn.attn_sink"],
+            decodeSplit: cache.decodeSplit && !cache.verifying)
     }
 
     static func output(

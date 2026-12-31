@@ -354,8 +354,16 @@ output use the ordinary generation path.
 On M3 Ultra, set `AFM_MUSE_PIPELINE=1` before launch to try overlapping
 Metal execution with Swift graph construction during assistant verification.
 This opt-in targets the 52-layer model with BF16 activations, one text
-request and a draft depth of 3 or 7. It leaves ordinary decoding, prompt
-processing and the draft acceptance rule unchanged.
+request and a draft depth of 3 or 7. To include depth 5 (Balanced), also
+set `AFM_MUSE_PIPELINE_BALANCED=1`. Depth 5 submits each layer separately.
+The other depths continue to submit groups of four.
+
+Independently, `AFM_MUSE_SHORTLIST=1` lets the Muse 1.5 assistant select
+its top 16 candidates on Metal without sorting all 202,048 logits. This
+path requires BF16 logits and a single request. It preserves the order of
+tied scores. Other shapes and data types use the original selection path.
+These options leave ordinary decoding, prompt processing and the draft
+acceptance rule unchanged. Omit them to use the standard implementation.
 
 ### GLM-5.3-Flash checkpoint note
 

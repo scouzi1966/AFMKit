@@ -45,6 +45,24 @@ final class DeepseekV41BatchAttentionTests: XCTestCase {
         }
     }
 
+    func testSingleTokenSplitMatchesFullAttention() {
+        func values(_ n: Int, factor: Int) -> MLXArray {
+            ((arange(n).asType(.float32) * factor) % 103 - 52) / 41
+        }
+        let sinks = values(64, factor: 9)
+        let local = V41AttentionMath.Memory(
+            keys: values(128 * 512, factor: 17).reshaped(128, 512), visible: nil)
+        let shared = V41AttentionMath.Memory(
+            keys: values(512 * 512, factor: 11).reshaped(1, 512, 512), visible: nil)
+        for factor in [1, 5, 33, 75] {
+            let q = values(64 * 512, factor: factor).asType(.bfloat16).reshaped(1, 64, 512)
+            let expected = V41AttentionMath.attendReference(q, local: local, shared: shared, sinks: sinks)
+            let actual = V41AttentionMath.attend(
+                q, local: local, shared: shared, sinks: sinks, decodeSplit: true)
+            XCTAssertTrue((expected .== actual).all().item(Bool.self))
+        }
+    }
+
     func testSplitSoftmaxPreservesPartialMasksPerHeadSinksAndSlidingWindows() {
         let q = ((arange(3 * 64 * 512).asType(.float32) % 59 - 29) / 19)
             .reshaped(3, 64, 512).asType(.bfloat16)
