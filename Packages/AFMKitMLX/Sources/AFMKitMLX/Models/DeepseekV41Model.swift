@@ -484,6 +484,88 @@ final class DeepseekV41Model: Module, LanguageModel {
         enabled && offset == 0 && !bounded && draftDepth == 0
     }
 
+    // Layer 20 must compress even a chunk with no local decoder work. The
+    // last consuming layer only publishes a window unless logits are needed.
+    static func groupFrontier(layer: Int, ends: [Int], logits: Bool) -> Int {
+        if layer < 20 { return 0 }
+        return ends.indices.first { ends[$0] > layer + 1 || (logits && $0 == ends.count - 1) }
+            ?? ends.count
+    }
+
+    // Run complete chunks layer by layer. Attention publishes windows in
+    // token order. Only the suffix that still needs FFN output shares an
+    // expert plan. Incomplete chunks stay on the ordinary forward path.
+    private func forwardGroup(
+        _ ids: [Int], ends: [Int], sequence: V41Sequence, logits: Bool
+    ) throws -> MLXArray {
+        let offset = sequence.offset
+        guard ids.allSatisfy({ (0..<129280).contains($0) }), offset + ids.count <= Self.contextLimit else {
+            throw MLXServiceError.loadFailed("Invalid token or DeepSeek V4.1 context limit exceeded")
+        }
+        precondition(ids.count == 512 * ends.count && ends.count >= 2)
+        let reads = try engram.prefetch(tokens: ids, history: sequence.history)
+        let embedding = weights["embed.weight"].take(MLXArray(ids), axis: 0)
+        var streams = broadcast(embedding.expandedDimensions(axis: 1), to: [ids.count, 4, Self.width])
+        var pre = broadcast(identity, to: [ids.count, 4])
+        var states = Array(repeating: V41AttentionCache.ChunkSelection(), count: ends.count)
+        var prior: MLXArray?
+        var first = 0
+        for (i, layer) in weights.layout.layers.enumerated() {
+            try Task.checkCancellation()
+            if sequence.cancelled?() == true { throw CancellationError() }
+            if layer.engram != nil {
+                streams = try engram.apply(streams, layer: i, tokens: ids, history: sequence.history, read: reads[i])
+            }
+            let keep = Self.groupFrontier(layer: i, ends: ends, logits: logits)
+            let freqs = layer.compressionRatio == 0 ? nil : sequence.attention.frequencies
+            let input = attentionInput(streams, pre: pre, layer: i)
+            var parts = [MLXArray]()
+            for j in first..<ends.count {
+                let start = (j - first) * 512
+                let base = offset + j * 512
+                let position = MLXArray(Int32(base))
+                let x = input[start..<(start + 512)]
+                if i == 20 && ends[j] == 20 {
+                    sequence.attention.compress(x, layer: i, ratio: layer.compressionRatio,
+                                                offset: base, weights: weights)
+                    continue
+                }
+                let qkv = V41Projections.project(x, layer: i, position: position,
+                                                 frequencies: freqs, weights: weights)
+                if j < keep && Self.onlyNeedsWindow(
+                    layer: i, decoderEnd: ends[j], compressor: layer.compressedKVSource,
+                    logits: false, verify: false, draftDepth: 0
+                ) {
+                    _ = sequence.attention.appendWindow(qkv.kv, layer: i)
+                    continue
+                }
+                let values = sequence.attention.attendChunk(
+                    qkv, input: x, layer: i, offset: base, weights: weights, state: &states[j])
+                if j >= keep {
+                    parts.append(V41Projections.output(values, layer: i, position: position,
+                                                        frequencies: freqs, weights: weights))
+                }
+            }
+            if parts.isEmpty { break }
+            if keep > first {
+                streams = streams[((keep - first) * 512)...]
+                first = keep
+            }
+            let attnMix = mix(streams, prefix: V41Weights.root(i) + "hc_attn", grouped: true)
+            let projected = parts.count == 1 ? parts[0] : concatenated(parts, axis: 0)
+            (streams, pre) = feedForward(layer: i, streams: streams, attention: projected,
+                                         mix: attnMix, grouped: true)
+            asyncEval(streams, pre)
+            if let prior { MLX.eval(prior) }
+            prior = streams
+        }
+        sequence.history = Array(ids.suffix(3))
+        sequence.offset += ids.count
+        guard logits else { return streams }
+        let last = Self.collapse(streams[(-1)...], pre[(-1)...])
+        return targetHead(MLXFast.rmsNorm(last, weight: weights["norm.weight"], eps: Self.epsilon))
+    }
+
     static func onlyNeedsWindow(
         layer: Int, decoderEnd: Int, compressor: Int?, logits: Bool, verify: Bool, draftDepth: Int
     ) -> Bool {
@@ -530,10 +612,28 @@ final class DeepseekV41Model: Module, LanguageModel {
             }
             print("[V4.1] prefill chunks=\(chunks.count) maxStep=\(largest) skippedDecoderRows=\(skipped) draftDepth=\(draftDepth) alignedCone=\(aligned)")
         }
+        let requested = Int(ProcessInfo.processInfo.environment["AFM_V41_EXPERT_GROUP"] ?? "") ?? 0
+        let grouping = aligned && Self.skipBoundary && weights.promptTiles && (requested == 4 || requested == 8)
+            && Device.defaultDevice().deviceType == .gpu
         var preparedReads: [Int: V41Engram.Read]?
-        for (index, chunk) in chunks.enumerated() {
+        var index = 0
+        while index < chunks.count {
             try Task.checkCancellation()
             if sequence.cancelled?() == true { throw CancellationError() }
+            let chunk = chunks[index]
+            if grouping && chunk.range.count == 512 {
+                let count = min(requested, (ids.count - chunk.range.lowerBound) / 512)
+                if count >= 2 {
+                    let next = index + count
+                    let range = chunk.range.lowerBound..<chunks[next - 1].range.upperBound
+                    let output = try forwardGroup(Array(ids[range]), ends: chunks[index..<next].map(decoderEnd),
+                                                  sequence: sequence, logits: next == chunks.count)
+                    if next == chunks.count { return .logits(LMOutput(logits: output)) }
+                    sequence.attention.materialize()
+                    index = next
+                    continue
+                }
+            }
             let last = chunk.range.upperBound == ids.count
             let output = try forward(Array(ids[chunk.range]), sequence: sequence, logits: last,
                                      encoderOnly: chunk.encoderOnly,
@@ -551,6 +651,7 @@ final class DeepseekV41Model: Module, LanguageModel {
             // Materialize the retained windows, including an odd pending
             // compression row, before the next chunk extends their graphs.
             sequence.attention.materialize()
+            index += 1
         }
         throw MLXServiceError.loadFailed("Empty DeepSeek V4.1 input")
     }
@@ -857,10 +958,16 @@ final class DeepseekV41Model: Module, LanguageModel {
         return confidence.count
     }
 
-    func mix(_ streams: MLXArray, prefix: String) -> (pre: MLXArray, post: MLXArray, comb: MLXArray) {
+    func mix(_ streams: MLXArray, prefix: String, grouped: Bool = false) -> (pre: MLXArray, post: MLXArray, comb: MLXArray) {
         let flat = streams.reshaped(-1, 4 * Self.width).asType(.float32)
         let norm = MLXFast.rmsNorm(flat, weight: normWeight, eps: Self.epsilon)
-        let mixes = matmul(norm, weights[prefix + "_fn"].T)
+        let matrix = weights[prefix + "_fn"].T
+        let mixes: MLXArray
+        if grouped && norm.dim(0) > 512 {
+            mixes = concatenated(stride(from: 0, to: norm.dim(0), by: 512).map {
+                matmul(norm[$0..<($0 + 512)], matrix)
+            }, axis: 0)
+        } else { mixes = matmul(norm, matrix) }
         return DeepseekV4Math.hcSplitSinkhorn(mixes: mixes, scale: weights[prefix + "_scale"],
                                               base: weights[prefix + "_base"], hcMult: 4)
     }
@@ -903,12 +1010,12 @@ final class DeepseekV41Model: Module, LanguageModel {
 
     func feedForward(
         layer: Int, streams: MLXArray, attention: MLXArray,
-        mix attnMix: (pre: MLXArray, post: MLXArray, comb: MLXArray)
+        mix attnMix: (pre: MLXArray, post: MLXArray, comb: MLXArray), grouped: Bool = false
     ) -> (MLXArray, MLXArray) {
         let key = V41Weights.root(layer)
         let residual = DeepseekV4Math.hcExpand4(blockOut: attention, residual: streams,
             post: attnMix.post, comb: attnMix.comb, hiddenSize: Self.width)
-        let ffnMix = mix(residual, prefix: key + "hc_ffn")
+        let ffnMix = mix(residual, prefix: key + "hc_ffn", grouped: grouped)
         let hidden = MLXFast.rmsNorm(Self.collapse(residual, attnMix.pre),
             weight: weights[key + "ffn_norm.weight"], eps: Self.epsilon)
         if Self.fuseResidual, draftDepth == 0, layer < 40,
@@ -916,7 +1023,7 @@ final class DeepseekV41Model: Module, LanguageModel {
            Device.defaultDevice().deviceType == .gpu {
             return (weights.moe(hidden, layer: layer, expand: (residual, ffnMix.post, ffnMix.comb)), ffnMix.pre)
         }
-        let output = DeepseekV4Math.hcExpand4(blockOut: weights.moe(hidden, layer: layer), residual: residual,
+        let output = DeepseekV4Math.hcExpand4(blockOut: weights.moe(hidden, layer: layer, grouped: grouped), residual: residual,
             post: ffnMix.post, comb: ffnMix.comb, hiddenSize: Self.width)
         return (output, ffnMix.pre)
     }

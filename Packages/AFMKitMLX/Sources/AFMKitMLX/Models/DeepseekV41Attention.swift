@@ -18,6 +18,26 @@ final class V41AttentionCache {
     fileprivate var selection: V41AttentionMath.Memory?
     fileprivate var candidates: MLXArray?
 
+    // Each encoder chunk has its own selection, even when experts run together.
+    struct ChunkSelection {
+        fileprivate var memory: V41AttentionMath.Memory?
+        fileprivate var candidates: MLXArray?
+    }
+
+    func attendChunk(
+        _ qkv: V41Projections, input: MLXArray, layer: Int, offset: Int,
+        weights: V41Weights, state: inout ChunkSelection
+    ) -> MLXArray {
+        candidates = state.candidates
+        selection = state.memory
+        let values = qkv.attend(input, layer: layer, offset: offset, weights: weights, cache: self, grouped: true)
+        state.memory = selection
+        state.candidates = candidates
+        candidates = nil
+        selection = nil
+        return values
+    }
+
     let frequencies = 1 / DeepseekV4Math.yarnInvFreq(
         dim: 64, base: 160_000, maxPos: 0, origMaxPos: 65_536,
         factor: 16, betaFast: 32, betaSlow: 1)
@@ -696,16 +716,26 @@ extension V41AttentionCache {
         compressed[layer] = compressed[layer].map { concatenated([$0, newKV]) } ?? newKV
     }
 
+    // A producer may already have appended later chunks. Keep the original
+    // score width as well as the causal mask, including at the top-k boundary.
+    static func selectionWidth(_ stored: Int, end: Int, ratio: Int, grouped: Bool) -> Int {
+        grouped ? min(stored, end / ratio) : stored
+    }
+
     fileprivate func updateSelection(
         _ x: MLXArray, qr: MLXArray, layer: Int, source: Int,
-        offset: Int, layout: AFMDeepseekV41Layout.Layer, weights: V41Weights
+        offset: Int, layout: AFMDeepseekV41Layout.Layer, weights: V41Weights,
+        grouped: Bool = false
     ) {
         guard let bank = compressed[source], let keys = indexKeys[source] else {
             selection = nil
             return
         }
-        let width = bank.dim(0)
         let length = x.dim(0)
+        let width = Self.selectionWidth(bank.dim(0), end: offset + length,
+                                        ratio: layout.compressionRatio, grouped: grouped)
+        let visibleBank = width == bank.dim(0) ? bank : bank[..<width]
+        let visibleKeys = width == keys.dim(0) ? keys : keys[..<width]
         // For a single new token the bank ends at the current position.
         // A partially formed group is still pending, outside this bank.
         let allVisible = length == 1 && width == (offset + 1) / layout.compressionRatio
@@ -714,7 +744,7 @@ extension V41AttentionCache {
         let visible = lengths.map { arange(width) .< $0 }
         // Every completed group fits, so scoring cannot change the set.
         if width <= 512 {
-            selection = .init(keys: bank.asType(.float32), visible: visible)
+            selection = .init(keys: visibleBank.asType(.float32), visible: visible)
             return
         }
         let prefix = "layers.\(layer).attn.indexer"
@@ -723,7 +753,7 @@ extension V41AttentionCache {
         let q = V41AttentionMath.fp4(rotated, e4m3: false)
         let gates = weights.linear(x, "\(prefix).weights_proj")
         let logits = V41AttentionMath.indexScores(
-            q, keys: keys, gates: gates, fused: fuseIndex, tiled: tileIndex)
+            q, keys: visibleKeys, gates: gates, fused: fuseIndex, tiled: tileIndex)
         var scores = visible.map { which($0, logits, -Float.infinity) } ?? logits
         if layer == 20 {
             candidates = width > 2048 * 8
@@ -731,7 +761,7 @@ extension V41AttentionCache {
         } else if layout.candidateSource != nil, let candidates {
             scores = which(candidates, scores, -Float.infinity)
         }
-        selection = V41AttentionMath.select(bank, scores: scores, lengths: lengths, fused: fuseIndex)
+        selection = V41AttentionMath.select(visibleBank, scores: scores, lengths: lengths, fused: fuseIndex)
     }
 }
 
@@ -759,7 +789,8 @@ struct V41Projections {
     }
 
     func attend(
-        _ x: MLXArray, layer: Int, offset: Int, weights: V41Weights, cache: V41AttentionCache
+        _ x: MLXArray, layer: Int, offset: Int, weights: V41Weights, cache: V41AttentionCache,
+        grouped: Bool = false
     ) -> MLXArray {
         let layout = weights.layout.layers[layer]
         let window = cache.appendWindow(kv, layer: layer)
@@ -769,7 +800,8 @@ struct V41Projections {
             }
             if layout.indexSource == layer {
                 cache.updateSelection(
-                    x, qr: latent, layer: layer, source: source, offset: offset, layout: layout, weights: weights)
+                    x, qr: latent, layer: layer, source: source, offset: offset, layout: layout,
+                    weights: weights, grouped: grouped)
             }
         }
         return V41AttentionMath.attend(

@@ -214,10 +214,19 @@ private final class V41TensorReader {
         let projections = V41Weights.projections
         let suffix = scales ? "scale" : "weight"
         let bytes = 5120 * 2304 / (scales ? 32 : 2)
-        let buffers = projections.map { _ in
-            UnsafeMutableRawBufferPointer.allocate(byteCount: count * bytes, alignment: 64)
+        // The large malloc zone can keep several GiB of empty staging
+        // buffers resident after load. Map only this bank and release it
+        // as soon as MLX has copied all three projections, also on error.
+        let stride = count * bytes
+        let size = projections.count * stride
+        guard let storage = mmap(nil, size, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0), storage != MAP_FAILED else {
+            throw V41ShardIndex.Invalid("cannot map expert staging buffers: \(String(cString: strerror(errno)))")
         }
-        defer { for buffer in buffers { buffer.deallocate() } }
+        defer { munmap(storage, size) }
+        let buffers = projections.indices.map { i in
+            UnsafeMutableRawBufferPointer(start: storage.advanced(by: i * stride), count: stride)
+        }
         var reads = [(tensor: V41ShardIndex.Tensor, projection: Int, expert: Int)]()
         for (p, (name, _, _)) in projections.enumerated() {
             for e in 0..<count {
@@ -296,7 +305,7 @@ final class V41Weights {
     private let experts: [[Projection]]
     private let groupedOutput: Bool
     private let singleDense: Bool
-    private let promptTiles: Bool
+    let promptTiles: Bool
     private let routedDown: Bool
     private let pairedDecode: Bool
     private let narrowPair: Bool
@@ -680,10 +689,18 @@ final class V41Weights {
             outputShapes: [residual.shape], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 
-    func moe(_ x: MLXArray, layer: Int,
+    func moe(_ x: MLXArray, layer: Int, grouped: Bool = false,
              expand: (residual: MLXArray, post: MLXArray, comb: MLXArray)? = nil) -> MLXArray {
         let p = Self.root(layer) + "ffn."
-        let logits = linear(x.asType(.float32), p + "gate")
+        // Keep the gate and shared projections at their original GEMM shape.
+        // Their rounding affects later routing even when the selected experts agree.
+        func split(_ input: MLXArray, _ op: (MLXArray) -> MLXArray) -> MLXArray {
+            if !grouped { return op(input) }
+            return concatenated(stride(from: 0, to: input.dim(0), by: 512).map { i in
+                op(input[i..<(i + 512)])
+            }, axis: 0)
+        }
+        let logits = split(x) { linear($0.asType(.float32), p + "gate") }
         let routes = layer < 40 ? 6 : 3
         let (ids, scores) = Self.route(logits, bias: self[p + "gate.bias"], count: routes)
         let projections = experts[layer]
@@ -706,12 +723,12 @@ final class V41Weights {
             factors = scores.flattened()[order].reshaped(-1, 1, 1)
             let short = promptTiles && (256...512).contains(x.dim(0)) && Device.defaultDevice().deviceType == .gpu
             if routes == 6, rounded.dtype == .bfloat16,
-               short || (Self.usePrefillTiles && x.dim(0) >= 2048) {
+               short || grouped || (Self.usePrefillTiles && x.dim(0) >= 2048) {
                 // Gather input rows and scatter down projections in the tile kernel.
                 // A wider tile amortizes dequantization on long prompts.
                 // Inputs are BF16 and each MXFP4 weight times its power-of-two
                 // scale is representable in BF16. Accumulate in FP32.
-                let wide = DeepseekV41Model.widePrefill && x.dim(0) >= 4096
+                let wide = (grouped && !short) || (DeepseekV41Model.widePrefill && x.dim(0) >= 4096)
                 tiles = V41ExpertTiles(sortedIDs: selected, order: order, experts: 384, wide: wide, short: short)
                 inputs = rounded
                 inverse = nil
@@ -769,8 +786,10 @@ final class V41Weights {
         var routed = project(1, hidden)
         if let inverse { routed = routed[inverse] }
         let shared = p + "shared_experts."
-        let sharedHidden = Self.expertHidden(linearRounded(rounded, shared + "gate_up"))
-        let sharedOutput = linearRounded(sharedHidden, shared + "w2")
+        let sharedOutput = split(rounded) { rows in
+            let sharedHidden = Self.expertHidden(linearRounded(rows, shared + "gate_up"))
+            return linearRounded(sharedHidden, shared + "w2")
+        }
         if routes == 3 {
             let result = routed.reshaped(-1, 3, 5120).asType(.float32).sum(axis: 1)
             return (result + sharedOutput.asType(.float32)).asType(.bfloat16)

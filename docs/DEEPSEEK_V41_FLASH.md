@@ -145,6 +145,21 @@ Both default to off and bypass the draft model.
   with `AFM_V41_ALIGNED_CONE=1`. Compressed KV producers, verification
   and chunks that return logits keep their normal attention path.
 
+### Grouped expert prefill on Flash 1214
+
+Set `AFM_V41_EXPERT_GROUP=8` to share routed expert tiles across up to
+eight consecutive 512-token chunks. Use `4` for a smaller working set.
+This experiment is off by default. It requires `AFM_V41_ALIGNED_CONE=1`,
+`AFM_V41_PROMPT_TILE=8` and `AFM_V41_KV_EDGE=1`. Use
+`--prefill-step-size 512` on a fresh, unbounded GPU text request with
+drafting disabled. Groups with fewer than two full chunks, partial tails,
+cache continuations and single-token decode use the usual path.
+
+Each chunk keeps its own attention selection and causal prefix. The
+router, shared experts and stream mixing retain their 512-row projection
+shapes. Larger groups can improve prompt throughput at the cost of
+higher peak memory. Check headroom before enabling this option.
+
 ### Single-token attention on Flash 1214
 
 Set `AFM_V41_SPLIT_ONE=1` to try the split softmax on a single BF16

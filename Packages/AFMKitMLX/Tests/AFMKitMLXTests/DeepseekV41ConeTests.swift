@@ -2,6 +2,43 @@ import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41ConeTests: XCTestCase {
+    func testGroupedSelectionExcludesFutureChunks() {
+        for ratio in [2, 4, 8] {
+            for end in [512, 1024, 4096, 32768] {
+                let completed = end / ratio
+                for stored in [completed - 1, completed, completed + 512] {
+                    XCTAssertEqual(V41AttentionCache.selectionWidth(stored, end: end, ratio: ratio,
+                                                                   grouped: true), min(stored, completed))
+                    XCTAssertEqual(V41AttentionCache.selectionWidth(stored, end: end, ratio: ratio,
+                                                                   grouped: false), stored)
+                }
+            }
+        }
+    }
+
+    func testGroupedFrontierRetainsExactlyTheUnfinishedChunks() {
+        for count in 2...8 {
+            for tail in [0, 1, 127, 128, 511, 512, 1536, 2541, 8192] {
+                let ends = (0..<count).map { index in
+                    DeepseekV41Model.decoderEnd(trailing: tail + (count - index - 1) * 512)
+                }
+                var first = 0
+                for layer in 0..<40 {
+                    let keep = DeepseekV41Model.groupFrontier(layer: layer, ends: ends, logits: tail == 0)
+                    XCTAssertGreaterThanOrEqual(keep, first)
+                    for i in ends.indices {
+                        let logits = tail == 0 && i == count - 1
+                        let needsInput = layer < ends[i] || layer == 20
+                        let needsOutput = layer + 1 < ends[i] || layer < 20 || logits
+                        XCTAssertEqual(i >= first, needsInput)
+                        XCTAssertEqual(i >= keep, needsOutput)
+                    }
+                    first = keep
+                }
+            }
+        }
+    }
+
     func testOnlyTerminalDecoderWindowsCanSkipAttention() {
         func eligible(_ layer: Int, end: Int = 40, source: Int? = 20,
                       logits: Bool = false, verify: Bool = false, depth: Int = 0) -> Bool {
