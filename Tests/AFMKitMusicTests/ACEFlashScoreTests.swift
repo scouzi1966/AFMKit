@@ -36,6 +36,13 @@ final class ACEFlashScoreTests: XCTestCase {
         XCTAssertEqual(ACEFlashScore.withTempo(124, in: revised), revised)
     }
 
+    func testExplicitInstrumentNameWinsOverInlineRole() {
+        for (id, label) in [("Lead", "Lead Guitar"), ("Alto", "Alto Sax"), ("Tenor", "Tenor Sax")] {
+            let score = "V:\(id) name=\"\(label)\"\nK:C\n[V:\(id)]CDEF|"
+            XCTAssertEqual(ACEFlashScore.instrumental(score), score)
+        }
+    }
+
     func testDirectivesAndLyricContinuationsFollowTheVoice() {
         let abc = """
         %%score (Soprano Alto) Ins2 % Soprano

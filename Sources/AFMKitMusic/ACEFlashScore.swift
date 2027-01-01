@@ -21,20 +21,24 @@ public enum ACEFlashScore {
             }
         let voice = #/(^\s*V:\s*|\[V:\s*)([^\s\]]+)([^\]]*)(?=\]|$)/#
         var used = Set<String>()
-        var vocal = [String]()
+        var order = [String]()
+        var labels = [String: String]()
         for line in lines {
             let music = line.prefix { $0 != "%" }
             for match in music.matches(of: voice) {
                 let id = String(match.2)
-                used.insert(id)
-                // Match whole names. "Alto Sax" and "Lead Guitar" are instruments.
-                let label = match.3.firstMatch(of: #/\b(?:name|nm)="([^"]+)"/#)?.1
-                let role = String(label ?? match.2)
-                let singer = role.wholeMatch(of: #/(?i)(?:soprano|alto|tenor|baritone|mezzo|lead|choir)(?:\s*\d+)?/#) != nil
-                if (singer || (id + String(match.3)).contains(#/(?i)vocal|voice/#)), !vocal.contains(id) {
-                    vocal.append(id)
+                if used.insert(id).inserted { order.append(id) }
+                if let label = match.3.firstMatch(of: #/\b(?:name|nm)="([^"]+)"/#)?.1 {
+                    labels[id] = String(label)
                 }
             }
+        }
+        // Resolve each part once. An inline [V:Lead] cannot override a
+        // declared "Lead Guitar" label, even when it precedes the declaration.
+        let vocal = order.filter { id in
+            let role = labels[id] ?? id
+            return (id + " " + role).contains(#/(?i)vocal|voice/#)
+                || role.wholeMatch(of: #/(?i)(?:soprano|alto|tenor|baritone|mezzo|lead|choir)(?:\s*\d+)?/#) != nil
         }
         var names = [String: String]()
         var next = 2
