@@ -2,6 +2,7 @@ import AFMKitMLX
 import Foundation
 import MLX
 import Metal
+import os
 import XCTest
 @testable import AFMKitMusicMLX
 
@@ -44,6 +45,28 @@ final class RadioOptimizationTests: XCTestCase {
             print("Flash 0.4.4 \(count) frames, reference \(middle.timeIntervalSince(started)) s, offline \(finished.timeIntervalSince(middle)) s, byte equal \(equal)")
             XCTAssertTrue(equal, "Changed PCM at \(count) latent frames")
         }
+    }
+
+    func testFlash044OpeningAndSteadyRadioKeepTheSameDecoder() async throws {
+        guard let path = ProcessInfo.processInfo.environment["JAMDIAL_TEST_ACE_MODEL"],
+              MTLCreateSystemDefaultDevice()?.name == "Apple M4 Pro" else {
+            throw XCTSkip("Requires the local 8-bit Flash model on M4 Pro")
+        }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let engine = try NativeACEMusic(modelDirectory: URL(fileURLWithPath: path), bits: 8,
+                                       settings: ACEGenerationSettings(), memoryPolicy: .resident)
+        let prompt = "Instrumental, upright piano with soft drums, 120 BPM."
+        let score = "X:1\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\nCDEF|GABc|cBAG|FEDC|"
+        let frames = OSAllocatedUnfairLock(initialState: [Int]())
+        let first = try await engine.radioSection(prompt: prompt, score: score, duration: 8, seed: 347) { event in
+            if case let .decoding(done, _) = event { frames.withLock { $0.append(done) } }
+        }
+        let next = try await engine.radioSection(prompt: prompt, score: score, duration: 8, seed: 347)
+        await engine.unload()
+        // 128 frames minus half the 32-frame overlap. Offline would emit 118.
+        XCTAssertEqual(frames.withLock { $0.first { $0 > 0 } }, 112)
+        XCTAssertFalse(first.isEmpty)
+        XCTAssertTrue(first.elementsEqual(next))
     }
 
     func testMemoryPolicyPreservesTheSelectedPrecision() throws {

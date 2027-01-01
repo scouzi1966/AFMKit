@@ -11,8 +11,12 @@ public enum ACEFlashScore {
     /// melody notes, inline voice switches, section names and other instruments.
     public static func instrumental(_ score: String) -> String {
         let lines = score.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .filter { !$0.contains(#/^[ \t]*[wW]:/#) }
-        let voice = #/(^[ \t]*V:[ \t]*|\[V:[ \t]*)([^\s\]]+)([^\]]*)(?=\]|$)/#
+            .filter {
+                // Use the same whitespace set as the ACE lyric fallback.
+                let field = $0.trimmingCharacters(in: .whitespaces)
+                return !field.hasPrefix("w:") && !field.hasPrefix("W:")
+            }
+        let voice = #/(^\s*V:\s*|\[V:\s*)([^\s\]]+)([^\]]*)(?=\]|$)/#
         var used = Set<String>()
         var vocal = [String]()
         for line in lines {
@@ -64,6 +68,15 @@ public enum ACEFlashScore {
         let ratio = Double(bpm) / original
         let cue = #/(^Q:|\[Q:)([ \t]*(?:[0-9]+/[0-9]+[ \t]*=[ \t]*)?)([0-9]+(?:\.[0-9]+)?)(?=[ \t]*(?:\]|$))/#
         for i in lines.indices {
+            // Use a quarter-note header when one decimal of the original beat
+            // cannot express the requested BPM exactly (e.g. dotted quarters).
+            if i == headers[0] {
+                let tenths = Double(bpm) * denominator * 10 / (4 * numerator)
+                if tenths.rounded() != tenths {
+                    lines[i] = "Q:1/4=\(bpm)"
+                    continue
+                }
+            }
             guard lines[i].contains("Q:"), !lines[i].contains(#/^[wW]:/#) else { continue }
             let music = lines[i].prefix { $0 != "%" }
             let revised = music.replacing(cue) { match -> String in

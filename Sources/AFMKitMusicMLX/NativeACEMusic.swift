@@ -119,9 +119,15 @@ public actor NativeACEMusic: MusicGenerating {
     }
 
     public func radioSection(prompt: String, score: String, duration: Double, seed: UInt32) async throws -> [Float] {
+        try await radioSection(prompt: prompt, score: score, duration: duration, seed: seed, progress: nil)
+    }
+
+    /// Opening progress must not switch a stream to offline decoding.
+    public func radioSection(prompt: String, score: String, duration: Double, seed: UInt32,
+                             progress: ProgressHandler?) async throws -> [Float] {
         guard !score.isEmpty, duration <= 180 else { throw Failure.invalid }
         do {
-            return try await render(prompt, "", score, duration, UInt64(seed), offline: false).samples
+            return try await render(prompt, "", score, duration, UInt64(seed), progress, offline: false).samples
         } catch Failure.badAudio {
             throw ACEMusic.Failure.badAudio
         }
@@ -130,8 +136,9 @@ public actor NativeACEMusic: MusicGenerating {
     /// Generate 48 kHz stereo PCM and keep the context needed for a new ending.
     /// Passing false for retainForRetake avoids retaining the acoustic reference.
     public func performance(prompt: String, lyrics: String = "", score: String? = nil, duration: Double,
-                            seed: UInt64, retainForRetake: Bool = true, progress: ProgressHandler? = nil) async throws -> Performance {
-        try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: 600)
+                            seed: UInt64, retainForRetake: Bool = true, offline: Bool = true,
+                            progress: ProgressHandler? = nil) async throws -> Performance {
+        try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: 600, offline: offline)
     }
 
     /// Opt in to training data retention, including exact-length or scored takes.

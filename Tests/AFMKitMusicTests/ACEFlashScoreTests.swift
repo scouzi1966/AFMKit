@@ -24,6 +24,18 @@ final class ACEFlashScoreTests: XCTestCase {
         XCTAssertEqual(ACEFlashScore.instrumental("K:C\nCDEF|\nw: hello"), "K:C\nCDEF|")
     }
 
+    func testPastedSpacingAndCompoundBeats() throws {
+        let score = "Q:3/8=76\nK:C\n\u{00a0}V:Voice\n[V:Voice]AB[Q:1/4=80]CD|\n\u{00a0}w: old\n\u{202f}W: words"
+        let instrumental = ACEFlashScore.instrumental(score)
+        XCTAssertFalse(instrumental.contains("old"))
+        XCTAssertFalse(instrumental.contains("words"))
+        XCTAssertFalse(instrumental.contains("Voice"))
+        let revised = try XCTUnwrap(ACEFlashScore.withTempo(124, in: instrumental))
+        XCTAssertTrue(revised.hasPrefix("Q:1/4=124\n"))
+        XCTAssertTrue(revised.contains("[Q:1/4=87]"))
+        XCTAssertEqual(ACEFlashScore.withTempo(124, in: revised), revised)
+    }
+
     func testDescriptionTempoScalesScoreAndPreservesComments() {
         let abc = "M:4/4\nQ:1/8=200\nK:C\nAB[Q:1/4=80]CD| % [Q:50]\nw: Keep words"
         XCTAssertEqual(ACEFlashScore.withTempo(125, in: abc),
