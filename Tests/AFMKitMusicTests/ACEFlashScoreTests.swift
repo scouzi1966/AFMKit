@@ -36,6 +36,41 @@ final class ACEFlashScoreTests: XCTestCase {
         XCTAssertEqual(ACEFlashScore.withTempo(124, in: revised), revised)
     }
 
+    func testDirectivesAndLyricContinuationsFollowTheVoice() {
+        let abc = """
+        %%score (Soprano Alto) Ins2 % Soprano
+        %%staves (Soprano Alto) Ins2
+        T: Name
+        +: Extended
+        K:C
+        V:Soprano
+        V:Alto
+        V:Ins2 name="Alto Sax"
+        [V:Soprano]AB| [V:Alto]CD|
+        w: Here
+        +: are
+        +: lyrics
+        """
+        let score = ACEFlashScore.instrumental(abc)
+        XCTAssertTrue(score.contains("%%score (Ins3 Ins4) Ins2 % Soprano"))
+        XCTAssertTrue(score.contains("%%staves (Ins3 Ins4) Ins2"))
+        XCTAssertTrue(score.contains("[V:Ins3]AB| [V:Ins4]CD|"))
+        XCTAssertTrue(score.contains("Ins2 name=\"Alto Sax\""))
+        XCTAssertTrue(score.contains("+: Extended"))
+        XCTAssertFalse(score.contains("+: lyrics"))
+    }
+
+    func testNumericTempoWithUnitsCommentsAndInlineOnly() {
+        let copy = ACEFlashScore.withTempo(120, in: "L:1/8\nQ:200 % baseline\nK:C\nC[Q:160]D|")
+        XCTAssertEqual(copy, "L:1/8\nQ:1/4=120 \n% baseline\nK:C\nC[Q:192]D|")
+        XCTAssertEqual(ACEFlashScore.withTempo(120, in: "K:C\n[Q:1/4=80]C[Q:1/4=60]D|"),
+                       "Q:1/4=120\nK:C\n[Q:1/4=120]C[Q:1/4=90]D|")
+        XCTAssertEqual(ACEFlashScore.withTempo(120, in: "Q:\u{a0}1/4=100\nK:C\nA[Q:1/4=\u{202f}80]B|"),
+                       "Q:1/4=120\nK:C\nA[Q:1/4=96]B|")
+        XCTAssertEqual(ACEFlashScore.withTempo(120, in: "M:2/4\nQ:400\nK:C\nA[Q:1/4=80]B|"),
+                       "M:2/4\nQ:1/4=120\nK:C\nA[Q:1/4=96]B|")
+    }
+
     func testDescriptionTempoScalesScoreAndPreservesComments() {
         let abc = "M:4/4\nQ:1/8=200\nK:C\nAB[Q:1/4=80]CD| % [Q:50]\nw: Keep words"
         XCTAssertEqual(ACEFlashScore.withTempo(125, in: abc),

@@ -10,11 +10,14 @@ public enum ACEFlashScore {
     /// Remove words and give named vocal parts instrumental identities. Preserve
     /// melody notes, inline voice switches, section names and other instruments.
     public static func instrumental(_ score: String) -> String {
+        var continuingWords = false
         let lines = score.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             .filter {
                 // Use the same whitespace set as the ACE lyric fallback.
                 let field = $0.trimmingCharacters(in: .whitespaces)
-                return !field.hasPrefix("w:") && !field.hasPrefix("W:")
+                if field.hasPrefix("+:") { return !continuingWords }
+                continuingWords = field.hasPrefix("w:") || field.hasPrefix("W:")
+                return !continuingWords
             }
         let voice = #/(^\s*V:\s*|\[V:\s*)([^\s\]]+)([^\]]*)(?=\]|$)/#
         var used = Set<String>()
@@ -24,7 +27,11 @@ public enum ACEFlashScore {
             for match in music.matches(of: voice) {
                 let id = String(match.2)
                 used.insert(id)
-                if (id + String(match.3)).contains(#/(?i)vocal|voice/#), !vocal.contains(id) {
+                // Match whole names. "Alto Sax" and "Lead Guitar" are instruments.
+                let label = match.3.firstMatch(of: #/\b(?:name|nm)="([^"]+)"/#)?.1
+                let role = String(label ?? match.2)
+                let singer = role.wholeMatch(of: #/(?i)(?:soprano|alto|tenor|baritone|mezzo|lead|choir)(?:\s*\d+)?/#) != nil
+                if (singer || (id + String(match.3)).contains(#/(?i)vocal|voice/#)), !vocal.contains(id) {
                     vocal.append(id)
                 }
             }
@@ -37,6 +44,11 @@ public enum ACEFlashScore {
             next += 1
         }
         return lines.map { line -> String in
+            if let directive = line.prefixMatch(of: #/^\s*%%(?:score|staves)\s+/#) {
+                let body = line[directive.range.upperBound...].prefix { $0 != "%" }
+                let mapped = body.replacing(#/[\w-]+/#) { names[String($0.0)] ?? String($0.0) }
+                return String(directive.0) + mapped + String(line[body.endIndex...])
+            }
             let music = line.prefix { $0 != "%" }
             let result = music.replacing(voice) { match in
                 guard let name = names[String(match.2)] else { return String(match.0) }
@@ -48,45 +60,63 @@ public enum ACEFlashScore {
         }.joined(separator: "\n")
     }
 
-    /// Scale subsequent tempo changes in proportion to the first tempo.
-    /// Leave unsupported or ambiguous headers to the caller for manual review.
+    /// Bare numeric Q fields count ABC unit lengths. Without L, the meter
+    /// chooses the default unit (ABC 2.1, unit note length and deprecated tempo forms).
+    private static func unit(_ header: ArraySlice<String>) -> Double? {
+        if let length = header.last(where: { $0.hasPrefix("L:") }) {
+            guard let field = length.prefix(while: { $0 != "%" }).wholeMatch(of: #/L:\s*(\d+)/(\d+)\s*/#),
+                  let n = Double(field.1), let d = Double(field.2), n > 0, d > 0 else { return nil }
+            return n / d
+        }
+        if let meter = header.last(where: { $0.hasPrefix("M:") })?.prefixMatch(of: #/M:\s*(\d+)/(\d+)/#),
+           let n = Double(meter.1), let d = Double(meter.2), d > 0, n / d < 0.75 { return 1.0 / 16 }
+        return 1.0 / 8
+    }
+
+    /// Scale numeric changes in proportion to the first tempo. The engine
+    /// reads a numeric header without a comment. Keep any comment on its own line.
     public static func withTempo(_ bpm: Int, in score: String) -> String? {
         guard (30...300).contains(bpm) else { return nil }
         var lines = score.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         guard let key = lines.firstIndex(where: { $0.hasPrefix("K:") }) else { return nil }
         let headers = lines[..<key].indices.filter { lines[$0].hasPrefix("Q:") }
-        if headers.isEmpty {
-            lines.insert("Q:1/4=\(bpm)", at: key)
-            return lines.joined(separator: "\n")
-        }
-        guard headers.count == 1,
-              let tempo = lines[headers[0]].wholeMatch(of: #/Q:\s*(?:([0-9]+)/([0-9]+)\s*=\s*)?([0-9]+(?:\.[0-9]+)?)\s*/#),
-              let numerator = Double(tempo.1 ?? "1"), let denominator = Double(tempo.2 ?? "4"),
-              let speed = Double(tempo.3), numerator > 0, denominator > 0 else { return nil }
-        let original = speed * 4 * numerator / denominator
-        guard original.isFinite, original > 0 else { return nil }
-        let ratio = Double(bpm) / original
-        let cue = #/(^Q:|\[Q:)([ \t]*(?:[0-9]+/[0-9]+[ \t]*=[ \t]*)?)([0-9]+(?:\.[0-9]+)?)(?=[ \t]*(?:\]|$))/#
-        for i in lines.indices {
-            // Use a quarter-note header when one decimal of the original beat
-            // cannot express the requested BPM exactly (e.g. dotted quarters).
-            if i == headers[0] {
-                let tenths = Double(bpm) * denominator * 10 / (4 * numerator)
-                if tenths.rounded() != tenths {
-                    lines[i] = "Q:1/4=\(bpm)"
-                    continue
-                }
-            }
-            guard lines[i].contains("Q:"), !lines[i].contains(#/^[wW]:/#) else { continue }
+        guard headers.count <= 1 else { return nil }
+        let cue = #/(^Q:|\[Q:)\s*(?:(\d+)/(\d+)\s*=\s*)?(\d+(?:\.\d+)?)(?=\s*(?:\]|$))/#
+        var ratio: Double?
+        for i in lines.indices where lines[i].contains("Q:") {
             let music = lines[i].prefix { $0 != "%" }
+            if music.contains(#/^\s*(?:[wW]|\+):/#) { continue }
+            if i == headers.first && music.firstMatch(of: cue)?.1 != "Q:" { return nil }
+            var invalid = false
             let revised = music.replacing(cue) { match -> String in
-                guard let number = Double(match.3), (number * ratio).isFinite else { return String(match.0) }
-                let prefix = match.2.contains("=") ? String(match.2) : "1/4="
-                let rate = (number * ratio * 10).rounded() / 10
-                return String(match.1) + prefix + String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), rate)
+                guard let number = Double(match.4), number > 0 else { invalid = true; return "" }
+                let beat: Double
+                if let n = match.2.flatMap({ Double($0) }), let d = match.3.flatMap({ Double($0) }) {
+                    beat = n / d
+                } else if let length = unit(lines[..<key]) {
+                    beat = length
+                } else { invalid = true; return "" }
+                let initial = number * beat * 4
+                guard initial.isFinite, initial > 0 else { invalid = true; return "" }
+                let factor = ratio ?? (Double(bpm) / initial)
+                ratio = factor
+                let tenths = number * factor * 10
+                guard tenths.isFinite, tenths >= 0.5 else { invalid = true; return "" }
+                // Avoid rounding the requested tempo in compound meters.
+                if i == headers.first && (match.2 == nil || abs(tenths.rounded() - tenths) > 1e-7) {
+                    return "Q:1/4=\(bpm)"
+                }
+                let prefix: String
+                if let n = match.2, let d = match.3 { prefix = "\(n)/\(d)=" }
+                else { prefix = "" }
+                let value = String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), tenths.rounded() / 10)
+                return String(match.1) + prefix + value
             }
-            lines[i] = revised + String(lines[i][music.endIndex...])
+            if invalid { return nil }
+            let comment = String(lines[i][music.endIndex...])
+            lines[i] = revised + (i == headers.first && !comment.isEmpty ? "\n" : "") + comment
         }
+        if headers.isEmpty { lines.insert("Q:1/4=\(bpm)", at: key) }
         return lines.joined(separator: "\n")
     }
 }

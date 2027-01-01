@@ -37,8 +37,15 @@ final class RadioOptimizationTests: XCTestCase {
             let started = Date()
             let reference = try decoder.decode(latent[..<count])
             let middle = Date()
-            let compact = try decoder.decode(latent[..<count], offline: true)
+            let emitted = OSAllocatedUnfairLock(initialState: [Int]())
+            let compact = try decoder.decode(latent[..<count], offline: true) { stage in
+                if case let .decoding(done, _) = stage { emitted.withLock { $0.append(done) } }
+            }
             let finished = Date()
+            // Prove the compact path actually ran, even when PCM is identical.
+            if count > 128 {
+                XCTAssertEqual(emitted.withLock { $0.first { $0 > 0 } }, 118)
+            }
             XCTAssertEqual(compact.count, count * 1920 * 2)
             XCTAssertTrue(compact.allSatisfy(\.isFinite))
             let equal = reference.withUnsafeBytes { a in compact.withUnsafeBytes { b in a.elementsEqual(b) } }
