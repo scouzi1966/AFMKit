@@ -119,9 +119,15 @@ public actor NativeACEMusic: MusicGenerating {
     }
 
     public func radioSection(prompt: String, score: String, duration: Double, seed: UInt32) async throws -> [Float] {
+        try await radioSection(prompt: prompt, score: score, duration: duration, seed: seed, progress: nil)
+    }
+
+    /// Opening progress must not switch a stream to offline decoding.
+    public func radioSection(prompt: String, score: String, duration: Double, seed: UInt32,
+                             progress: ProgressHandler?) async throws -> [Float] {
         guard !score.isEmpty, duration <= 180 else { throw Failure.invalid }
         do {
-            return try await render(prompt, "", score, duration, UInt64(seed)).samples
+            return try await render(prompt, "", score, duration, UInt64(seed), progress, offline: false).samples
         } catch Failure.badAudio {
             throw ACEMusic.Failure.badAudio
         }
@@ -130,8 +136,9 @@ public actor NativeACEMusic: MusicGenerating {
     /// Generate 48 kHz stereo PCM and keep the context needed for a new ending.
     /// Passing false for retainForRetake avoids retaining the acoustic reference.
     public func performance(prompt: String, lyrics: String = "", score: String? = nil, duration: Double,
-                            seed: UInt64, retainForRetake: Bool = true, progress: ProgressHandler? = nil) async throws -> Performance {
-        try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: 600)
+                            seed: UInt64, retainForRetake: Bool = true, offline: Bool = true,
+                            progress: ProgressHandler? = nil) async throws -> Performance {
+        try await render(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: 600, offline: offline)
     }
 
     /// Opt in to training data retention, including exact-length or scored takes.
@@ -179,7 +186,7 @@ public actor NativeACEMusic: MusicGenerating {
 
     private func render(_ prompt: String, _ lyrics: String, _ score: String?, _ duration: Double,
                         _ seed: UInt64, _ progress: ProgressHandler? = nil, _ retainForRetake: Bool = false,
-                        maximum: Int = 180, retainForTraining: Bool = false) async throws -> Performance {
+                        maximum: Int = 180, retainForTraining: Bool = false, offline: Bool = true) async throws -> Performance {
         guard (0.08...Double(maximum)).contains(duration), !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               prompt.utf8.count + lyrics.utf8.count + (score?.utf8.count ?? 0) <= 63_000 else { throw Failure.invalid }
         guard !busy else { throw Failure.busy }
@@ -187,7 +194,7 @@ public actor NativeACEMusic: MusicGenerating {
         defer { busy = false }
         do {
             return try await engine.run(prompt, lyrics, score, duration, seed, progress, retainForRetake, maximum: maximum,
-                                        retainForTraining: retainForTraining)
+                                        retainForTraining: retainForTraining, offline: offline)
         } catch ACETokenError.context, ACETokenError.input {
             throw Failure.invalid
         }
@@ -259,7 +266,7 @@ private actor Engine {
 
     func run(_ prompt: String, _ lyrics: String, _ score: String?, _ duration: Double,
              _ seed: UInt64, _ progress: NativeACEMusic.ProgressHandler?, _ retainForRetake: Bool,
-             maximum: Int, retainForTraining: Bool) throws -> NativeACEMusic.Performance {
+             maximum: Int, retainForTraining: Bool, offline: Bool) throws -> NativeACEMusic.Performance {
         let window = try ACETokenGenerator.codeWindow(duration: duration, fixed: score != nil || settings.exactTiming,
                                                       settings: settings, maximum: maximum)
         try beginRequest()
@@ -276,7 +283,7 @@ private actor Engine {
                                          seed: seed, progress: progress, window: window)
         }
         return try synthesize(plan, seed: seed, canRetake: retainForRetake && plan.stop != .fixedLength,
-                              canTrain: retainForTraining,
+                              canTrain: retainForTraining, offline: offline,
                               exactDuration: score != nil || settings.exactTiming
                                 ? duration : nil, progress: progress)
     }
@@ -336,7 +343,7 @@ private actor Engine {
                      canRetake: true, canTrain: original.canTrain)
     }
 
-    private func synthesize(_ plan: ACEMusicPlan, seed: UInt64, canRetake: Bool, canTrain: Bool,
+    private func synthesize(_ plan: ACEMusicPlan, seed: UInt64, canRetake: Bool, canTrain: Bool, offline: Bool,
                             exactDuration: Double?, progress: NativeACEMusic.ProgressHandler?) throws -> NativeACEMusic.Performance {
         let latent = try stage("diffusion \(plan.codes.count) \(plan.stop.rawValue)") {
             let result = try diffusionModel().generate(codes: plan.codes, caption: plan.caption, lyrics: plan.lyrics,
@@ -345,7 +352,7 @@ private actor Engine {
             return result
         }
         var samples = try stage("decode") {
-            try waveDecoder().decode(latent, staged: policy == .staged, progress: progress)
+            try waveDecoder().decode(latent, staged: policy == .staged, offline: offline, progress: progress)
         }
         guard samples.count == plan.codes.count * 1920 * 2 else { throw NativeACEMusic.Failure.badAudio }
         if let duration = exactDuration {

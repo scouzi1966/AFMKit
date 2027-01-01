@@ -4,6 +4,7 @@
 import Darwin
 import Foundation
 import MLX
+import Metal
 
 /// Converts 25 Hz DiT latents into interleaved, unnormalized 48 kHz stereo PCM.
 /// One decoder belongs to the serial inference context that owns its MLX arrays.
@@ -216,7 +217,7 @@ final class ACEWaveDecoder {
             """
     )
 
-    private func decodeChunk(_ latent: MLXArray) throws -> [Float] {
+    private func decodeChunk(_ latent: MLXArray, trim: Int) throws -> [Float] {
         let count = latent.dim(0)
         let input = latent.asType(.float16).reshaped(1, count, 128)
         let base = "bottleneck_block"
@@ -228,8 +229,16 @@ final class ACEWaveDecoder {
         for i in 1..<Self.strides.count {
             try Task.checkCancellation()
             x = try block(x, i)
+            if i == 3, trim > 0 {
+                // Four output frames per latent. No later block expands time.
+                // Leave 20 frames for the remaining convolutions and inverse STFT.
+                x = contiguous(x[0..., trim..<(x.dim(1) - trim), 0..., 0...])
+            }
         }
-        let spectra = conv2d(x, weights["output_conv.weight"]!, padding: 3) + weights["output_conv.bias"]!.reshaped(2)
+        var spectra = conv2d(x, weights["output_conv.weight"]!, padding: 3) + weights["output_conv.bias"]!.reshaped(2)
+        if trim > 0 {
+            spectra = padded(spectra, widths: [0, [trim, trim], 0, 0])
+        }
         let frames = count * 4
         let samples = count * config.samples_per_latent
         // The decoder predicts bins 0...2047. The Nyquist coefficient is zero.
@@ -273,15 +282,26 @@ final class ACEWaveDecoder {
         return 2 * chunk - overlap
     }
 
-    func decode(_ latent: MLXArray, staged: Bool = false, progress: NativeACEMusic.ProgressHandler? = nil) throws -> [Float] {
+    // ACE Music V1 Flash v0.4.4 (bfce863), backend/mlx/audio_decoder.py.
+    // This decoder is single-window FP16. Its flipped 3x3 kernels force direct
+    // convolution without changing global MLX settings. Never change the grid
+    // for radio streams, partial reads, retakes or different model geometries.
+    static func compactGrid(offline: Bool, chunk: Int, overlap: Int, device: String?) -> Bool {
+        offline && chunk == 128 && overlap == 32 && device == "Apple M4 Pro"
+    }
+
+    func decode(_ latent: MLXArray, staged: Bool = false, offline: Bool = false, progress: NativeACEMusic.ProgressHandler? = nil) throws -> [Float] {
         guard latent.ndim == 2, latent.dim(1) == 128 else { throw Failure("Expected [frames, 128] latents.") }
         let total = latent.dim(0)
         guard total > 0 else { return [] }
         let chunk = Self.chunkSize(total: total, chunk: config.chunk_frames, overlap: config.chunk_overlap,
                                    memory: ProcessInfo.processInfo.physicalMemory, available: Self.availableMemory(),
                                    staged: staged)
-        ACEBufferPool.trace("wave window \(chunk)")
-        let hop = chunk - config.chunk_overlap
+        let compact = offline && Self.compactGrid(offline: offline, chunk: chunk, overlap: config.chunk_overlap,
+                                                    device: MTLCreateSystemDefaultDevice()?.name)
+        let overlap = compact ? 20 : config.chunk_overlap
+        let hop = chunk - overlap
+        ACEBufferPool.trace("wave window \(chunk) hop \(hop)")
         let last = max(0, total - chunk)
         let elements = 2 * config.samples_per_latent
         var pcm: [Float] = []
@@ -291,10 +311,11 @@ final class ACEWaveDecoder {
         while true {
             try Task.checkCancellation()
             let end = min(total, start + chunk)
-            let audio = try decodeChunk(latent[start..<end])
+            let trim = compact && start != 0 && start != last ? 20 : 0
+            let audio = try decodeChunk(latent[start..<end], trim: trim)
             // The last chunk is aligned to the end and can overlap more than the normal margin.
             let skip = pcm.count - start * elements
-            let limit = audio.count - (start == last ? 0 : (config.chunk_overlap / 2) * elements)
+            let limit = audio.count - (start == last ? 0 : (overlap / 2) * elements)
             pcm.append(contentsOf: audio[skip..<limit])
             progress?(.decoding(pcm.count / elements, total))
             if start == last { break }

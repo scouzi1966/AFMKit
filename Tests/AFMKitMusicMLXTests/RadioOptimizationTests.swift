@@ -1,10 +1,81 @@
 import AFMKitMLX
 import Foundation
 import MLX
+import Metal
+import os
 import XCTest
 @testable import AFMKitMusicMLX
 
 final class RadioOptimizationTests: XCTestCase {
+    func testFlash044LimitsCompactWindowsToOfflineM4Pro() {
+        for device in ["Apple M4 Pro", "Apple M4", "Apple M5 Max", nil] {
+            for offline in [true, false] {
+                for (chunk, overlap) in [(128, 32), (224, 32), (128, 16)] {
+                    XCTAssertEqual(ACEWaveDecoder.compactGrid(offline: offline, chunk: chunk, overlap: overlap, device: device),
+                                   device == "Apple M4 Pro" && offline && chunk == 128 && overlap == 32)
+                }
+            }
+        }
+    }
+
+    func testFlash044M4ProDecoderMatchesOriginalSamples() throws {
+        guard let directory = ProcessInfo.processInfo.environment["JAMDIAL_TEST_ACE_MODEL"],
+              MTLCreateSystemDefaultDevice()?.name == "Apple M4 Pro" else {
+            throw XCTSkip("Requires a local Flash decoder and an M4 Pro")
+        }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let decoder = try ACEWaveDecoder(assets: URL(fileURLWithPath: directory).appendingPathComponent("decoder"))
+        var state: UInt64 = 42
+        let values = (0..<(960 * 128)).map { _ -> Float in
+            state = state &* 6364136223846793005 &+ 1
+            return Float(Int(state >> 48) - 32768) / 16384
+        }
+        let latent = MLXArray(values, [960, 128])
+        // Upstream check_m4_decoder.py lengths cover one window, an
+        // end-aligned irregular overlap and several trimmed interior windows.
+        for count in [128, 345, 960] {
+            let started = Date()
+            let reference = try decoder.decode(latent[..<count])
+            let middle = Date()
+            let emitted = OSAllocatedUnfairLock(initialState: [Int]())
+            let compact = try decoder.decode(latent[..<count], offline: true) { stage in
+                if case let .decoding(done, _) = stage { emitted.withLock { $0.append(done) } }
+            }
+            let finished = Date()
+            // Prove the compact path actually ran, even when PCM is identical.
+            if count > 128 {
+                XCTAssertEqual(emitted.withLock { $0.first { $0 > 0 } }, 118)
+            }
+            XCTAssertEqual(compact.count, count * 1920 * 2)
+            XCTAssertTrue(compact.allSatisfy(\.isFinite))
+            let equal = reference.withUnsafeBytes { a in compact.withUnsafeBytes { b in a.elementsEqual(b) } }
+            print("Flash 0.4.4 \(count) frames, reference \(middle.timeIntervalSince(started)) s, offline \(finished.timeIntervalSince(middle)) s, byte equal \(equal)")
+            XCTAssertTrue(equal, "Changed PCM at \(count) latent frames")
+        }
+    }
+
+    func testFlash044OpeningAndSteadyRadioKeepTheSameDecoder() async throws {
+        guard let path = ProcessInfo.processInfo.environment["JAMDIAL_TEST_ACE_MODEL"],
+              MTLCreateSystemDefaultDevice()?.name == "Apple M4 Pro" else {
+            throw XCTSkip("Requires the local 8-bit Flash model on M4 Pro")
+        }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let engine = try NativeACEMusic(modelDirectory: URL(fileURLWithPath: path), bits: 8,
+                                       settings: ACEGenerationSettings(), memoryPolicy: .resident)
+        let prompt = "Instrumental, upright piano with soft drums, 120 BPM."
+        let score = "X:1\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\nCDEF|GABc|cBAG|FEDC|"
+        let frames = OSAllocatedUnfairLock(initialState: [Int]())
+        let first = try await engine.radioSection(prompt: prompt, score: score, duration: 8, seed: 347) { event in
+            if case let .decoding(done, _) = event { frames.withLock { $0.append(done) } }
+        }
+        let next = try await engine.radioSection(prompt: prompt, score: score, duration: 8, seed: 347)
+        await engine.unload()
+        // 128 frames minus half the 32-frame overlap. Offline would emit 118.
+        XCTAssertEqual(frames.withLock { $0.first { $0 > 0 } }, 112)
+        XCTAssertFalse(first.isEmpty)
+        XCTAssertTrue(first.elementsEqual(next))
+    }
+
     func testMemoryPolicyPreservesTheSelectedPrecision() throws {
         for gib: UInt64 in [8, 16, 18, 24] {
             XCTAssertEqual(NativeACEMusic.MemoryPolicy.recommended(physicalMemory: gib << 30), .staged)
