@@ -1714,8 +1714,7 @@ enum Qwen4PrefillReduction {
             inverse[i] = p;
         """)
 
-    static func pack(_ input: MLXArray, indices: MLXArray,
-                     useCounts: Bool? = nil) -> (MLXArray, MLXArray, MLXArray) {
+    static func permutation(_ indices: MLXArray, useCounts: Bool? = nil) -> (MLXArray, MLXArray, MLXArray) {
         let count = indices.size
         let ids = indices.flattened()
         let order, expert, inverse: MLXArray
@@ -1736,6 +1735,13 @@ enum Qwen4PrefillReduction {
                 outputDTypes: [.uint32, ids.dtype], cacheConfiguration: true)
             (expert, inverse) = (permutation[1], permutation[0])
         }
+        return (order, expert, inverse)
+    }
+
+    static func pack(_ input: MLXArray, indices: MLXArray,
+                     useCounts: Bool? = nil) -> (MLXArray, MLXArray, MLXArray) {
+        let count = indices.size
+        let (order, expert, inverse) = permutation(indices, useCounts: useCounts)
         let x = gather(
             [order, input], grid: (count * 256, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[count, 1, 2048]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
@@ -1748,6 +1754,151 @@ enum Qwen4PrefillReduction {
             [down, inverse, scores], template: [("T", DType.bfloat16), ("WIDTH", 4)],
             grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[1, rows, 2048]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
+    }
+}
+
+// Group sorted rows into expert-local tiles. Up and gate read the input
+// through the same permutation, avoiding eight copies per token.
+struct Qwen4RouteTiles {
+    private let plan: MLXArray
+    private let order: MLXArray
+    static let enabled = ProcessInfo.processInfo.environment["AFM_QWEN4_ROUTE_TILE"] == "16"
+
+    static func supports(_ layer: QuantizedSwitchLinear, k: Int, n: Int) -> Bool {
+        layer.weight.dtype == .uint32 && layer.weight.shape == [256, n, k / 8]
+            && layer.scales.shape == [256, n, k / 64] && layer.biases?.shape == layer.scales.shape
+    }
+
+    init(sorted: MLXArray, order: MLXArray) {
+        let tile = 16
+        self.order = order
+        self.plan = Self.makePlan(
+            [sorted], template: [("Count", sorted.size), ("Tile", tile)],
+            grid: (256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[3 * (sorted.size / tile + 256)]],
+            outputDTypes: [.uint32], initValue: 0, cacheConfiguration: true)[0]
+    }
+
+    private static let makePlan = MLXFast.metalKernel(
+        name: "afm_q4_affine_plan",
+        inputNames: ["ids"], outputNames: ["jobs"],
+        source: """
+            threadgroup atomic_uint cursor;
+            uint expert = thread_position_in_grid.x;
+            if (!expert) atomic_store_explicit(&cursor, 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint start = 0, limit = Count;
+            while (start < limit) {
+                uint mid = (start + limit) / 2;
+                if (ids[mid] < expert) start = mid + 1;
+                else limit = mid;
+            }
+            uint stop = start;
+            limit = Count;
+            while (stop < limit) {
+                uint mid = (stop + limit) / 2;
+                if (ids[mid] <= expert) stop = mid + 1;
+                else limit = mid;
+            }
+            uint tiles = (stop - start + Tile - 1) / Tile;
+            uint job = atomic_fetch_add_explicit(&cursor, tiles, memory_order_relaxed);
+            for (; start < stop; start += Tile, ++job) {
+                jobs[3 * job] = expert;
+                jobs[3 * job + 1] = start;
+                jobs[3 * job + 2] = min(uint(Tile), stop - start);
+            }
+            """)
+
+    private static let multiply = MLXFast.metalKernel(
+        name: "afm_q4_direct_affine",
+        inputNames: ["x", "w", "scales", "biases", "plan", "order"], outputNames: ["y"],
+        source: """
+            uint threadID = thread_position_in_grid.x;
+            uint tile = threadID / 32;
+            uint job = tile / (N / 32);
+            uint count = plan[job * 3 + 2];
+            if (!count) return;
+            uint expert = plan[job * 3];
+            uint start = plan[job * 3 + 1];
+            // Row and paired column of this lane in an 8x8 SIMD matrix.
+            uint lane = threadID & 31;
+            uint r = ((lane / 4) & 4) + ((lane / 2) & 3);
+            uint c = ((lane / 4) & 2) * 2 + (lane & 1) * 2;
+            uint channel = (tile % (N / 32)) * 32 + c;
+            auto matrix = w + size_t(expert * N + channel) * (K / 8);
+            auto sc = scales + size_t(expert * N + channel) * (K / 64);
+            auto bi = biases + size_t(expert * N + channel) * (K / 64);
+            auto input = reinterpret_cast<const device bfloat2*>(x) + c / 2;
+            using Pair = metal::vec<Operand, 2>;
+            uint rows[RowGroups];
+            for (uint m = 0; m < RowGroups; ++m) {
+                uint route = start + min(r + m * 8, count - 1);
+                rows[m] = Down ? route : uint(order[route]) / 8;
+            }
+            float2 acc[RowGroups][4] = {};
+            for (uint k = 0; k < K; k += 32) {
+                uint4 words[4];
+                float2 factors[4], zeros[4];
+                #pragma unroll
+                for (uint n = 0; n < 4; ++n) {
+                    uint off = n * 8 * (K / 64) + k / 64;
+                    factors[n] = float2(sc[off], sc[off + K / 64]);
+                    zeros[n] = float2(bi[off], bi[off + K / 64]);
+                    auto b = matrix + n * K + k / 8;
+                    uint4 lo = *reinterpret_cast<const device uint4*>(b);
+                    uint4 hi = *reinterpret_cast<const device uint4*>(b + K / 8);
+                    words[n] = ((lo >> (4 * r)) & 15u) | ((hi >> (4 * r)) << 16);
+                }
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    Pair a[RowGroups];
+                    #pragma unroll
+                    for (uint m = 0; m < RowGroups; ++m)
+                        a[m] = Pair(input[(rows[m] * K + k) / 2 + 4 * j]);
+                    #pragma unroll
+                    for (uint n = 0; n < 4; ++n) {
+                        uint pair = words[n][j];
+                        Pair weight = Pair(float2(pair & 15u, (pair >> 16) & 15u) * factors[n] + zeros[n]);
+                        #pragma unroll
+                        for (uint m = 0; m < RowGroups; ++m) {
+                            metal::simdgroup_float8x8 add, out;
+                            metal::simdgroup_matrix<Operand, 8, 8> left, right;
+                            left.thread_elements()[0] = a[m].x;
+                            left.thread_elements()[1] = a[m].y;
+                            right.thread_elements()[0] = weight.x;
+                            right.thread_elements()[1] = weight.y;
+                            add.thread_elements()[0] = acc[m][n].x;
+                            add.thread_elements()[1] = acc[m][n].y;
+                            simdgroup_multiply_accumulate(out, left, right, add);
+                            acc[m][n] = float2(out.thread_elements()[0], out.thread_elements()[1]);
+                        }
+                    }
+                }
+            }
+            for (uint m = 0; m < RowGroups; ++m) {
+                if (m * 8 + r >= count) continue;
+                uint row = start + m * 8 + r;
+                for (uint n = 0; n < 4; ++n) {
+                    uint off = row * N + channel + n * 8;
+                    y[off] = bfloat(acc[m][n].x);
+                    y[off + 1] = bfloat(acc[m][n].y);
+                }
+            }
+            """, header: "#include <metal_simdgroup_matrix>\n")
+
+    func project(_ x: MLXArray, weight: MLXArray, scales: MLXArray,
+                 biases: MLXArray, down: Bool = false) -> MLXArray {
+        let k = x.dim(-1), n = weight.dim(1)
+        precondition(k.isMultiple(of: 64) && n.isMultiple(of: 32))
+        precondition(x.dtype == .bfloat16 && weight.dtype == .uint32 && scales.dtype == .bfloat16)
+        precondition(x.size / k * (down ? 1 : 8) == order.size)
+        precondition(weight.shape == [256, n, k / 8] && scales.shape == [256, n, k / 64])
+        precondition(biases.shape == scales.shape && biases.dtype == scales.dtype)
+        return Self.multiply(
+            [x, weight, scales, biases, plan, order], template: [("K", k), ("N", n), ("Down", down),
+                ("RowGroups", 2), ("Operand", DType.bfloat16)],
+            grid: (plan.size / 3 * n, 1, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[order.size, 1, n]], outputDTypes: [.bfloat16], cacheConfiguration: true)[0]
     }
 }
 
@@ -1766,6 +1917,19 @@ extension SwitchGLU {
               })
         else { return nil }
 
+        if Qwen4RouteTiles.enabled, input.dim(1) >= 128,
+           let g = gateProj as? QuantizedSwitchLinear, let u = upProj as? QuantizedSwitchLinear,
+           let d = downProj as? QuantizedSwitchLinear, let gb = g.biases, let ub = u.biases, let db = d.biases,
+           Qwen4RouteTiles.supports(g, k: 2048, n: 512), Qwen4RouteTiles.supports(u, k: 2048, n: 512),
+           Qwen4RouteTiles.supports(d, k: 512, n: 2048) {
+            let (order, expert, inverse) = Qwen4PrefillReduction.permutation(indices)
+            let t = Qwen4RouteTiles(sorted: expert, order: order)
+            let gate = t.project(input, weight: g.weight, scales: g.scales, biases: gb)
+            let up = t.project(input, weight: u.weight, scales: u.scales, biases: ub)
+            let down = t.project(compiledSwiGLU(gate, up), weight: d.weight, scales: d.scales,
+                                 biases: db, down: true)
+            return Qwen4PrefillReduction.combine(down, inverse: inverse, scores: scores)
+        }
         let (x, expert, inverse) = Qwen4PrefillReduction.pack(input, indices: indices)
         let up = upProj(x, expert, sortedIndices: true)
         let gate = gateProj(x, expert, sortedIndices: true)

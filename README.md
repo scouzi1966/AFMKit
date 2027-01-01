@@ -362,6 +362,13 @@ Independently, `AFM_MUSE_SHORTLIST=1` lets the Muse 1.5 assistant select
 its top 16 candidates on Metal without sorting all 202,048 logits. This
 path requires BF16 logits and a single request. It preserves the order of
 tied scores. Other shapes and data types use the original selection path.
+
+Set `AFM_MUSE_TRANSITIONS=1` to score the Muse 1.5 assistant's candidate
+transitions in parallel on M3 Ultra. For draft depths 3 through 7 with
+16 candidates per position, the GPU scores every possible predecessor
+from the prior shortlist and follows the winning tokens in order.
+Other shapes use the sequential selector.
+
 These options leave ordinary decoding, prompt processing and the draft
 acceptance rule unchanged. Omit them to use the standard implementation.
 

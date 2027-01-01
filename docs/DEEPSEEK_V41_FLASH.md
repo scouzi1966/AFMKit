@@ -130,6 +130,21 @@ export AFM_V41_READ_AHEAD=1 AFM_V41_PIPELINE=1
 export AFM_V41_ATTN=1 AFM_V41_SELECT=1
 ```
 
+### Short prompt tiles and local windows on Flash 1214
+
+Two independent options target ordinary prefill with a 512-token step.
+Both default to off and bypass the draft model.
+
+- `AFM_V41_PROMPT_TILE=8` groups sorted expert routes into tiles of
+  eight rows for 256–512 input tokens on the GPU. Each token has six
+  routes. Gate and up read the original BF16 input through a common
+  permutation. Down writes the results in token order. The kernels use
+  the existing MXFP4 weights and FP32 accumulation.
+- `AFM_V41_KV_EDGE=1` stops at the local KV window of the final active
+  decoder layer when no later layer needs its output. This also works
+  with `AFM_V41_ALIGNED_CONE=1`. Compressed KV producers, verification
+  and chunks that return logits keep their normal attention path.
+
 ### Single-token attention on Flash 1214
 
 Set `AFM_V41_SPLIT_ONE=1` to try the split softmax on a single BF16

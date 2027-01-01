@@ -7,6 +7,28 @@ import XCTest
 @testable import AFMKitMLX
 
 final class MuseGlimmer15Tests: XCTestCase {
+    func testMuseCandidateTransitionsPreserveEverySelectedToken() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let rows = 1031
+        let base = arange(rows * 256).asType(.float32).reshaped(rows, 256)
+        let pred = sin(base / 11).asType(.bfloat16)
+        let succ = cos(base / 13).asType(.bfloat16)
+        for depth in [1, 3, 5, 6, 7, 8] {
+            for seed in [0, 9, 67, 199, 419] {
+                let ids = ((arange(depth * 16) * 157 + seed) % rows).asType(.int32).reshaped(depth, 16)
+                let scores = (ids % 3).asType(.float32) * Float(seed)
+                let projected = sin(base[..<depth] * Float(seed))
+                let selected = MLX.take(succ, ids, axis: 0)
+                func compute(_ enabled: Bool) -> [Int32] {
+                    MuseDraftWeights.conditionedIDs(
+                        ids, scores: scores, projected: projected, pred: pred, succ: selected,
+                        anchor: seed, transitions: enabled).asArray(Int32.self)
+                }
+                XCTAssertEqual(compute(true), compute(false))
+            }
+        }
+    }
+
     func testMuseShortlistMatchesSortedCandidates() throws {
         try MLXMetalLibrary.ensureAvailable(verbose: false)
         let vocab = 202048

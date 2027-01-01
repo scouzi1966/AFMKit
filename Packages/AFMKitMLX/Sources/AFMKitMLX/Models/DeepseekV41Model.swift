@@ -323,6 +323,7 @@ final class DeepseekV41Model: Module, LanguageModel {
         }
     }
 
+    private static let skipBoundary = ProcessInfo.processInfo.environment["AFM_V41_KV_EDGE"] == "1"
     private static let fuseResidual = ProcessInfo.processInfo.environment["AFM_V41_FUSED_RESIDUAL"] == "1"
     private static let submitEach = ProcessInfo.processInfo.environment["AFM_V41_SUBMIT_EACH"] == "1"
     private static let parallelProposals = ProcessInfo.processInfo.environment["AFM_V41_PARALLEL_DRAFT"] == "1"
@@ -481,6 +482,12 @@ final class DeepseekV41Model: Module, LanguageModel {
     // intermediate hidden states that a pruned decoder may not produce.
     static func useAlignedCone(enabled: Bool, offset: Int, bounded: Bool, draftDepth: Int) -> Bool {
         enabled && offset == 0 && !bounded && draftDepth == 0
+    }
+
+    static func onlyNeedsWindow(
+        layer: Int, decoderEnd: Int, compressor: Int?, logits: Bool, verify: Bool, draftDepth: Int
+    ) -> Bool {
+        !logits && !verify && draftDepth == 0 && layer > 20 && layer + 1 == decoderEnd && compressor != layer
     }
 
     // Layer 20 publishes global KV for all higher layers. Beyond that,
@@ -998,6 +1005,15 @@ final class DeepseekV41Model: Module, LanguageModel {
                 let attnMix = mix(streams, prefix: key + "hc_attn")
                 let qkv = V41Projections.project(input, layer: i, position: position,
                                                 frequencies: freqs, weights: weights)
+                if Self.skipBoundary, Self.onlyNeedsWindow(
+                    layer: i, decoderEnd: decoderEnd, compressor: layer.compressedKVSource,
+                    logits: logits, verify: verify, draftDepth: draftDepth
+                ) {
+                    // Only this layer’s local window crosses the chunk boundary.
+                    // Per-chunk selections are discarded by materialize().
+                    _ = sequence.attention.appendWindow(qkv.kv, layer: i)
+                    break
+                }
                 profile?.mark("input", layer: i, qkv.query, qkv.kv, attnMix.pre, attnMix.post, attnMix.comb)
                 let values = qkv.attend(input, layer: i, offset: layerOffset,
                                         weights: weights, cache: sequence.attention)

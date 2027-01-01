@@ -339,9 +339,45 @@ final class MuseDraftWeights {
         let projected = linear(hidden, "candidate_selector.hidden_projection")[0].asType(.float32)
         let pred = tensors["candidate_selector.predecessor_codebook"]!
         let succ = MLX.take(tensors["candidate_selector.successor_codebook"]!, ids, axis: 0)
+        return Self.conditionedIDs(ids, scores: scores, projected: projected, pred: pred, succ: succ,
+                                   anchor: anchor, transitions: Self.useTransitions && MuseGlimmerKernels.supported)
+    }
+
+    private static let useTransitions =
+        ProcessInfo.processInfo.environment["AFM_MUSE_TRANSITIONS"] == "1"
+
+    // Each predecessor belongs to the preceding row's shortlist. Score all
+    // possible transitions together, then follow the winning chain on device.
+    private static let follow = MLXFast.metalKernel(
+        name: "afm_muse_follow", inputNames: ["ids", "next"], outputNames: ["out"],
+        source: """
+            uint slot = 0;
+            for (int row = 0; row < Depth; ++row) {
+                slot = next[row * 16 + slot];
+                out[row] = ids[row * 16 + slot];
+            }
+            """)
+
+    static func conditionedIDs(
+        _ ids: MLXArray, scores: MLXArray, projected: MLXArray, pred: MLXArray, succ: MLXArray,
+        anchor: Int, transitions: Bool
+    ) -> MLXArray {
+        let depth = ids.dim(0)
+        if transitions, (3...7).contains(depth), ids.shape == [depth, 16], ids.dtype == .int32,
+           scores.shape == ids.shape, projected.shape == [depth, 256], pred.ndim == 2, pred.dim(1) == 256,
+           succ.shape == [depth, 16, 256], Device.defaultDevice().deviceType == .gpu {
+            let starts = MLXArray.full([1, 16], values: MLXArray(Int32(anchor)))
+            let parents = concatenated([starts, ids[..<(depth - 1)]], axis: 0)
+            let features = MLX.take(pred, parents, axis: 0).asType(.float32) * projected.expandedDimensions(axis: 1)
+            let pairs = succ.asType(.float32).expandedDimensions(axis: 1) * features.expandedDimensions(axis: 2)
+            let next = MLX.argMax(scores.expandedDimensions(axis: 1) + pairs.sum(axis: -1), axis: -1)
+            return follow([ids, next], template: [("Depth", depth)], grid: (1, 1, 1),
+                          threadGroup: (1, 1, 1), outputShapes: [[1, depth]], outputDTypes: [.int32],
+                          cacheConfiguration: true)[0]
+        }
         var previous = MLXArray(Int32(anchor))
         var result = [MLXArray]()
-        for i in 0..<hidden.dim(1) {
+        for i in 0..<depth {
             let features = MLX.take(pred, previous, axis: 0).asType(.float32) * projected[i]
             let adjustment = (succ[i].asType(.float32) * features).sum(axis: -1)
             previous = MLX.take(ids[i], MLX.argMax(scores[i] + adjustment), axis: 0)

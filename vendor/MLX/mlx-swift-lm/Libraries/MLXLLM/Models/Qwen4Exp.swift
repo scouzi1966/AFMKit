@@ -955,9 +955,11 @@ final class Qwen4ExpAttentionCache: KVCache, UniformBatchKVCache, CopyOnWriteKVC
     // just after the prompt. Logical sizes still come from the live offsets.
     private var plannedTokens = 0
 
-    func planInitialPrompt(tokens: Int) {
+    func planInitialPrompt(tokens: Int, continuation: Int? = nil) {
         guard usesCapacityStorage, offset == 0, (2048...262144).contains(tokens) else { return }
-        plannedTokens = tokens + 1024
+        // This is a reservation hint only. Appends can grow past the hint.
+        let extra = continuation.flatMap { (1...1024).contains($0) ? $0 : nil } ?? 1024
+        plannedTokens = tokens + extra
     }
 
     func nextCapacity(current: Int, needed: Int, pooled: Bool = false) -> Int {
@@ -7955,14 +7957,17 @@ public final class Qwen4ExpModel: Module, LLMModel, CheckpointLayoutPreparing, K
             && !configuration.pleLayerIDs.isEmpty)) && !Self.resolveMappedNGramTokenAtPLE
     }
 
+    private static let planOutput = ProcessInfo.processInfo.environment["AFM_QWEN4_RESERVE_OUTPUT"] == "1"
+
     /// Submit one cache-only chunk of an independent text prompt. The
     /// scheduler retires the previous chunk using the recurrent-state fence.
     package func submitPromptChunk(
-        _ text: LMInput.Text, range: Range<Int>, cache: [KVCache]
+        _ text: LMInput.Text, range: Range<Int>, cache: [KVCache], maxTokens: Int? = nil
     ) -> MLXArray? {
         if range.lowerBound == 0, Self.planCache {
             for case let bank as Qwen4ExpAttentionCache in cache {
-                bank.planInitialPrompt(tokens: text.tokens.size)
+                bank.planInitialPrompt(tokens: text.tokens.size,
+                                       continuation: Self.planOutput ? maxTokens : nil)
             }
         }
         let chunk = text[.newAxis, range]

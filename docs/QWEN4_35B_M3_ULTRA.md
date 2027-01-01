@@ -156,6 +156,24 @@ the full rotation for long interactive streams. All 90 timed responses
 per configuration matched the full-rotation control across 4K, 16K,
 64K and 128K at one, two, four and eight clients.
 
+### Reading routed rows directly and reserving less cache space
+
+Set either option before launch. Both default to off.
+
+- `AFM_QWEN4_ROUTE_TILE=16` uses 16-row Metal tiles in the 4-bit
+  community model's expert projections. Gate and up read each token
+  through the sorted route indices, avoiding an eightfold copy of the
+  input. Down reuses the tile plan. The path requires BF16 activations,
+  affine groups of 64, 256 experts, eight routes per token and a single
+  prompt chunk with 128–8,192 rows. It works with either route sort.
+  Setting `AFM_QWEN4_PREFILL_REDUCE=0` also bypasses this path.
+- `AFM_QWEN4_RESERVE_OUTPUT=1` lets the scheduler pass the requested
+  output limit to the initial reservation for fresh, rotated text
+  prompts when `AFM_QWEN4_PLAN_CACHE=1` is active. Requests for 1–1,024
+  output tokens reserve that many extra positions before rounding.
+  Missing or out-of-range limits retain the 1,024-position allowance.
+  The cache can still grow as needed.
+
 ### Counting expert routes during prefill
 
 `AFM_QWEN4_COUNT_ROUTES=1` enables an experimental stable ordering for

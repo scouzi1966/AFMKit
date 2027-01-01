@@ -2,6 +2,22 @@ import XCTest
 @testable import AFMKitMLX
 
 final class DeepseekV41ConeTests: XCTestCase {
+    func testOnlyTerminalDecoderWindowsCanSkipAttention() {
+        func eligible(_ layer: Int, end: Int = 40, source: Int? = 20,
+                      logits: Bool = false, verify: Bool = false, depth: Int = 0) -> Bool {
+            DeepseekV41Model.onlyNeedsWindow(layer: layer, decoderEnd: end, compressor: source,
+                                             logits: logits, verify: verify, draftDepth: depth)
+        }
+        XCTAssertTrue(eligible(39))
+        XCTAssertTrue(eligible(21, end: 22))
+        XCTAssertFalse(eligible(20, end: 21, source: nil))
+        XCTAssertFalse(eligible(38))
+        XCTAssertFalse(eligible(39, source: 39))
+        XCTAssertFalse(eligible(39, logits: true))
+        XCTAssertFalse(eligible(39, verify: true))
+        XCTAssertFalse(eligible(39, depth: 1))
+    }
+
     func testPerLayerSubmissionIsLimitedToOrdinarySingleTokenDecode() {
         for enabled in [false, true] {
             for count in [1, 2, 5, 128, 512] {

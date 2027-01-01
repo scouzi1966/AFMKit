@@ -2234,7 +2234,8 @@ actor BatchScheduler {
             }
             if let turn {
                 let started = executionProfile == nil ? nil : DispatchTime.now().uptimeNanoseconds
-                let next = qwen.submitPromptChunk(req.input.text, range: turn, cache: job.cache)
+                let next = qwen.submitPromptChunk(req.input.text, range: turn, cache: job.cache,
+                                                  maxTokens: req.parameters.maxTokens)
                 if let fence { eval(fence) }
                 fence = next
                 if let started {

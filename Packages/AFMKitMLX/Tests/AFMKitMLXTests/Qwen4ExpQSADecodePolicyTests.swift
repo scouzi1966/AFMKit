@@ -6,6 +6,17 @@ import MLXNN
 import XCTest
 
 final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
+    func testPackedPrefillReservationHintsCanGrowAndPreserveOriginalFallbacks() {
+        for limit in [nil, -1, 0, 1, 128, 256, 513, 1024, 5000, Int.max] as [Int?] {
+            let bank = Qwen4ExpAttentionCache(indexerCompressRatio: 4)
+            bank.planInitialPrompt(tokens: 4096, continuation: limit)
+            let extra = limit.flatMap { (1...1024).contains($0) ? $0 : nil } ?? 1024
+            let cap = bank.nextCapacity(current: 0, needed: 1024)
+            XCTAssertEqual(cap, 4096 + ((extra + 255) / 256) * 256)
+            XCTAssertGreaterThan(bank.nextCapacity(current: cap, needed: cap + 1), cap)
+        }
+    }
+
     func testPlannedCapacityKeepsContinuationAndCompressedBanksBounded() {
         let bank = Qwen4ExpAttentionCache(indexerCompressRatio: 4)
         XCTAssertEqual(bank.nextCapacity(current: 131072, needed: 131073), 262144)
@@ -543,6 +554,30 @@ final class Qwen4ExpQSADecodePolicyTests: XCTestCase {
                 let expected = values[experts].reshaped(count, 1, 1) * rows * Float(k)
                 XCTAssertEqual(result.shape, [count, 1, n])
                 XCTAssertTrue((result .== expected).all().item(Bool.self))
+            }
+        }
+    }
+
+    func testPackedPrefillIndirectAffineTiles() throws {
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        for tokens in [128, 197] {
+            let ids = ((arange(tokens * 8) * 57) % 131).asType(.uint32).reshaped(1, tokens, 8)
+            let (order, expert, _) = Qwen4PrefillReduction.permutation(ids)
+            for down in [false, true] {
+                let k = down ? 128 : 512, n = down ? 512 : 128
+                let bank = arange(256 * k * n / 8).asType(.uint32).reshaped(256, n, k / 8)
+                let weight = bank * MLXArray(UInt32(1597334677))
+                let g = arange(256 * k * n / 64).asType(.float32).reshaped(256, n, k / 64)
+                let scales = ((sin(g) + 2) / 113).asType(.bfloat16)
+                let biases = (cos(g) / 16).asType(.bfloat16)
+                let x = sin(arange((down ? ids.size : tokens) * k).asType(.float32) / 29)
+                    .asType(.bfloat16).reshaped(-1, 1, k)
+                let ref = gatherQuantizedMM(
+                    down ? x : x[order.floorDivide(8)], weight, scales: scales, biases: biases,
+                    rhsIndices: expert, groupSize: 64, bits: 4, sortedIndices: true)
+                let tiles = Qwen4RouteTiles(sorted: expert, order: order)
+                let actual = tiles.project(x, weight: weight, scales: scales, biases: biases, down: down)
+                XCTAssertTrue(arrayEqual(ref, actual).item(Bool.self))
             }
         }
     }

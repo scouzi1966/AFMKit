@@ -296,6 +296,7 @@ final class V41Weights {
     private let experts: [[Projection]]
     private let groupedOutput: Bool
     private let singleDense: Bool
+    private let promptTiles: Bool
     private let routedDown: Bool
     private let pairedDecode: Bool
     private let narrowPair: Bool
@@ -317,6 +318,7 @@ final class V41Weights {
     init(directory: URL, layout: AFMDeepseekV41Layout, draft: Bool = false) throws {
         self.layout = layout
         self.singleDense = !draft && ProcessInfo.processInfo.environment["AFM_V41_SINGLE_DENSE"] == "1"
+        self.promptTiles = !draft && ProcessInfo.processInfo.environment["AFM_V41_PROMPT_TILE"] == "8"
         self.routedDown = !draft && ProcessInfo.processInfo.environment["AFM_V41_ROUTED_DOWN"] == "1"
         self.narrowPair = !draft && ProcessInfo.processInfo.environment["AFM_V41_NARROW_PAIR"] == "1"
         self.pairedDecode = !draft && ProcessInfo.processInfo.environment["AFM_V41_PAIRED_DECODE"] == "1"
@@ -702,13 +704,15 @@ final class V41Weights {
             let order = argSort(ids.flattened())
             selected = ids.flattened()[order]
             factors = scores.flattened()[order].reshaped(-1, 1, 1)
-            if Self.usePrefillTiles, routes == 6, x.dim(0) >= 2048, rounded.dtype == .bfloat16 {
+            let short = promptTiles && (256...512).contains(x.dim(0)) && Device.defaultDevice().deviceType == .gpu
+            if routes == 6, rounded.dtype == .bfloat16,
+               short || (Self.usePrefillTiles && x.dim(0) >= 2048) {
                 // Gather input rows and scatter down projections in the tile kernel.
                 // A wider tile amortizes dequantization on long prompts.
                 // Inputs are BF16 and each MXFP4 weight times its power-of-two
                 // scale is representable in BF16. Accumulate in FP32.
                 let wide = DeepseekV41Model.widePrefill && x.dim(0) >= 4096
-                tiles = V41ExpertTiles(sortedIDs: selected, order: order, experts: 384, wide: wide)
+                tiles = V41ExpertTiles(sortedIDs: selected, order: order, experts: 384, wide: wide, short: short)
                 inputs = rounded
                 inverse = nil
             } else {

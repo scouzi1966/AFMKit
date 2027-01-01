@@ -4,6 +4,7 @@ import MLX
 /// expert boundaries. All three projections share one device-side plan.
 struct V41ExpertTiles {
     private let rowGroups: Int
+    private let compactOperand: Bool
     private let plan: MLXArray
     private let order: MLXArray
 
@@ -37,11 +38,13 @@ struct V41ExpertTiles {
             }
             """)
 
-    init(sortedIDs: MLXArray, order: MLXArray, experts: Int, wide: Bool = false) {
+    init(sortedIDs: MLXArray, order: MLXArray, experts: Int, wide: Bool = false, short: Bool = false) {
         precondition(sortedIDs.ndim == 1 && sortedIDs.size == order.size)
         precondition(experts > 0 && experts <= 384)
         self.order = order
-        rowGroups = wide ? 3 : 2
+        // With 512 tokens and six routes the mean load is eight rows per expert.
+        rowGroups = short ? 1 : (wide ? 3 : 2)
+        compactOperand = wide || short
         let tile = rowGroups * 8
         // One extra partial tile per expert is a strict upper bound.
         self.plan = Self.makePlan(
@@ -140,8 +143,8 @@ struct V41ExpertTiles {
         precondition(weight.dim(2) == k / 8 && scales.shape == [weight.dim(0), n, k / 32])
         return Self.multiply(
             [x, weight, scales, plan, order], template: [("K", k), ("N", n), ("Down", down),
-                ("RowGroups", rowGroups), ("Operand", rowGroups == 3 ? DType.bfloat16 : DType.float32)],
-            grid: (plan.size / 3 * n, 1, 1), threadGroup: (rowGroups == 3 ? 64 : 128, 1, 1),
+                ("RowGroups", rowGroups), ("Operand", compactOperand ? DType.bfloat16 : DType.float32)],
+            grid: (plan.size / 3 * n, 1, 1), threadGroup: (compactOperand ? 64 : 128, 1, 1),
             outputShapes: [[order.size, 1, n]], outputDTypes: [.bfloat16],
             cacheConfiguration: true)[0]
     }
