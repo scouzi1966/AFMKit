@@ -1,10 +1,51 @@
 import AFMKitMLX
 import Foundation
 import MLX
+import Metal
 import XCTest
 @testable import AFMKitMusicMLX
 
 final class RadioOptimizationTests: XCTestCase {
+    func testFlash044LimitsCompactWindowsToOfflineM4Pro() {
+        for device in ["Apple M4 Pro", "Apple M4", "Apple M5 Max", nil] {
+            for offline in [true, false] {
+                for (chunk, overlap) in [(128, 32), (224, 32), (128, 16)] {
+                    XCTAssertEqual(ACEWaveDecoder.compactGrid(offline: offline, chunk: chunk, overlap: overlap, device: device),
+                                   device == "Apple M4 Pro" && offline && chunk == 128 && overlap == 32)
+                }
+            }
+        }
+    }
+
+    func testFlash044M4ProDecoderMatchesOriginalSamples() throws {
+        guard let directory = ProcessInfo.processInfo.environment["JAMDIAL_TEST_ACE_MODEL"],
+              MTLCreateSystemDefaultDevice()?.name == "Apple M4 Pro" else {
+            throw XCTSkip("Requires a local Flash decoder and an M4 Pro")
+        }
+        try MLXMetalLibrary.ensureAvailable(verbose: false)
+        let decoder = try ACEWaveDecoder(assets: URL(fileURLWithPath: directory).appendingPathComponent("decoder"))
+        var state: UInt64 = 42
+        let values = (0..<(960 * 128)).map { _ -> Float in
+            state = state &* 6364136223846793005 &+ 1
+            return Float(Int(state >> 48) - 32768) / 16384
+        }
+        let latent = MLXArray(values, [960, 128])
+        // Upstream check_m4_decoder.py lengths cover one window, an
+        // end-aligned irregular overlap and several trimmed interior windows.
+        for count in [128, 345, 960] {
+            let started = Date()
+            let reference = try decoder.decode(latent[..<count])
+            let middle = Date()
+            let compact = try decoder.decode(latent[..<count], offline: true)
+            let finished = Date()
+            XCTAssertEqual(compact.count, count * 1920 * 2)
+            XCTAssertTrue(compact.allSatisfy(\.isFinite))
+            let equal = reference.withUnsafeBytes { a in compact.withUnsafeBytes { b in a.elementsEqual(b) } }
+            print("Flash 0.4.4 \(count) frames, reference \(middle.timeIntervalSince(started)) s, offline \(finished.timeIntervalSince(middle)) s, byte equal \(equal)")
+            XCTAssertTrue(equal, "Changed PCM at \(count) latent frames")
+        }
+    }
+
     func testMemoryPolicyPreservesTheSelectedPrecision() throws {
         for gib: UInt64 in [8, 16, 18, 24] {
             XCTAssertEqual(NativeACEMusic.MemoryPolicy.recommended(physicalMemory: gib << 30), .staged)

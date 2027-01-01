@@ -1,0 +1,36 @@
+import XCTest
+import AFMKitMusic
+
+final class ACEFlashScoreTests: XCTestCase {
+    func testInstrumentalRenamesOnlyVocalIdentifiersAndKeepsTheMelody() {
+        let score = """
+        X:1
+        M:4/4
+        Q:1/4=110
+        K:C
+        V:Ins2 name="Guitar"
+        V:Vocal name="Lead Voice" snm="V."
+        [V:Vocal]CDEF| [V:Ins2]GABc| % [V:Vocal] sample
+        w: Keep this line out
+        W: and this one
+        """
+        let copy = ACEFlashScore.instrumental(score)
+        XCTAssertTrue(copy.contains("V:Ins3 name=\"Ins3 Melody\" snm=\"Ins3.\""))
+        XCTAssertTrue(copy.contains("[V:Ins3]CDEF| [V:Ins2]GABc| % [V:Vocal] sample"))
+        XCTAssertTrue(copy.contains("V:Ins2 name=\"Guitar\""))
+        XCTAssertFalse(copy.contains("this line"))
+        XCTAssertFalse(copy.contains("and this one"))
+        XCTAssertEqual(ACEFlashScore.instrumental(copy), copy)
+        XCTAssertEqual(ACEFlashScore.instrumental("K:C\nCDEF|\nw: hello"), "K:C\nCDEF|")
+    }
+
+    func testDescriptionTempoScalesScoreAndPreservesComments() {
+        let abc = "M:4/4\nQ:1/8=200\nK:C\nAB[Q:1/4=80]CD| % [Q:50]\nw: Keep words"
+        XCTAssertEqual(ACEFlashScore.withTempo(125, in: abc),
+                       "M:4/4\nQ:1/8=250\nK:C\nAB[Q:1/4=100]CD| % [Q:50]\nw: Keep words")
+        XCTAssertEqual(ACEFlashScore.withTempo(90, in: "K:C\nCDEF|"), "Q:1/4=90\nK:C\nCDEF|")
+        XCTAssertNil(ACEFlashScore.withTempo(95, in: "Q:1/0=90\nK:C\nCD|"))
+        XCTAssertNil(ACEFlashScore.withTempo(124, in: "Q:1/4=90\nQ:1/4=120\nK:C\nCD|"))
+        XCTAssertNil(ACEFlashScore.withTempo(400, in: abc))
+    }
+}
